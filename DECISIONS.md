@@ -47,15 +47,163 @@ Backup local oferece velocidade; cópia externa com credenciais separadas
 e retenção do lado do destino oferece defesa melhor contra
 comprometimento do PC.
 
+## ADR-005 --- Toolchain MSVC fixado e build reproduzível (Fase 0, aceito)
+
+**Contexto.** A máquina tinha apenas `stable-x86_64-pc-windows-gnu`, sem
+rustfmt/clippy. Tauri, WebView2, a crate `windows` e o ecossistema de
+assinatura de código visam o ABI MSVC.
+
+**Opções.** (a) GNU/MinGW; (b) MSVC.
+
+**Escolha.** Rust **1.100.1 `x86_64-pc-windows-msvc`** com rustfmt e
+clippy, fixado em `rust-toolchain.toml`. `Cargo.lock` e `pnpm-lock.yaml`
+versionados; builds de CI com `--locked` e `--frozen-lockfile`. Perl do
+OpenSSL vendored fixado via `PERL` em `.cargo/config.toml`.
+
+**Consequências.** O primeiro build compila o OpenSSL (~10 min). O padrão
+global GNU da máquina não muda. Atualizar o toolchain é decisão explícita
+(editar o pin, rodar a suíte completa).
+
+**Testes.** Spikes compilam com `--locked`; `cargo fmt --check` e
+`cargo clippy --all-targets -- -D warnings` limpos. Ver `docs/ENVIRONMENT.md`.
+
+## ADR-006 --- Modelo de processos: agente por usuário + auxiliar privilegiado mínimo (Fase 0, aceito)
+
+**Contexto.** ARCHITECTURE.md pede que o motor sobreviva ao fechamento da
+janela, com menor privilégio. Medido nesta máquina, em sessão sem
+administrador: consultar o estado do USN Journal é permitido, mas **ler
+registros do USN** (`fsutil usn readjournal`) retorna "Acesso negado" e
+**VSS** (`vssadmin`) exige privilégios administrativos.
+
+**Opções.**
+1. Tudo em um Windows Service (LocalSystem ou conta de serviço).
+2. Tudo em processo por usuário.
+3. Agente por usuário + serviço auxiliar privilegiado mínimo.
+
+**Escolha.** Opção 3, introduzida em etapas:
+- Fases 1–3: o motor é biblioteca chamada pelo processo desktop. Não
+  existe processo separado ainda (evita abstração prematura).
+- A partir da Fase 4: `panda-agent`, processo em segundo plano por
+  usuário, iniciado no login. Ele executa watcher, fila, jobs, acesso aos
+  arquivos com a identidade do próprio usuário e DPAPI no escopo do
+  usuário. A UI Tauri é cliente do agente via **named pipe** com ACL
+  restrita ao SID do usuário.
+- Fases 4/8: `panda-helper`, Windows Service mínimo, só para operações
+  que medimos exigir privilégio (ler registros do USN, criar/remover
+  snapshot VSS). Expõe um conjunto fechado de operações validadas, nunca
+  comandos arbitrários; não lê nem guarda chaves do repositório.
+
+**Consequências.** Sem monitoramento antes do login do usuário (aceitável
+para um produto desktop; documentar). Um serviço com LocalSystem rodando
+todo o motor teria superfície de ataque muito maior e acesso a arquivos
+de todos os usuários. A divisão será revalidada no início da Fase 4.
+
+**Testes.** Fase 4: agente sem admin falha de forma explícita ao ler o
+USN e cai em reconciliação por enumeração quando o helper não existe;
+pipe rejeita clientes de outro SID.
+
+## ADR-007 --- Criptografia do catálogo: SQLCipher com OpenSSL estático + chave aleatória protegida por DPAPI (Fase 0, aceito)
+
+**Contexto.** DATABASE.md e SECURITY.md exigem catálogo protegido em
+repouso; a partir da Fase 2 ele guarda caminhos e nomes. Converter depois
+um catálogo em texto puro seria mais arriscado do que nascer cifrado.
+
+**Opções avaliadas.**
+1. `rusqlite` + `bundled-sqlcipher` usando OpenSSL do sistema: no Windows
+   exige `OPENSSL_DIR` e DLL `libcrypto` externa (risco de DLL hijacking e
+   de distribuição). Rejeitada.
+2. `bundled-sqlcipher` com libtomcrypt: o `libsqlite3-sys` 0.40 **não usa**
+   libtomcrypt em builds nativos Windows (o build script entra em pânico
+   sem `OPENSSL_DIR`). Inviável.
+3. SQLite3 Multiple Ciphers (`sqlite3mc-src`): sem integração com
+   `rusqlite`; exigiria manter uma crate `-sys` própria. Rejeitada por ora.
+4. Criptografia por campo: deixa estrutura e índices expostos e é mais
+   sujeita a erros. Rejeitada.
+5. **`rusqlite` 0.43 + `bundled-sqlcipher-vendored-openssl`**: SQLCipher
+   4.20.0 / SQLite 3.54.1 compilados no binário com OpenSSL 3.6.3
+   estático, sem DLL externa. **Escolhida.**
+
+**Chave.** Chave aleatória de 256 bits (CSPRNG do sistema), passada como
+chave bruta (`x'…'`, sem PBKDF2, porque já tem entropia total). A chave é
+guardada somente protegida por **DPAPI no escopo do usuário**
+(`CryptProtectData`), em arquivo separado do banco, e zerada da memória
+após o uso (`zeroize`). Nunca aparece em log, config ou mensagem de erro.
+
+**Consequências.**
+- O catálogo só abre para o mesmo usuário Windows na mesma máquina. Se o
+  perfil/DPAPI for perdido, o catálogo fica ilegível. Isso é aceitável
+  porque o catálogo é reconstruível a partir dos manifests (ADR-002); a
+  reconstrução vem na Fase 2 em diante.
+- Troca de chave (`rekey`) exige sair do modo WAL temporariamente (validado).
+- O SQLCipher escreve logs próprios no stderr ao falhar a decriptação
+  (só números de página, sem segredos). A Fase 1 deve desligar ou
+  redirecionar esse log para o pipeline com redaction.
+- A partir da Fase 7, avaliar envelopar também essa chave com a chave
+  mestra do repositório.
+
+**Testes (spike `spikes/sqlcipher-poc`, 7/7 aprovados).** Provedor =
+openssl; arquivo sem cabeçalho `SQLite format 3` e sem texto puro dos
+dados ou do esquema; chave correta lê e `integrity_check` = ok; chave
+errada → "file is not a database"; sem chave falha; `rekey` troca a chave;
+1 bit alterado numa página é detectado pelo HMAC (`cipher_integrity_check`
+e leitura falham).
+
+## ADR-008 --- Política de dependências e licenças (Fase 0, aceito)
+
+**Escolha.**
+- `cargo-deny` no CI: `advisories`, `bans`, `licenses`, `sources`
+  (somente crates.io).
+- Licenças permitidas: MIT, MIT-0, Apache-2.0,
+  Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, ISC, Zlib,
+  0BSD, CC0-1.0, Unlicense, Unicode-3.0, `blessing` (SQLite) e WTFPL
+  (libtomcrypt, presente no fonte do sqlcipher-src, não compilado no Windows).
+- **MPL-2.0** só por exceção nominal (copyleft por arquivo; usamos sem
+  modificar). Hoje: `cssparser`, `cssparser-macros`, `selectors`,
+  `dtoa-short`, `option-ext` (transitivas do Tauri) e `lightningcss`
+  (frontend, somente build).
+- Licença tripla com opção LGPL (`r-efi`) é usada sob MIT/Apache.
+- GPL/AGPL/LGPL-only: proibidas.
+- Frontend: `pnpm audit` no CI; licenças revisadas a cada dependência nova.
+
+**Testes.** Inventário dos spikes: `cargo deny list` (Rust) e
+`pnpm licenses list` (frontend); `cargo deny check advisories` e
+`pnpm audit` sem vulnerabilidades conhecidas em 2026-12-04.
+
+## ADR-009 --- IPC tipado e superfície mínima no Tauri (Fase 0, aceito)
+
+**Escolha.**
+- Somente comandos Tauri próprios, com structs `serde` e validação de
+  entrada no lado Rust. Tipos TypeScript gerados do Rust com `ts-rs`; o CI
+  falha se o arquivo gerado estiver desatualizado.
+- Capabilities: apenas `core:default`. **Sem** plugins `fs`, `shell`,
+  `opener` ou `http`.
+- CSP restrita: `default-src 'self'`, sem `unsafe-inline`/`unsafe-eval`,
+  `object-src 'none'`, `frame-ancestors 'none'`, `connect-src` só IPC.
+- A partir da Fase 4, a UI fala com o `panda-agent` por named pipe
+  (ADR-006); os comandos Tauri passam a ser fachada fina.
+
+**Testes.** Spike `spikes/tauri-poc`: build release abriu a janela, o
+comando `build_info` respondeu pelo IPC sob a CSP acima (captura de tela
+conferida). Na Fase 1: teste de que os tipos gerados batem com o commit.
+
+## ADR-010 --- Stack do frontend (Fase 0, aceito)
+
+**Escolha.** pnpm 10.34.5, Vite 8.4, React 19.3, **TypeScript 6.0.3**
+(versão fixada pelo template oficial do Tauri), `strict` +
+`noUncheckedIndexedAccess`, Vitest e ESLint com `typescript-eslint`.
+
+**TypeScript 7.0.** Disponível (reescrita nativa), mas não adotada agora:
+o template oficial ainda fixa 6.0 e a compatibilidade do ESLint precisa
+ser comprovada. Reavaliar quando o `typescript-eslint` declarar suporte.
+
 ## ADRs pendentes
 
--   Serviço Windows versus processo por usuário.
--   Criptografia de catálogo: SQLCipher versus alternativa com
-    criptografia por campo.
--   Algoritmo AEAD definitivo e estratégia de nonce.
--   Parâmetros de CDC.
+-   Algoritmo AEAD definitivo e estratégia de nonce (Fase 7).
+-   Parâmetros de CDC (Fase 6).
 -   Limites de concorrência e política de compressão.
 -   Política de suporte a NTFS, ReFS e volumes removíveis.
--   Estratégia de atualização e assinatura de código.
--   Licenças e distribuição das dependências. Cada decisão deve conter
-    contexto, opções, escolha, consequências e testes.
+-   Estratégia de atualização, instalador (WebView2 bootstrapper) e
+    assinatura de código (Fase 13).
+
+Cada decisão deve conter contexto, opções, escolha, consequências e
+testes.

@@ -1,0 +1,4 @@
+# openssl-src precisa de um Perl nativo Windows (Strawberry). O Perl do Git/MSYS
+# gera caminhos incompatíveis com o MSVC. Variável de ambiente PERL sobrepõe.
+[env]
+PERL = { value = 'C:\Strawberry\perl\bin\perl.exe', force = false }

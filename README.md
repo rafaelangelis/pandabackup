@@ -26,6 +26,11 @@ compressão, criptografar dados e permitir restauração verificável.
 -   `DECISIONS.md`: decisões técnicas e pontos que exigem prova de
     conceito.
 -   `GLOSSARY.md`: termos do projeto.
+-   `docs/ENVIRONMENT.md`: inventário do ambiente, versões fixadas e
+    como reproduzir os builds.
+-   `docs/RISKS.md`: registro de riscos e mitigações.
+-   `spikes/`: provas de conceito da Fase 0 (descartáveis, não são
+    produto).
 
 ## Como começar
 
