@@ -90,3 +90,16 @@ cargo run --locked                # imprime versões do SQLite/SQLCipher/OpenSSL
 
 Conclusão usada no ADR-006: leitura de registros do USN Journal e VSS
 exigem um componente privilegiado.
+
+## 7. CI (Fase 1)
+
+`.github/workflows/ci.yml`, actions fixadas por SHA de commit:
+
+- **windows-latest:** `cargo fmt --check`; `cargo clippy --workspace --all-targets --all-features --locked -D warnings`;
+  `cargo test --workspace --locked`; tipos TS gerados sem diferença;
+  `pnpm install --frozen-lockfile`; typecheck; lint; Vitest; `pnpm audit --prod`;
+  `pnpm tauri build --no-bundle`.
+- **ubuntu-latest:** `cargo-deny check` (licenças, vulnerabilidades, bans, origens) para o alvo Windows.
+
+Repositório privado: minutos de runner Windows contam em dobro na cota do
+GitHub Actions. `scripts/ci-local.ps1` reproduz os mesmos passos sem custo.

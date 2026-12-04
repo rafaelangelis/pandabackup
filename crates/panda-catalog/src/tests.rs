@@ -1,0 +1,491 @@
+use super::*;
+use migrations::Migration;
+use std::sync::{Arc, Barrier};
+
+const APP: &str = "0.1.0-test";
+
+const M2_OK: Migration = Migration {
+    version: 2,
+    name: "teste_ok",
+    sql: "CREATE TABLE teste_nova (id INTEGER PRIMARY KEY) STRICT;",
+};
+const M2_FAIL: Migration = Migration {
+    version: 2,
+    name: "teste_falha",
+    // A primeira instrução funciona, a segunda falha: tudo deve ser desfeito.
+    sql: "CREATE TABLE teste_nova (id INTEGER PRIMARY KEY) STRICT;
+          INSERT INTO tabela_inexistente VALUES (1);",
+};
+
+fn fresh() -> (tempfile::TempDir, CatalogPaths) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = CatalogPaths::in_dir(dir.path());
+    (dir, paths)
+}
+
+fn list_with(extra: Migration) -> Vec<Migration> {
+    let mut v = MIGRATIONS.to_vec();
+    v.push(extra);
+    v
+}
+
+/// Conexão crua para inspecionar o catálogo nos testes, usando o
+/// `PRAGMA key` textual (valida que a chave via FFI é a mesma chave bruta).
+fn raw_conn(paths: &CatalogPaths) -> Connection {
+    let key = panda_keystore::load(&paths.key).unwrap();
+    let raw = key.sqlcipher_raw_key();
+    let conn = Connection::open(&paths.db).unwrap();
+    conn.pragma_update(None, "key", std::str::from_utf8(&raw).unwrap())
+        .unwrap();
+    conn.pragma_update(None, "cipher_log_level", "NONE")
+        .unwrap();
+    conn
+}
+
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [name],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+        == 1
+}
+
+fn audit_kinds(cat: &Catalog) -> Vec<String> {
+    cat.recent_audit_events(100)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect()
+}
+
+#[test]
+fn embedded_migration_list_is_valid() {
+    migrations::validate_list(MIGRATIONS).unwrap();
+    assert_eq!(migrations::latest_version(MIGRATIONS), 1);
+}
+
+#[test]
+fn creates_fresh_catalog() {
+    let (_d, paths) = fresh();
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert!(rep.created && rep.key_created);
+    assert_eq!(rep.migrations_applied, vec![1]);
+    assert_eq!(rep.pre_migration_backup, None);
+    assert_eq!(rep.schema_version, 1);
+    assert_eq!(cat.info().catalog_id.len(), 36);
+    assert_eq!(cat.info().created_by_app_version, APP);
+    assert_eq!(audit_kinds(&cat), vec!["catalog.created"]);
+    assert!(cat.verify().unwrap().is_ok());
+    assert!(
+        !paths.backups.exists(),
+        "catálogo novo não precisa de cópia"
+    );
+}
+
+#[test]
+fn reopen_is_noop_and_keeps_identity() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    let id = cat.info().catalog_id.clone();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, "9.9.9").unwrap();
+    assert!(!rep.created && !rep.key_created);
+    assert!(rep.migrations_applied.is_empty());
+    assert_eq!(rep.pre_migration_backup, None);
+    assert_eq!(cat.info().catalog_id, id);
+    assert_eq!(cat.info().created_by_app_version, APP);
+}
+
+#[test]
+fn files_on_disk_contain_no_plaintext() {
+    let (d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.record_audit("teste.marcador", true, Some("MARCADOR_EM_CLARO"))
+        .unwrap();
+    drop(cat);
+    for entry in std::fs::read_dir(d.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!bytes.starts_with(b"SQLite format 3"), "{}", path.display());
+        for needle in [
+            "MARCADOR_EM_CLARO",
+            "catalog_info",
+            "audit_events",
+            "schema_migrations",
+        ] {
+            assert!(
+                !text.contains(needle),
+                "{needle} em claro em {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn ffi_key_matches_textual_raw_key_pragma() {
+    let (_d, paths) = fresh();
+    drop(Catalog::open_or_create(&paths, APP).unwrap());
+    let conn = raw_conn(&paths);
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM catalog_info", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn wrong_key_is_rejected_and_catalog_untouched() {
+    let (_d, paths) = fresh();
+    drop(Catalog::open_or_create(&paths, APP).unwrap());
+    let before = std::fs::read(&paths.db).unwrap();
+    std::fs::remove_file(&paths.key).unwrap();
+    panda_keystore::create_new(&paths.key).unwrap();
+    let err = Catalog::open_or_create(&paths, APP).unwrap_err();
+    assert!(matches!(err, CatalogError::WrongKeyOrNotCatalog), "{err:?}");
+    assert_eq!(std::fs::read(&paths.db).unwrap(), before);
+}
+
+#[test]
+fn missing_key_never_generates_a_new_one() {
+    let (_d, paths) = fresh();
+    drop(Catalog::open_or_create(&paths, APP).unwrap());
+    std::fs::remove_file(&paths.key).unwrap();
+    let err = Catalog::open_or_create(&paths, APP).unwrap_err();
+    assert!(matches!(err, CatalogError::KeyMissing), "{err:?}");
+    assert!(!paths.key.exists());
+    assert!(matches!(inspect(&paths), Err(CatalogError::KeyMissing)));
+}
+
+#[test]
+fn plaintext_sqlite_file_is_not_accepted() {
+    let (_d, paths) = fresh();
+    {
+        let c = Connection::open(&paths.db).unwrap();
+        c.execute_batch("CREATE TABLE x(a); INSERT INTO x VALUES (1);")
+            .unwrap();
+    }
+    panda_keystore::create_new(&paths.key).unwrap();
+    let err = Catalog::open_or_create(&paths, APP).unwrap_err();
+    assert!(matches!(err, CatalogError::WrongKeyOrNotCatalog), "{err:?}");
+}
+
+#[test]
+fn newer_catalog_is_refused_without_changes() {
+    let (_d, paths) = fresh();
+    drop(Catalog::open_or_create(&paths, APP).unwrap());
+    {
+        let c = raw_conn(&paths);
+        c.execute(
+            "INSERT INTO schema_migrations VALUES (2, 'futura', ?1, '2030-01-01T00:00:00.000000Z', '9.0.0')",
+            ["f".repeat(64)],
+        )
+        .unwrap();
+    }
+    let err = Catalog::open_or_create(&paths, APP).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CatalogError::NewerThanApp {
+                catalog_version: 2,
+                app_version: 1
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(matches!(
+        inspect(&paths),
+        Err(CatalogError::NewerThanApp { .. })
+    ));
+    let c = raw_conn(&paths);
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 2);
+    assert!(!paths.backups.exists());
+}
+
+#[test]
+fn tampered_migration_history_is_refused() {
+    let (_d, paths) = fresh();
+    drop(Catalog::open_or_create(&paths, APP).unwrap());
+    raw_conn(&paths)
+        .execute(
+            "UPDATE schema_migrations SET checksum = ?1 WHERE version = 1",
+            ["0".repeat(64)],
+        )
+        .unwrap();
+    let err = Catalog::open_or_create(&paths, APP).unwrap_err();
+    assert!(
+        matches!(err, CatalogError::MigrationChecksumMismatch { version: 1 }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn migration_with_backup_succeeds_and_backup_is_restorable() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    let id = cat.info().catalog_id.clone();
+    drop(cat);
+
+    let list = list_with(M2_OK);
+    assert!(matches!(
+        inspect_with(&paths, &list).unwrap(),
+        CatalogStatus::NeedsMigration {
+            schema_version: 1,
+            app_version: 2
+        }
+    ));
+    let (cat, rep) = open_or_create_with(&paths, APP, &list).unwrap();
+    assert_eq!(rep.migrations_applied, vec![2]);
+    assert_eq!(rep.schema_version, 2);
+    let name = rep.pre_migration_backup.clone().unwrap();
+    assert!(name.starts_with("catalog-v1-pre-v2-"), "{name}");
+    let kinds = audit_kinds(&cat);
+    assert!(kinds.contains(&"catalog.backup_created".to_owned()));
+    assert!(kinds.contains(&"catalog.migrated".to_owned()));
+    assert!(verify_conn(&cat.conn, &list).unwrap().is_ok());
+    drop(cat);
+
+    // A cópia abre com a mesma chave, está na versão anterior e é íntegra.
+    let key = panda_keystore::load(&paths.key).unwrap();
+    let backup = open_keyed(&paths.backups.join(&name), &key, false).unwrap();
+    let v: u32 = backup
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 1);
+    assert!(!table_exists(&backup, "teste_nova"));
+    let bid: String = backup
+        .query_row("SELECT catalog_id FROM catalog_info", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bid, id);
+    quick_check(&backup).unwrap();
+    // Nenhum temporário ficou para trás.
+    let partials = std::fs::read_dir(&paths.backups)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".partial")
+        })
+        .count();
+    assert_eq!(partials, 0);
+}
+
+#[test]
+fn failed_migration_rolls_back_completely() {
+    let (_d, paths) = fresh();
+    drop(Catalog::open_or_create(&paths, APP).unwrap());
+
+    let err = open_or_create_with(&paths, APP, &list_with(M2_FAIL)).unwrap_err();
+    assert!(
+        matches!(err, CatalogError::MigrationFailed { version: 2, .. }),
+        "{err:?}"
+    );
+
+    let c = raw_conn(&paths);
+    assert!(
+        !table_exists(&c, "teste_nova"),
+        "DDL parcial não foi desfeita"
+    );
+    let v: u32 = c
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 1);
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+    let failures: i64 = c
+        .query_row(
+            "SELECT count(*) FROM audit_events WHERE kind='catalog.migration_failed' AND outcome='failure'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(failures, 1);
+    drop(c);
+
+    // O aplicativo atual continua abrindo o catálogo normalmente.
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert!(rep.migrations_applied.is_empty());
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn failure_in_first_migration_leaves_no_schema() {
+    let (_d, paths) = fresh();
+    let bad = [Migration {
+        version: 1,
+        name: "init_ruim",
+        sql: "CREATE TABLE a (x INTEGER) STRICT; CREATE TABLE a (x INTEGER) STRICT;",
+    }];
+    let err = open_or_create_with(&paths, APP, &bad).unwrap_err();
+    assert!(
+        matches!(err, CatalogError::MigrationFailed { version: 1, .. }),
+        "{err:?}"
+    );
+    let c = raw_conn(&paths);
+    assert!(!table_exists(&c, "a"));
+    assert!(!table_exists(&c, "schema_migrations"));
+}
+
+#[test]
+fn invalid_migration_list_is_rejected() {
+    let (_d, paths) = fresh();
+    let gap = [Migration {
+        version: 2,
+        name: "pula_a_1",
+        sql: "SELECT 1;",
+    }];
+    assert!(matches!(
+        open_or_create_with(&paths, APP, &gap),
+        Err(CatalogError::InvalidMigrationList)
+    ));
+    assert!(
+        !paths.key.exists() && !paths.db.exists(),
+        "nada deve ser criado"
+    );
+}
+
+#[test]
+fn corrupted_page_is_detected() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    for i in 0..300 {
+        cat.record_audit(
+            "teste.volume",
+            true,
+            Some(&format!("evento {i} {}", "x".repeat(200))),
+        )
+        .unwrap();
+    }
+    drop(cat);
+    let mut bytes = std::fs::read(&paths.db).unwrap();
+    assert!(bytes.len() > 4096 * 4);
+    bytes[4096 * 2 + 1500] ^= 0x01;
+    std::fs::write(&paths.db, &bytes).unwrap();
+    // Ou a abertura falha (quick_check/HMAC), ou a verificação completa acusa.
+    match Catalog::open_or_create(&paths, APP) {
+        Err(e) => assert!(
+            matches!(
+                e,
+                CatalogError::IntegrityCheckFailed(_)
+                    | CatalogError::WrongKeyOrNotCatalog
+                    | CatalogError::Sqlite(_)
+            ),
+            "{e:?}"
+        ),
+        Ok((cat, _)) => assert!(!cat.verify().unwrap().is_ok(), "corrupção não detectada"),
+    }
+}
+
+#[test]
+fn concurrent_first_open_creates_exactly_one_catalog() {
+    let (_d, paths) = fresh();
+    let n = 6;
+    let barrier = Arc::new(Barrier::new(n));
+    let handles: Vec<_> = (0..n)
+        .map(|_| {
+            let paths = paths.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+                (cat.info().catalog_id.clone(), rep)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let first_id = &results[0].0;
+    assert!(results.iter().all(|(id, _)| id == first_id));
+    assert_eq!(results.iter().filter(|(_, r)| r.key_created).count(), 1);
+    assert_eq!(results.iter().filter(|(_, r)| r.created).count(), 1);
+    let migrated: Vec<u32> = results
+        .iter()
+        .flat_map(|(_, r)| r.migrations_applied.clone())
+        .collect();
+    assert_eq!(migrated, vec![1]);
+}
+
+#[test]
+fn inspect_reports_states_without_creating_anything() {
+    let (_d, paths) = fresh();
+    assert_eq!(inspect(&paths).unwrap(), CatalogStatus::NotInitialized);
+    assert!(!paths.key.exists() && !paths.db.exists());
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    let id = cat.info().catalog_id.clone();
+    drop(cat);
+    match inspect(&paths).unwrap() {
+        CatalogStatus::UpToDate {
+            schema_version: 1,
+            info: Some(info),
+        } => assert_eq!(info.catalog_id, id),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn timestamps_are_utc_rfc3339_micros() {
+    let t = now_utc();
+    assert_eq!(t.len(), 27, "{t}");
+    assert!(t.ends_with('Z'));
+    time::OffsetDateTime::parse(&t, &time::format_description::well_known::Rfc3339).unwrap();
+}
+
+#[test]
+fn close_checkpoints_wal_into_main_file() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.record_audit("teste.fechamento", true, None).unwrap();
+    cat.close().unwrap();
+    let wal = paths.dir.join(format!("{DB_FILE}-wal"));
+    let wal_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_len, 0, "WAL não foi consolidado no fechamento");
+    let c = raw_conn(&paths);
+    let n: i64 = c
+        .query_row(
+            "SELECT count(*) FROM audit_events WHERE kind='teste.fechamento'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// A migração 0001 já foi aplicada em catálogos reais: o checksum dela não
+/// pode mudar nunca. Se este teste falhar, alguém editou 0001_init.sql.
+#[test]
+fn published_migration_checksums_are_frozen() {
+    let frozen: &[(u32, &str)] = &[(
+        1,
+        "bdfadc3acdbdd7076cb2982273e1f0377454a6219f29af12c881d0bc339d092f",
+    )];
+    for (version, expected) in frozen {
+        let m = MIGRATIONS.iter().find(|m| m.version == *version).unwrap();
+        assert_eq!(m.checksum(), *expected, "migração {version} foi alterada");
+    }
+}
+
+#[test]
+fn checksum_ignores_crlf_line_endings() {
+    let lf = Migration {
+        version: 1,
+        name: "x",
+        sql: "CREATE TABLE a (x);\nCREATE TABLE b (y);\n",
+    };
+    let crlf = Migration {
+        version: 1,
+        name: "x",
+        sql: "CREATE TABLE a (x);\r\nCREATE TABLE b (y);\r\n",
+    };
+    assert_eq!(lf.checksum(), crlf.checksum());
+}

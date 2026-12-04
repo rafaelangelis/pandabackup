@@ -196,6 +196,48 @@ conferida). Na Fase 1: teste de que os tipos gerados batem com o commit.
 o template oficial ainda fixa 6.0 e a compatibilidade do ESLint precisa
 ser comprovada. Reavaliar quando o `typescript-eslint` declarar suporte.
 
+## ADR-011 --- Dependências da Fundação (Fase 1, aceito)
+
+Versões fixadas em `Cargo.toml` (workspace) e `apps/desktop/package.json`
+(versões exatas). Todas passam no `cargo deny check` / `pnpm audit`.
+
+| Dependência | Versão | Uso | Justificativa |
+|---|---|---|---|
+| rusqlite (+ `bundled-sqlcipher-vendored-openssl`, `backup`) | 0.43.0 | catálogo | ADR-007; API de backup para cópia pré-migração |
+| blake3 | 1.8.9 | checksum das migrações | algoritmo de hash do projeto (CLAUDE.md §3) |
+| getrandom | 0.4.3 | chave do catálogo | CSPRNG do SO, sem camada extra |
+| zeroize | 1.9.2 | chaves em memória | zeragem garantida contra otimização |
+| windows-sys | 0.61.2 | DPAPI, ACL, MoveFileExW, Known Folders | bindings oficiais da Microsoft; mesma versão já usada pelo Tauri |
+| tracing / tracing-subscriber / tracing-appender | 0.1.44 / 0.3.23 / 0.2.5 | logs JSON rotativos | padrão do ecossistema; writer sem descarte (`lossy(false)`) |
+| regex | 1.13.2 | redaction de logs | sem backtracking exponencial (autômatos finitos) |
+| toml | 1.2.3 | configuração | formato legível; `deny_unknown_fields` |
+| serde / serde_json | 1.0.229 / 1.0.154 | IPC e saída JSON da CLI | padrão |
+| thiserror | 2.0.21 | erros tipados | padrão |
+| time | 0.3.55 | timestamps UTC | sem dependência de fuso local |
+| uuid (v4) | 1.29.3 | IDs persistentes | DATABASE.md §3 |
+| clap | 4.6.10 | CLI | padrão |
+| ts-rs | 12.0.1 | tipos TS gerados do Rust | ADR-009 |
+| tauri / tauri-build | 2.13.0 / 2.8.0 | desktop | ADR-005 |
+| tempfile | 3.27.0 | testes | pastas temporárias isoladas |
+| React / Vite / TypeScript | 19.3.1 / 8.4.1 / 6.0.3 | interface | ADR-010 |
+| Vitest / Testing Library / jsdom | 5.1.2 / 16.3.3 / 31.0.1 | testes da interface | — |
+| ESLint / typescript-eslint / react-hooks | 10.16.0 / 8.74.0 / 7.1.1 | lint estrito | `strictTypeChecked` |
+
+**Lock entre processos.** Identificado na análise: dois processos criando
+o catálogo ao mesmo tempo poderiam sortear *salts* diferentes para o
+arquivo vazio, e o segundo passaria a ver o banco como corrompido.
+Abertura, criação de chave e migração rodam sob `catalog.lock`
+(arquivo aberto sem compartilhamento). Teste: 6 aberturas simultâneas
+criam exatamente um catálogo e uma chave. Teste de mutação: removendo o
+lock, esse teste falhou em 5 de 5 execuções (corrida já na criação da
+chave); com o lock, passou em 5 de 5.
+
+**Encerramento ordenado do desktop.** O laço de eventos do Tauri encerra
+o processo sem descartar o estado. Observado no app real: WAL não
+consolidado e última linha de log perdida. Corrigido no evento
+`RunEvent::Exit`: `Catalog::close()` explícito (checkpoint do WAL) e
+esvaziamento da fila de logs.
+
 ## ADRs pendentes
 
 -   Algoritmo AEAD definitivo e estratégia de nonce (Fase 7).

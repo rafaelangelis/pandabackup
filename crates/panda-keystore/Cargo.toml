@@ -1,0 +1,25 @@
+[package]
+name = "panda-keystore"
+description = "Chave do catálogo do PANDA BACKUP: geração aleatória e proteção DPAPI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+panda-fs-windows.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

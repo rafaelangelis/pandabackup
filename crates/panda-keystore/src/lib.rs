@@ -1,0 +1,278 @@
+//! Chave do catálogo (ADR-007).
+//!
+//! - 256 bits do CSPRNG do sistema operacional (`getrandom` → `ProcessPrng`/
+//!   `BCryptGenRandom` no Windows).
+//! - Persistida apenas protegida por DPAPI no escopo do usuário atual, com
+//!   entropia adicional específica do aplicativo (separação de domínio).
+//! - Em memória, zerada ao ser descartada; `Debug` nunca mostra o valor.
+//!
+//! Formato do arquivo `catalog.key` (versão 1), documentado em DATABASE.md:
+//!
+//! | Offset | Tamanho | Campo |
+//! |---|---|---|
+//! | 0 | 4 | magic `PBCK` |
+//! | 4 | 1 | versão do formato = 1 |
+//! | 5 | 1 | proteção: 1 = DPAPI usuário atual |
+//! | 6 | 2 | reservado = 0 |
+//! | 8 | 4 | tamanho do blob DPAPI (u32 LE) |
+//! | 12 | n | blob DPAPI |
+
+mod dpapi;
+
+use std::fmt;
+use std::path::Path;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+pub const KEY_LEN: usize = 32;
+const MAGIC: &[u8; 4] = b"PBCK";
+const FORMAT_VERSION: u8 = 1;
+const PROTECTION_DPAPI_USER: u8 = 1;
+const HEADER_LEN: usize = 12;
+/// Limite de leitura do arquivo de chave (blob DPAPI de 32 bytes fica bem abaixo).
+const MAX_FILE_LEN: u64 = 16 * 1024;
+/// Entropia adicional do DPAPI: impede que outro programa do mesmo usuário
+/// abra o blob por engano sem conhecer este contexto.
+const DPAPI_ENTROPY: &[u8] = b"PANDA BACKUP / catalog key / v1";
+const DPAPI_DESCRIPTION: &str = "PANDA BACKUP - chave do catalogo";
+
+#[derive(Debug, thiserror::Error)]
+pub enum KeyStoreError {
+    #[error("arquivo de chave do catálogo não encontrado")]
+    NotFound,
+    #[error("o arquivo de chave do catálogo já existe; nunca é sobrescrito")]
+    AlreadyExists,
+    #[error("arquivo de chave do catálogo inválido: {0}")]
+    Corrupt(&'static str),
+    #[error("versão {0} do arquivo de chave não é suportada por esta versão do aplicativo")]
+    UnsupportedVersion(u8),
+    #[error(
+        "o Windows não conseguiu desproteger a chave (DPAPI, código {0}); o arquivo pode ser de outro usuário ou outra máquina"
+    )]
+    DpapiUnprotect(u32),
+    #[error("o Windows não conseguiu proteger a chave (DPAPI, código {0})")]
+    DpapiProtect(u32),
+    #[error("gerador aleatório do sistema indisponível")]
+    Random,
+    #[error(transparent)]
+    Fs(#[from] panda_fs_windows::FsError),
+}
+
+/// Chave secreta de 256 bits. Zerada ao ser descartada.
+#[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
+pub struct CatalogKey([u8; KEY_LEN]);
+
+impl CatalogKey {
+    pub fn generate() -> Result<Self, KeyStoreError> {
+        let mut k = [0u8; KEY_LEN];
+        getrandom::fill(&mut k).map_err(|_| KeyStoreError::Random)?;
+        let key = Self(k);
+        k.zeroize();
+        if key.0.iter().all(|b| *b == 0) {
+            // Probabilidade desprezível; indica falha do gerador.
+            return Err(KeyStoreError::Random);
+        }
+        Ok(key)
+    }
+
+    /// Chave no formato de chave bruta do SQLCipher, `x'<64 hex>'`, em
+    /// buffer zerado ao ser descartado. Sem cópias intermediárias em `String`.
+    pub fn sqlcipher_raw_key(&self) -> Zeroizing<Vec<u8>> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = Zeroizing::new(Vec::with_capacity(3 + KEY_LEN * 2));
+        out.extend_from_slice(b"x'");
+        for b in &self.0 {
+            out.push(HEX[usize::from(b >> 4)]);
+            out.push(HEX[usize::from(b & 0x0f)]);
+        }
+        out.push(b'\'');
+        out
+    }
+
+    #[cfg(test)]
+    fn from_bytes(b: [u8; KEY_LEN]) -> Self {
+        Self(b)
+    }
+}
+
+impl fmt::Debug for CatalogKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CatalogKey([REDACTED])")
+    }
+}
+
+/// Gera uma chave nova e grava `path` atomicamente. Falha com
+/// [`KeyStoreError::AlreadyExists`] se o arquivo já existir.
+pub fn create_new(path: &Path) -> Result<CatalogKey, KeyStoreError> {
+    if path.exists() {
+        return Err(KeyStoreError::AlreadyExists);
+    }
+    let key = CatalogKey::generate()?;
+    let blob = dpapi::protect(&key.0, DPAPI_ENTROPY, DPAPI_DESCRIPTION)?;
+    let blob_len =
+        u32::try_from(blob.len()).map_err(|_| KeyStoreError::Corrupt("blob grande demais"))?;
+    let mut file = Vec::with_capacity(HEADER_LEN + blob.len());
+    file.extend_from_slice(MAGIC);
+    file.push(FORMAT_VERSION);
+    file.push(PROTECTION_DPAPI_USER);
+    file.extend_from_slice(&[0, 0]);
+    file.extend_from_slice(&blob_len.to_le_bytes());
+    file.extend_from_slice(&blob);
+    match panda_fs_windows::atomic::write_new(path, &file) {
+        Ok(()) => {}
+        Err(panda_fs_windows::FsError::AlreadyExists) => return Err(KeyStoreError::AlreadyExists),
+        Err(e) => return Err(e.into()),
+    }
+    // Confirma que o que foi persistido volta à mesma chave antes de usá-la.
+    let reread = load(path)?;
+    if reread != key {
+        return Err(KeyStoreError::Corrupt("releitura não confere"));
+    }
+    Ok(key)
+}
+
+/// Lê e desprotege a chave de `path`.
+pub fn load(path: &Path) -> Result<CatalogKey, KeyStoreError> {
+    if !path.exists() {
+        return Err(KeyStoreError::NotFound);
+    }
+    let data = panda_fs_windows::atomic::read_limited(path, MAX_FILE_LEN)?;
+    parse(&data)
+}
+
+fn parse(data: &[u8]) -> Result<CatalogKey, KeyStoreError> {
+    if data.len() < HEADER_LEN {
+        return Err(KeyStoreError::Corrupt("arquivo truncado"));
+    }
+    if &data[0..4] != MAGIC {
+        return Err(KeyStoreError::Corrupt("assinatura desconhecida"));
+    }
+    if data[4] != FORMAT_VERSION {
+        return Err(KeyStoreError::UnsupportedVersion(data[4]));
+    }
+    if data[5] != PROTECTION_DPAPI_USER {
+        return Err(KeyStoreError::Corrupt("tipo de proteção desconhecido"));
+    }
+    if data[6..8] != [0, 0] {
+        return Err(KeyStoreError::Corrupt("campo reservado não zerado"));
+    }
+    let len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    if data.len() != HEADER_LEN + len {
+        return Err(KeyStoreError::Corrupt("tamanho do blob não confere"));
+    }
+    let plain = dpapi::unprotect(&data[HEADER_LEN..], DPAPI_ENTROPY)?;
+    if plain.len() != KEY_LEN {
+        return Err(KeyStoreError::Corrupt("tamanho da chave inválido"));
+    }
+    let mut k = [0u8; KEY_LEN];
+    k.copy_from_slice(&plain);
+    let key = CatalogKey(k);
+    k.zeroize();
+    Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_shows_key() {
+        let k = CatalogKey::from_bytes([0xAB; KEY_LEN]);
+        let s = format!("{k:?}");
+        assert!(!s.to_lowercase().contains("ab"), "{s}");
+    }
+
+    #[test]
+    fn raw_key_format() {
+        let mut b = [0u8; KEY_LEN];
+        b[0] = 0x2b;
+        b[31] = 0xf0;
+        let raw = CatalogKey::from_bytes(b).sqlcipher_raw_key();
+        let s = std::str::from_utf8(&raw).unwrap();
+        assert_eq!(s.len(), 67);
+        assert!(s.starts_with("x'2b00"));
+        assert!(s.ends_with("00f0'"));
+    }
+
+    #[test]
+    fn generated_keys_differ() {
+        assert_ne!(
+            CatalogKey::generate().unwrap(),
+            CatalogKey::generate().unwrap()
+        );
+    }
+
+    #[test]
+    fn create_then_load_roundtrip_and_file_has_no_plain_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("catalog.key");
+        let k = create_new(&p).unwrap();
+        assert_eq!(load(&p).unwrap(), k);
+        let file = std::fs::read(&p).unwrap();
+        assert!(
+            !file.windows(KEY_LEN).any(|w| w == k.0),
+            "chave em claro no arquivo"
+        );
+        let hex = std::str::from_utf8(&k.sqlcipher_raw_key()[2..66])
+            .unwrap()
+            .to_owned();
+        assert!(!String::from_utf8_lossy(&file).contains(&hex));
+    }
+
+    #[test]
+    fn create_new_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("catalog.key");
+        let k = create_new(&p).unwrap();
+        assert!(matches!(create_new(&p), Err(KeyStoreError::AlreadyExists)));
+        assert_eq!(load(&p).unwrap(), k);
+    }
+
+    #[test]
+    fn missing_file_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            load(&dir.path().join("x.key")),
+            Err(KeyStoreError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn corrupted_files_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("catalog.key");
+        create_new(&p).unwrap();
+        let good = std::fs::read(&p).unwrap();
+
+        let mut cases: Vec<(Vec<u8>, &str)> = vec![
+            (good[..6].to_vec(), "truncado"),
+            ([b"XXXX", &good[4..]].concat(), "magic"),
+            (good[..good.len() - 1].to_vec(), "blob truncado"),
+        ];
+        let mut flipped = good.clone();
+        let last = flipped.len() - 5;
+        flipped[last] ^= 0x01;
+        cases.push((flipped, "bit alterado no blob"));
+        let mut newer = good.clone();
+        newer[4] = 99;
+        cases.push((newer, "versão futura"));
+
+        for (bytes, label) in cases {
+            std::fs::write(&p, &bytes).unwrap();
+            let err = load(&p).unwrap_err();
+            assert!(
+                !matches!(err, KeyStoreError::NotFound | KeyStoreError::Fs(_)),
+                "{label}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dpapi_blob_requires_app_entropy() {
+        let blob = dpapi::protect(b"segredo", DPAPI_ENTROPY, "t").unwrap();
+        assert!(dpapi::unprotect(&blob, b"outra entropia").is_err());
+        assert_eq!(
+            &*dpapi::unprotect(&blob, DPAPI_ENTROPY).unwrap(),
+            b"segredo"
+        );
+    }
+}

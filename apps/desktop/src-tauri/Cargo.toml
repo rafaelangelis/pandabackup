@@ -1,0 +1,34 @@
+[package]
+name = "panda-desktop"
+description = "PANDA BACKUP - aplicativo desktop (Tauri 2). Sem lógica crítica de backup."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lib]
+name = "panda_desktop_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "panda-backup"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+panda-catalog.workspace = true
+panda-config.workspace = true
+panda-fs-windows.workspace = true
+panda-logging.workspace = true
+serde.workspace = true
+tauri = { version = "2.13.0", features = [] }
+thiserror.workspace = true
+tracing.workspace = true
+ts-rs.workspace = true
+
+[lints]
+workspace = true

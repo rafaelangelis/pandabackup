@@ -114,3 +114,89 @@ CREATE TABLE file_versions (
 O SQL acima é ilustrativo, não esquema final. Definir tratamento de
 `INTEGER` para tamanhos grandes, criptografia de campos, normalização e
 índices antes de congelar o esquema.
+
+## 8. Implementação atual (Fase 1)
+
+Somente a fundação existe. Tabelas de snapshots, arquivos, chunks etc.
+virão em migrações próprias nas fases seguintes.
+
+### 8.1 Arquivos em `%LOCALAPPDATA%\PandaBackup\catalog\`
+
+| Arquivo | Conteúdo |
+|---|---|
+| `catalog.db` (+ `-wal`, `-shm`) | catálogo SQLCipher 4 (AES-256 + HMAC por página) |
+| `catalog.key` | chave do catálogo protegida por DPAPI (formato abaixo) |
+| `catalog.lock` | lock entre processos durante abertura/migração; nunca apagado |
+| `backups\catalog-vN-pre-vM-<UTC>-<id>.db` | cópia verificada feita antes de cada migração; **nunca apagada automaticamente** |
+
+A pasta `PandaBackup\` recebe DACL protegida `D:P(A;OICI;FA;;;<SID do usuário>)(A;OICI;FA;;;SY)`,
+herdada pelas subpastas. Junctions/symlinks abaixo de `%LOCALAPPDATA%` são recusados.
+
+### 8.2 Formato do `catalog.key` (versão 1)
+
+| Offset | Tamanho | Campo |
+|---|---|---|
+| 0 | 4 | magic `PBCK` |
+| 4 | 1 | versão do formato = 1 |
+| 5 | 1 | proteção: 1 = DPAPI, escopo do usuário atual |
+| 6 | 2 | reservado = 0 |
+| 8 | 4 | tamanho do blob DPAPI (u32 LE) |
+| 12 | n | blob `CryptProtectData` de 32 bytes aleatórios, com entropia adicional `PANDA BACKUP / catalog key / v1` |
+
+Versão desconhecida → erro, sem sobrescrever. A chave nunca é gerada de
+novo sobre um catálogo existente (`catalog.key_missing`). Mudança neste
+formato exige nova versão, leitura da anterior e testes (CLAUDE.md, regra 13).
+
+### 8.3 Abertura
+
+1. Lock exclusivo (`catalog.lock`), espera até 30 s.
+2. Carrega a chave, ou cria uma se **nem** o banco **nem** a chave existirem.
+3. Abre o banco e aplica a chave via `sqlite3_key_v2` (chave bruta `x'…'`
+   montada em buffer zerado após o uso; nunca vira texto SQL).
+4. `cipher_log_level=NONE` (o log nativo do SQLCipher não vai para o stderr),
+   `cipher_compatibility=4`.
+5. Primeira leitura; falha = `catalog.wrong_key_or_not_catalog`.
+6. `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`,
+   `trusted_schema=OFF`, `cell_size_check=ON`, `busy_timeout=5s`, todos conferidos.
+7. Catálogo existente: `PRAGMA quick_check` deve retornar `ok`.
+8. Migrações (8.4), `foreign_key_check` vazio, linha de `catalog_info` garantida.
+
+`Catalog::verify` / `pandabackup-cli catalog verify`: `integrity_check`
+completo, `cipher_integrity_check` (HMAC de todas as páginas),
+`foreign_key_check` e histórico de migrações.
+
+### 8.4 Migrações
+
+- Arquivos `crates/panda-catalog/migrations/NNNN_nome.sql`, embutidos no
+  binário e **imutáveis depois de publicados**.
+- `schema_migrations(version, name, checksum BLAKE3 do SQL, applied_at UTC, app_version)`.
+  `PRAGMA user_version` acompanha a última versão.
+- O histórico gravado tem de ser exatamente 1..n da lista conhecida, com
+  nome e checksum iguais; senão, erro sem alterar nada.
+- Versão maior que a conhecida pelo app → `catalog.newer_than_app` (sem downgrade).
+- Antes de migrar um catálogo existente: cópia via API de backup do SQLite,
+  cifrada com a mesma chave, verificada (`quick_check` + versão) e só então
+  publicada com o nome final. Se a cópia falhar, a migração não roda.
+- Cada migração em transação `IMMEDIATE` própria, com o plano reavaliado
+  dentro dela (concorrência); falha = rollback completo daquela migração
+  e evento `catalog.migration_failed` na auditoria.
+- **Rollback de versão do aplicativo:** um app mais antigo recusa o
+  catálogo mais novo. Procedimento manual (nada é apagado):
+  1. feche o aplicativo e a CLI;
+  2. renomeie `catalog.db`, `catalog.db-wal` e `catalog.db-shm` (se
+     existirem) acrescentando `.vM` ao nome, para guardá-los;
+  3. copie `backups\catalog-vN-pre-vM-….db` para `catalog.db`;
+  4. abra a versão anterior do aplicativo e rode
+     `pandabackup-cli catalog verify`.
+  Alterações feitas depois da migração ficam só no arquivo guardado
+  (o catálogo é reconstruível a partir do repositório nas fases futuras).
+
+### 8.5 Esquema v1 (`0001_init.sql`)
+
+- `catalog_info`: uma linha (`catalog_id` UUID, `created_at`, versão do app que criou).
+- `audit_events`: `id` UUID, `occurred_at` UTC, `kind`, `outcome` (`success`/`failure`),
+  `detail` (≤ 1024 caracteres, sem segredos). Eventos atuais:
+  `catalog.created`, `catalog.backup_created`, `catalog.migrated`,
+  `catalog.migration_failed`, `catalog.verified`.
+
+Timestamps: texto RFC 3339 UTC com microssegundos (`2026-12-04T03:00:00.000000Z`), ordenável.

@@ -1,0 +1,6 @@
+[env]
+# openssl-src (SQLCipher) precisa de Perl nativo Windows. O Perl do Git/MSYS
+# quebra o build com MSVC. Uma variável de ambiente PERL tem precedência.
+PERL = { value = 'C:\Strawberry\perl\bin\perl.exe', force = false }
+# Tipos TypeScript gerados pelo ts-rs (ADR-009) vão para o frontend.
+TS_RS_EXPORT_DIR = { value = "apps/desktop/src/bindings", relative = true }

@@ -42,6 +42,38 @@ compressão, criptografar dados e permitir restauração verificável.
     avance sem minha aprovação."**
 4.  Faça commits frequentes e mantenha os testes verdes.
 
+## Estrutura do código (Fase 1)
+
+```
+Cargo.toml                 workspace Rust (toolchain fixado em rust-toolchain.toml)
+crates/panda-logging       logs JSON rotativos com redaction obrigatória
+crates/panda-config        config TOML versionada, sem segredos, gravação atômica
+crates/panda-fs-windows    pastas do app, DACL restrita, escrita atômica, lock, reparse points
+crates/panda-keystore      chave do catálogo (CSPRNG + DPAPI)
+crates/panda-catalog       catálogo SQLCipher, migrações versionadas, verificação
+apps/panda-cli             pandabackup-cli: paths, catalog status|init|verify
+apps/desktop               Tauri 2 + React + TypeScript (tela de diagnóstico)
+.github/workflows/ci.yml   CI (Windows + cargo-deny)
+scripts/ci-local.ps1       mesmos passos do CI, localmente
+```
+
+## Desenvolvimento
+
+Pré-requisitos e versões: `docs/ENVIRONMENT.md`.
+
+```powershell
+cargo test --workspace                 # testes Rust (gera também src/bindings do frontend)
+cd apps\desktop
+pnpm install --frozen-lockfile
+pnpm tauri dev                         # app em modo desenvolvimento
+pnpm tauri build --no-bundle           # executável release em target\release\panda-backup.exe
+cd ..\..
+cargo run -p panda-cli -- catalog status
+powershell -ExecutionPolicy Bypass -File scripts\ci-local.ps1   # tudo que o CI roda
+```
+
+Dados do aplicativo: `%LOCALAPPDATA%\PandaBackup\` (ver `DATABASE.md` §8).
+
 ## Princípio central
 
 Um backup só é confiável quando pode ser restaurado e validado. Nunca
