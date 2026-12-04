@@ -4,13 +4,17 @@ use std::sync::{Arc, Barrier};
 
 const APP: &str = "0.1.0-test";
 
+/// Última versão real do esquema e a próxima (usada por migrações de teste).
+const LATEST: u32 = 2;
+const NEXT: u32 = 3;
+
 const M2_OK: Migration = Migration {
-    version: 2,
+    version: NEXT,
     name: "teste_ok",
     sql: "CREATE TABLE teste_nova (id INTEGER PRIMARY KEY) STRICT;",
 };
 const M2_FAIL: Migration = Migration {
-    version: 2,
+    version: NEXT,
     name: "teste_falha",
     // A primeira instrução funciona, a segunda falha: tudo deve ser desfeito.
     sql: "CREATE TABLE teste_nova (id INTEGER PRIMARY KEY) STRICT;
@@ -63,7 +67,7 @@ fn audit_kinds(cat: &Catalog) -> Vec<String> {
 #[test]
 fn embedded_migration_list_is_valid() {
     migrations::validate_list(MIGRATIONS).unwrap();
-    assert_eq!(migrations::latest_version(MIGRATIONS), 1);
+    assert_eq!(migrations::latest_version(MIGRATIONS), LATEST);
 }
 
 #[test]
@@ -71,9 +75,9 @@ fn creates_fresh_catalog() {
     let (_d, paths) = fresh();
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
     assert!(rep.created && rep.key_created);
-    assert_eq!(rep.migrations_applied, vec![1]);
+    assert_eq!(rep.migrations_applied, vec![1, 2]);
     assert_eq!(rep.pre_migration_backup, None);
-    assert_eq!(rep.schema_version, 1);
+    assert_eq!(rep.schema_version, LATEST);
     assert_eq!(cat.info().catalog_id.len(), 36);
     assert_eq!(cat.info().created_by_app_version, APP);
     assert_eq!(audit_kinds(&cat), vec!["catalog.created"]);
@@ -182,8 +186,8 @@ fn newer_catalog_is_refused_without_changes() {
     {
         let c = raw_conn(&paths);
         c.execute(
-            "INSERT INTO schema_migrations VALUES (2, 'futura', ?1, '2030-01-01T00:00:00.000000Z', '9.0.0')",
-            ["f".repeat(64)],
+            "INSERT INTO schema_migrations VALUES (?2, 'futura', ?1, '2030-01-01T00:00:00.000000Z', '9.0.0')",
+            rusqlite::params!["f".repeat(64), NEXT],
         )
         .unwrap();
     }
@@ -192,8 +196,8 @@ fn newer_catalog_is_refused_without_changes() {
         matches!(
             err,
             CatalogError::NewerThanApp {
-                catalog_version: 2,
-                app_version: 1
+                catalog_version: NEXT,
+                app_version: LATEST
             }
         ),
         "{err:?}"
@@ -206,7 +210,7 @@ fn newer_catalog_is_refused_without_changes() {
     let n: i64 = c
         .query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(n, 2);
+    assert_eq!(n, i64::from(NEXT));
     assert!(!paths.backups.exists());
 }
 
@@ -238,15 +242,18 @@ fn migration_with_backup_succeeds_and_backup_is_restorable() {
     assert!(matches!(
         inspect_with(&paths, &list).unwrap(),
         CatalogStatus::NeedsMigration {
-            schema_version: 1,
-            app_version: 2
+            schema_version: LATEST,
+            app_version: NEXT
         }
     ));
     let (cat, rep) = open_or_create_with(&paths, APP, &list).unwrap();
-    assert_eq!(rep.migrations_applied, vec![2]);
-    assert_eq!(rep.schema_version, 2);
+    assert_eq!(rep.migrations_applied, vec![NEXT]);
+    assert_eq!(rep.schema_version, NEXT);
     let name = rep.pre_migration_backup.clone().unwrap();
-    assert!(name.starts_with("catalog-v1-pre-v2-"), "{name}");
+    assert!(
+        name.starts_with(&format!("catalog-v{LATEST}-pre-v{NEXT}-")),
+        "{name}"
+    );
     let kinds = audit_kinds(&cat);
     assert!(kinds.contains(&"catalog.backup_created".to_owned()));
     assert!(kinds.contains(&"catalog.migrated".to_owned()));
@@ -259,7 +266,7 @@ fn migration_with_backup_succeeds_and_backup_is_restorable() {
     let v: u32 = backup
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 1);
+    assert_eq!(v, LATEST);
     assert!(!table_exists(&backup, "teste_nova"));
     let bid: String = backup
         .query_row("SELECT catalog_id FROM catalog_info", [], |r| r.get(0))
@@ -287,7 +294,7 @@ fn failed_migration_rolls_back_completely() {
 
     let err = open_or_create_with(&paths, APP, &list_with(M2_FAIL)).unwrap_err();
     assert!(
-        matches!(err, CatalogError::MigrationFailed { version: 2, .. }),
+        matches!(err, CatalogError::MigrationFailed { version: NEXT, .. }),
         "{err:?}"
     );
 
@@ -299,11 +306,11 @@ fn failed_migration_rolls_back_completely() {
     let v: u32 = c
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 1);
+    assert_eq!(v, LATEST);
     let n: i64 = c
         .query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(n, 1);
+    assert_eq!(n, i64::from(LATEST));
     let failures: i64 = c
         .query_row(
             "SELECT count(*) FROM audit_events WHERE kind='catalog.migration_failed' AND outcome='failure'",
@@ -413,7 +420,7 @@ fn concurrent_first_open_creates_exactly_one_catalog() {
         .iter()
         .flat_map(|(_, r)| r.migrations_applied.clone())
         .collect();
-    assert_eq!(migrated, vec![1]);
+    assert_eq!(migrated, vec![1, 2]);
 }
 
 #[test]
@@ -426,7 +433,7 @@ fn inspect_reports_states_without_creating_anything() {
     drop(cat);
     match inspect(&paths).unwrap() {
         CatalogStatus::UpToDate {
-            schema_version: 1,
+            schema_version: LATEST,
             info: Some(info),
         } => assert_eq!(info.catalog_id, id),
         other => panic!("{other:?}"),
@@ -465,10 +472,16 @@ fn close_checkpoints_wal_into_main_file() {
 /// pode mudar nunca. Se este teste falhar, alguém editou 0001_init.sql.
 #[test]
 fn published_migration_checksums_are_frozen() {
-    let frozen: &[(u32, &str)] = &[(
-        1,
-        "bdfadc3acdbdd7076cb2982273e1f0377454a6219f29af12c881d0bc339d092f",
-    )];
+    let frozen: &[(u32, &str)] = &[
+        (
+            1,
+            "bdfadc3acdbdd7076cb2982273e1f0377454a6219f29af12c881d0bc339d092f",
+        ),
+        (
+            2,
+            "ebd93aeb41d90ddace44300909e13b3b3b67a9c8c52602755ff45184aa1f5dc6",
+        ),
+    ];
     for (version, expected) in frozen {
         let m = MIGRATIONS.iter().find(|m| m.version == *version).unwrap();
         assert_eq!(m.checksum(), *expected, "migração {version} foi alterada");
@@ -488,4 +501,118 @@ fn checksum_ignores_crlf_line_endings() {
         sql: "CREATE TABLE a (x);\r\nCREATE TABLE b (y);\r\n",
     };
     assert_eq!(lf.checksum(), crlf.checksum());
+}
+
+// ------------------------------------------------ repositórios e snapshots
+
+const REPO: &str = "11111111-1111-4111-8111-111111111111";
+
+fn snap(id: &str, status: SnapshotStatus) -> SnapshotRecord {
+    let committed = matches!(status, SnapshotStatus::Committed | SnapshotStatus::Degraded);
+    SnapshotRecord {
+        id: id.into(),
+        repository_id: REPO.into(),
+        status,
+        started_at: Some("2026-12-04T10:00:00.000000Z".into()),
+        committed_at: committed.then(|| "2026-12-04T10:00:01.000000Z".into()),
+        manifest_id: committed.then(|| "a".repeat(64)),
+        entry_count: committed.then_some(3),
+        logical_bytes: committed.then_some(u64::from(u32::MAX) + 10),
+        status_detail: None,
+    }
+}
+
+#[test]
+fn v1_catalog_migrates_to_v2_with_backup_and_keeps_data() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..1]).unwrap();
+    cat.record_audit("teste.antes", true, None).unwrap();
+    let id = cat.info().catalog_id.clone();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![2]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v1-pre-v2-")
+    );
+    assert_eq!(cat.info().catalog_id, id);
+    assert!(audit_kinds(&cat).contains(&"teste.antes".to_owned()));
+    assert!(table_exists(&cat.conn, "repositories"));
+    assert!(table_exists(&cat.conn, "snapshots"));
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn repositories_and_snapshots_roundtrip() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert!(
+        cat.upsert_repository(REPO, r"D:\Backup\repo", 1, "2026-12-04T09:00:00.000000Z")
+            .unwrap()
+    );
+    assert!(
+        !cat.upsert_repository(REPO, r"E:\movido", 1, "2026-12-04T09:00:00.000000Z")
+            .unwrap()
+    );
+    let repos = cat.repositories().unwrap();
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0].location, r"E:\movido");
+
+    let a = "22222222-2222-4222-8222-222222222222";
+    let b = "33333333-3333-4333-8333-333333333333";
+    cat.insert_pending_snapshot(a, REPO, "2026-12-04T10:00:00.000000Z")
+        .unwrap();
+    assert_eq!(
+        cat.snapshot(a).unwrap().unwrap().status,
+        SnapshotStatus::Pending
+    );
+    cat.put_snapshots(&[
+        snap(a, SnapshotStatus::Committed),
+        snap(b, SnapshotStatus::Failed),
+    ])
+    .unwrap();
+    let got = cat.snapshot(a).unwrap().unwrap();
+    assert_eq!(got, snap(a, SnapshotStatus::Committed));
+    assert_eq!(cat.snapshots(REPO).unwrap().len(), 2);
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn committed_snapshot_cannot_go_back_and_needs_manifest() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let a = "22222222-2222-4222-8222-222222222222";
+    cat.put_snapshots(&[snap(a, SnapshotStatus::Committed)])
+        .unwrap();
+    for back in [SnapshotStatus::Pending, SnapshotStatus::Failed] {
+        let mut r = snap(a, back);
+        r.committed_at = None;
+        r.manifest_id = None;
+        assert!(cat.put_snapshots(&[r]).is_err(), "{back:?}");
+    }
+    // Lote é atômico: um item inválido desfaz o lote inteiro.
+    let b = "33333333-3333-4333-8333-333333333333";
+    let mut bad = snap(a, SnapshotStatus::Failed);
+    bad.committed_at = None;
+    assert!(
+        cat.put_snapshots(&[snap(b, SnapshotStatus::Failed), bad])
+            .is_err()
+    );
+    assert!(cat.snapshot(b).unwrap().is_none());
+    // Concluído → degradado → concluído é permitido.
+    cat.put_snapshots(&[snap(a, SnapshotStatus::Degraded)])
+        .unwrap();
+    cat.put_snapshots(&[snap(a, SnapshotStatus::Committed)])
+        .unwrap();
+    // "committed" sem manifest é recusado pelo esquema.
+    let c = "44444444-4444-4444-8444-444444444444";
+    let mut no_manifest = snap(c, SnapshotStatus::Committed);
+    no_manifest.manifest_id = None;
+    assert!(cat.put_snapshots(&[no_manifest]).is_err());
+    // Snapshot de repositório desconhecido viola a chave estrangeira.
+    let mut orphan = snap(c, SnapshotStatus::Failed);
+    orphan.repository_id = "55555555-5555-4555-8555-555555555555".into();
+    assert!(cat.put_snapshots(&[orphan]).is_err());
 }

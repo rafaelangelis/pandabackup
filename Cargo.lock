@@ -2382,12 +2382,15 @@ dependencies = [
  "clap",
  "panda-catalog",
  "panda-config",
+ "panda-engine",
  "panda-fs-windows",
  "panda-keystore",
  "panda-logging",
+ "panda-repository",
  "serde",
  "serde_json",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -2416,6 +2419,20 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "ts-rs",
+]
+
+[[package]]
+name = "panda-engine"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "panda-catalog",
+ "panda-repository",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2449,6 +2466,21 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "panda-repository"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "panda-fs-windows",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

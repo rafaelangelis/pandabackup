@@ -1,8 +1,13 @@
-//! `pandabackup-cli`: inspeção e verificação do catálogo.
+//! `pandabackup-cli`: catálogo, repositório e snapshots.
 //!
 //! Nenhum comando apaga ou sobrescreve dados. `catalog init` só cria o
-//! que falta e aplica migrações (com cópia prévia verificada).
+//! que falta e aplica migrações (com cópia prévia verificada). Abrir um
+//! repositório pode concluir ou abandonar operações interrompidas (journal)
+//! e remover temporários de gravações incompletas; objetos nunca são
+//! apagados.
 #![allow(clippy::print_stdout)]
+
+mod repo_cmds;
 
 use clap::{Parser, Subcommand};
 use panda_catalog::{Catalog, CatalogError, CatalogPaths, CatalogStatus};
@@ -11,7 +16,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser, Debug)]
 #[command(
@@ -38,6 +43,12 @@ enum Command {
     /// Operações do catálogo.
     #[command(subcommand)]
     Catalog(CatalogCmd),
+    /// Repositórios (formato experimental, sem criptografia, nesta fase).
+    #[command(subcommand)]
+    Repo(repo_cmds::RepoCmd),
+    /// Snapshots de um repositório.
+    #[command(subcommand)]
+    Snapshot(repo_cmds::SnapshotCmd),
 }
 
 #[derive(Subcommand, Debug)]
@@ -50,6 +61,12 @@ enum CatalogCmd {
     /// estrangeiras, histórico de migrações). Código de saída 2 se houver
     /// problemas.
     Verify,
+    /// Corrige o catálogo a partir do que o repositório realmente contém
+    /// (reconstrói o índice se o catálogo foi perdido).
+    Sync {
+        /// Pasta do repositório.
+        repo: PathBuf,
+    },
 }
 
 #[derive(Serialize)]
@@ -102,15 +119,18 @@ fn init_logging(dirs: &AppDirs) -> Option<panda_logging::LogGuard> {
     .ok()
 }
 
-type CmdResult = Result<ExitCode, (&'static str, String)>;
+pub(crate) type CmdResult = Result<ExitCode, (&'static str, String)>;
 
-fn cat_err(e: CatalogError) -> (&'static str, String) {
+pub(crate) fn cat_err(e: CatalogError) -> (&'static str, String) {
     (e.code(), e.to_string())
 }
 
 fn run(cli: &Cli, dirs: &AppDirs) -> CmdResult {
     let paths = CatalogPaths::in_dir(&dirs.catalog);
     match &cli.command {
+        Command::Repo(cmd) => repo_cmds::run_repo(cli.json, dirs, cmd),
+        Command::Snapshot(cmd) => repo_cmds::run_snapshot(cli.json, dirs, cmd),
+        Command::Catalog(CatalogCmd::Sync { repo }) => repo_cmds::run_sync(cli.json, dirs, repo),
         Command::Paths => {
             #[derive(Serialize)]
             struct P<'a> {
@@ -237,7 +257,7 @@ fn run(cli: &Cli, dirs: &AppDirs) -> CmdResult {
     }
 }
 
-fn print_json<T: Serialize>(v: &T) {
+pub(crate) fn print_json<T: Serialize>(v: &T) {
     match serde_json::to_string_pretty(v) {
         Ok(s) => println!("{s}"),
         Err(e) => eprintln!("erro ao serializar saída: {e}"),

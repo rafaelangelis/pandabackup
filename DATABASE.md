@@ -115,10 +115,11 @@ O SQL acima é ilustrativo, não esquema final. Definir tratamento de
 `INTEGER` para tamanhos grandes, criptografia de campos, normalização e
 índices antes de congelar o esquema.
 
-## 8. Implementação atual (Fase 1)
+## 8. Implementação atual (Fases 1–2)
 
-Somente a fundação existe. Tabelas de snapshots, arquivos, chunks etc.
-virão em migrações próprias nas fases seguintes.
+Fundação (Fase 1) e repositórios/snapshots (Fase 2, migração 0002).
+Tabelas de arquivos, versões, chunks etc. virão em migrações próprias nas
+fases seguintes.
 
 ### 8.1 Arquivos em `%LOCALAPPDATA%\PandaBackup\catalog\`
 
@@ -188,8 +189,9 @@ completo, `cipher_integrity_check` (HMAC de todas as páginas),
   3. copie `backups\catalog-vN-pre-vM-….db` para `catalog.db`;
   4. abra a versão anterior do aplicativo e rode
      `pandabackup-cli catalog verify`.
-  Alterações feitas depois da migração ficam só no arquivo guardado
-  (o catálogo é reconstruível a partir do repositório nas fases futuras).
+  Alterações feitas depois da migração ficam só no arquivo guardado.
+  Repositórios e snapshots podem ser reconstruídos com
+  `pandabackup-cli catalog sync <repositório>` (8.6).
 
 ### 8.5 Esquema v1 (`0001_init.sql`)
 
@@ -200,3 +202,27 @@ completo, `cipher_integrity_check` (HMAC de todas as páginas),
   `catalog.migration_failed`, `catalog.verified`.
 
 Timestamps: texto RFC 3339 UTC com microssegundos (`2026-12-04T03:00:00.000000Z`), ordenável.
+
+### 8.6 Esquema v2 (`0002_repositories_snapshots.sql`, Fase 2)
+
+- `repositories`: `id` (UUID do cabeçalho do repositório), `location`
+  (caminho da pasta; sensível, o catálogo é cifrado), `format_version`,
+  `created_at`, `registered_at`, `last_opened_at`.
+- `snapshots`: `id`, `repository_id` (FK), `status`
+  (`pending`/`committed`/`failed`/`degraded`), `started_at`,
+  `committed_at`, `manifest_id`, `entry_count`, `logical_bytes`,
+  `status_detail` (≤ 1024), `updated_at`.
+  - `CHECK`: `committed` exige `committed_at` e `manifest_id`.
+  - Gatilho `snapshots_committed_is_final`: `committed` nunca volta a
+    `pending`/`failed` (pode virar `degraded` e voltar).
+  - Índice `snapshots_by_repository (repository_id, started_at DESC)`.
+- **Fonte da verdade:** os registros de commit do repositório
+  (REPOSITORY_FORMAT.md §10). A sincronização (ao abrir o repositório e
+  em `catalog sync`) corrige o catálogo: commit desconhecido → inserido;
+  `pending` sem commit → `failed`; `committed` cujo commit sumiu →
+  `degraded`. Num catálogo novo/perdido, ela reconstrói tudo.
+- Eventos de auditoria novos: `repository.created`, `repository.recovered`,
+  `repository.verified_quick`, `repository.verified_full`,
+  `snapshot.committed`, `snapshot.failed`.
+- Migração de um catálogo v1 existente: cópia prévia verificada em
+  `backups\catalog-v1-pre-v2-….db` (8.4), dados preservados.

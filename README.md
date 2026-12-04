@@ -42,7 +42,7 @@ compressão, criptografar dados e permitir restauração verificável.
     avance sem minha aprovação."**
 4.  Faça commits frequentes e mantenha os testes verdes.
 
-## Estrutura do código (Fase 1)
+## Estrutura do código (Fases 1–2)
 
 ```
 Cargo.toml                 workspace Rust (toolchain fixado em rust-toolchain.toml)
@@ -51,7 +51,9 @@ crates/panda-config        config TOML versionada, sem segredos, gravação atô
 crates/panda-fs-windows    pastas do app, DACL restrita, escrita atômica, lock, reparse points
 crates/panda-keystore      chave do catálogo (CSPRNG + DPAPI)
 crates/panda-catalog       catálogo SQLCipher, migrações versionadas, verificação
-apps/panda-cli             pandabackup-cli: paths, catalog status|init|verify
+crates/panda-repository    formato do repositório v1, commit transacional, recuperação, verificação
+crates/panda-engine        liga repositório e catálogo (snapshots, sincronização)
+apps/panda-cli             pandabackup-cli: paths, catalog, repo, snapshot
 apps/desktop               Tauri 2 + React + TypeScript (tela de diagnóstico)
 .github/workflows/ci.yml   CI (Windows + cargo-deny)
 scripts/ci-local.ps1       mesmos passos do CI, localmente
@@ -69,6 +71,10 @@ pnpm tauri dev                         # app em modo desenvolvimento
 pnpm tauri build --no-bundle           # executável release em target\release\panda-backup.exe
 cd ..\..
 cargo run -p panda-cli -- catalog status
+cargo run -p panda-cli -- repo init D:\teste\repo         # repositório EXPERIMENTAL, sem criptografia
+cargo run -p panda-cli -- snapshot create D:\teste\repo --file C:\algum\arquivo.txt
+cargo run -p panda-cli -- snapshot list D:\teste\repo
+cargo run -p panda-cli -- repo verify D:\teste\repo --full
 powershell -ExecutionPolicy Bypass -File scripts\ci-local.ps1   # tudo que o CI roda
 ```
 

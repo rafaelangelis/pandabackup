@@ -30,11 +30,18 @@ impl Migration {
 }
 
 /// Lista oficial, em ordem. Só cresce; itens publicados nunca mudam.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "init",
-    sql: include_str!("../migrations/0001_init.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "init",
+        sql: include_str!("../migrations/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "repositories_snapshots",
+        sql: include_str!("../migrations/0002_repositories_snapshots.sql"),
+    },
+];
 
 /// Versão de esquema que esta build do aplicativo produz.
 pub fn latest_version(list: &[Migration]) -> u32 {

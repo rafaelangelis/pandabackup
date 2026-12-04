@@ -238,6 +238,58 @@ consolidado e última linha de log perdida. Corrigido no evento
 `RunEvent::Exit`: `Catalog::close()` explícito (checkpoint do WAL) e
 esvaziamento da fila de logs.
 
+## ADR-012 --- Repositório local v1: experimental, sem criptografia (Fase 2, aceito)
+
+**Contexto.** A Fase 2 pede formato versionado, commit transacional,
+verificação e catálogo, mas compressão/criptografia são da Fase 7 e
+chunking/HMAC da Fase 6 (CLAUDE.md, regra 3: não antecipar). O formato
+precisa existir agora e continuar legível depois.
+
+**Opções.** (1) Esperar a Fase 7 para gravar qualquer coisa. (2) Formato
+provisório sem compromisso de leitura futura. (3) Formato v1 completo e
+versionado, sem criptografia, marcado como experimental, com promessa de
+leitura futura.
+
+**Escolha.** Opção 3, aprovada pelo usuário em 2026-12-04, com estes
+pontos (REPOSITORY_FORMAT.md §10):
+- Envelope binário único (magic, versão, codec, criptografia, tamanho,
+  BLAKE3) para todos os arquivos; codec e criptografia já têm campo
+  (0 = nenhum) para as Fases 6–7.
+- Identificador = BLAKE3 do envelope (provisório; HMAC com chave na
+  Fase 6/7, em nova versão de formato).
+- Segmentação fixa de 8 MiB (sem CDC): limita memória e tamanho de objeto
+  e já dá ao manifest a forma de "sequência de pedaços".
+- Manifest/commit/journal em JSON com campos desconhecidos recusados.
+- Um snapshot existe se e só se `commits\<uuid>` é válido; journal +
+  recuperação na abertura; órfãos nunca apagados nesta fase.
+- Catálogo é índice: sincronização a partir do repositório na abertura e
+  em `catalog sync` (resolve também o risco R3).
+- Sincronização rápida não promove `degraded` → `committed`; só a
+  verificação completa limpa o estado.
+- Comando `snapshot create --file` **experimental** (arquivos soltos, sem
+  pastas nem restauração) para teste manual.
+
+**Consequências.** Repositórios v1 não protegem confidencialidade nem
+autenticidade e não devem receber dados reais (aviso no cabeçalho e na
+CLI). Versões futuras precisam continuar lendo o v1 para verificar e
+restaurar. Pontos de falha injetáveis ficam atrás da feature
+`fault-injection`, habilitada só por dev-dependencies de teste.
+
+**Testes.** Erro injetado e queda real do processo (processo filho
+encerrado sem destrutores) em cada um dos 11 pontos do protocolo; após
+reabrir, nenhum snapshot falso aparece como concluído e os anteriores
+continuam íntegros. Corrupção (bit, truncamento, remoção de objeto,
+manifest alterado/removido, commit alterado) degrada só o snapshot
+afetado. Nomes Unicode, longos e com surrogates isolados. Reconstrução do
+catálogo a partir do repositório. Uma leitura independente (script Python
+seguindo só a especificação) remontou os arquivos de um snapshot de
+demonstração byte a byte. Testes de mutação: (a) sincronização sem marcar
+`pending` como `failed` e (b) commit publicado antes do manifest — os
+dois foram detectados pela suíte.
+
+**Dependências.** Nenhuma nova (blake3, serde_json, uuid, time já
+estavam na ADR-011).
+
 ## ADRs pendentes
 
 -   Algoritmo AEAD definitivo e estratégia de nonce (Fase 7).

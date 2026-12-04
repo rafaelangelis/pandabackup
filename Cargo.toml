@@ -6,6 +6,8 @@ members = [
     "crates/panda-fs-windows",
     "crates/panda-keystore",
     "crates/panda-catalog",
+    "crates/panda-repository",
+    "crates/panda-engine",
     "apps/panda-cli",
     "apps/desktop/src-tauri",
 ]
@@ -25,6 +27,8 @@ panda-config = { path = "crates/panda-config" }
 panda-fs-windows = { path = "crates/panda-fs-windows" }
 panda-keystore = { path = "crates/panda-keystore" }
 panda-catalog = { path = "crates/panda-catalog" }
+panda-repository = { path = "crates/panda-repository" }
+panda-engine = { path = "crates/panda-engine" }
 
 # Externas (justificativas em DECISIONS.md, ADR-008 e ADR-011)
 blake3 = "1.8.9"

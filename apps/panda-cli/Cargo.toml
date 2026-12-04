@@ -1,6 +1,6 @@
 [package]
 name = "panda-cli"
-description = "Ferramenta de linha de comando do PANDA BACKUP (inspeção e verificação)"
+description = "Ferramenta de linha de comando do PANDA BACKUP (catálogo, repositório e snapshots)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,10 +16,13 @@ path = "src/main.rs"
 clap.workspace = true
 panda-catalog.workspace = true
 panda-config.workspace = true
+panda-engine.workspace = true
 panda-fs-windows.workspace = true
 panda-logging.workspace = true
+panda-repository.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 panda-keystore.workspace = true

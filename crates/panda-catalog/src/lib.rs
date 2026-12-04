@@ -15,6 +15,9 @@
 //! deverá poder ser reconstruído a partir dos manifests do repositório.
 
 pub mod migrations;
+mod records;
+
+pub use records::{RepositoryRecord, SnapshotRecord, SnapshotStatus};
 
 use migrations::{MIGRATIONS, Migration};
 use panda_keystore::CatalogKey;

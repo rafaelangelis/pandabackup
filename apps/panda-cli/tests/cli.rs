@@ -38,7 +38,7 @@ fn init_status_verify_roundtrip() {
     assert!(o.status.success(), "{}", stderr(&o));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["report"]["created"], true);
-    assert_eq!(v["report"]["schemaVersion"], 1);
+    assert_eq!(v["report"]["schemaVersion"], 2);
     let id = v["info"]["catalogId"].as_str().unwrap().to_owned();
 
     let o = cli(base.path(), &["--json", "catalog", "init"]);
@@ -50,7 +50,7 @@ fn init_status_verify_roundtrip() {
     let o = cli(base.path(), &["--json", "catalog", "status"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["state"], "upToDate");
-    assert_eq!(v["schemaVersion"], 1);
+    assert_eq!(v["schemaVersion"], 2);
 
     let o = cli(base.path(), &["catalog", "verify"]);
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
@@ -129,4 +129,168 @@ fn paths_command_lists_dirs() {
     let o = cli(base.path(), &["paths"]);
     assert!(o.status.success());
     assert!(stdout(&o).contains("PandaBackup"));
+}
+
+// ------------------------------------------------ repositório e snapshots
+
+fn json(o: &Output) -> serde_json::Value {
+    assert!(o.status.success(), "{}{}", stdout(o), stderr(o));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+#[test]
+fn repository_and_snapshot_end_to_end() {
+    let base = tempfile::tempdir().unwrap();
+    let repo = base.path().join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let src = base.path().join("origem");
+    std::fs::create_dir(&src).unwrap();
+    let a = src.join("relatório.txt");
+    std::fs::write(&a, b"conteudo").unwrap();
+    let big = src.join("grande.bin");
+    std::fs::write(&big, vec![7u8; 9 * 1024 * 1024]).unwrap();
+
+    let o = cli(base.path(), &["repo", "init", repo_s]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("SEM criptografia"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("somente este usuário"));
+
+    let o = cli(
+        base.path(),
+        &[
+            "snapshot",
+            "create",
+            repo_s,
+            "--file",
+            a.to_str().unwrap(),
+            "--file",
+            big.to_str().unwrap(),
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("SEM criptografia"));
+    assert!(stdout(&o).contains("Snapshot concluído"));
+
+    let list = json(&cli(base.path(), &["--json", "snapshot", "list", repo_s]));
+    let arr = list.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["status"], "committed");
+    assert_eq!(arr[0]["entryCount"], 2);
+    let id = arr[0]["id"].as_str().unwrap().to_owned();
+
+    let show = json(&cli(
+        base.path(),
+        &["--json", "snapshot", "show", repo_s, &id],
+    ));
+    let entries = show["manifest"]["entries"].as_array().unwrap();
+    let grande = entries
+        .iter()
+        .find(|e| e["path"][0] == "grande.bin")
+        .unwrap();
+    assert_eq!(grande["segments"].as_array().unwrap().len(), 2);
+
+    let o = cli(base.path(), &["repo", "verify", repo_s, "--full"]);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("Resultado: OK"));
+    assert!(stdout(&o).contains(&format!("{} bytes", 8 + 9 * 1024 * 1024)));
+
+    let repos = json(&cli(base.path(), &["--json", "repo", "list"]));
+    assert_eq!(repos.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn corruption_gives_exit_code_2_and_marks_snapshot_degraded() {
+    let base = tempfile::tempdir().unwrap();
+    let repo = base.path().join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let f = base.path().join("a.txt");
+    std::fs::write(&f, b"dados").unwrap();
+    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    assert!(
+        cli(
+            base.path(),
+            &["snapshot", "create", repo_s, "--file", f.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    // Altera um byte do conteúdo do único objeto.
+    let objects = repo.join("objects");
+    let sub = std::fs::read_dir(&objects)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let obj = std::fs::read_dir(sub.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mut b = std::fs::read(obj.path()).unwrap();
+    b[16] ^= 1;
+    std::fs::write(obj.path(), b).unwrap();
+
+    let o = cli(base.path(), &["repo", "verify", repo_s]);
+    assert_eq!(o.status.code(), Some(0), "rápida não relê conteúdo");
+    let o = cli(base.path(), &["repo", "verify", repo_s, "--full"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
+    assert!(stdout(&o).contains("object.corrupt"), "{}", stdout(&o));
+    let list = json(&cli(base.path(), &["--json", "snapshot", "list", repo_s]));
+    assert_eq!(list[0]["status"], "degraded");
+}
+
+#[test]
+fn init_refuses_non_empty_folder_and_create_refuses_folders() {
+    let base = tempfile::tempdir().unwrap();
+    let busy = base.path().join("ocupada");
+    std::fs::create_dir(&busy).unwrap();
+    std::fs::write(busy.join("meu.txt"), b"x").unwrap();
+    let o = cli(base.path(), &["repo", "init", busy.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("repo.not_empty"));
+    assert_eq!(std::fs::read(busy.join("meu.txt")).unwrap(), b"x");
+
+    let repo = base.path().join("repo");
+    let repo_s = repo.to_str().unwrap();
+    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    let o = cli(
+        base.path(),
+        &[
+            "snapshot",
+            "create",
+            repo_s,
+            "--file",
+            busy.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("engine.source_file"), "{}", stderr(&o));
+    let o = cli(base.path(), &["snapshot", "list", repo_s]);
+    assert!(stdout(&o).contains("Nenhum snapshot"));
+    let o = cli(base.path(), &["snapshot", "list", busy.to_str().unwrap()]);
+    assert!(stderr(&o).contains("repo.not_a_repository"));
+}
+
+#[test]
+fn catalog_sync_rebuilds_lost_catalog() {
+    let base = tempfile::tempdir().unwrap();
+    let repo = base.path().join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let f = base.path().join("a.txt");
+    std::fs::write(&f, b"dados").unwrap();
+    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    assert!(
+        cli(
+            base.path(),
+            &["snapshot", "create", repo_s, "--file", f.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    // Outro "computador": pasta de dados nova, mesmo repositório.
+    let other = tempfile::tempdir().unwrap();
+    let v = json(&cli(other.path(), &["--json", "catalog", "sync", repo_s]));
+    assert_eq!(v["sync"]["discovered"], 1);
+    let list = json(&cli(other.path(), &["--json", "snapshot", "list", repo_s]));
+    assert_eq!(list[0]["status"], "committed");
 }
