@@ -50,6 +50,8 @@ pub struct SnapshotWriter<'r> {
     objects: HashSet<Id>,
     new_objects: u64,
     reused_objects: u64,
+    /// Arquivos trazidos de um snapshot anterior sem reler a origem.
+    carried_entries: u64,
     buf: Vec<u8>,
 }
 
@@ -82,6 +84,9 @@ pub struct CommitOutcome {
     /// Objetos que já existiam com o mesmo conteúdo (verificados antes de
     /// serem reaproveitados).
     pub reused_objects: u64,
+    /// Arquivos trazidos de um snapshot anterior (sem reler a origem;
+    /// objetos conferidos por existência).
+    pub carried_entries: u64,
     /// `false` se o journal não pôde ser removido (o snapshot está
     /// concluído; a próxima abertura limpa o journal).
     pub journal_cleared: bool,
@@ -133,6 +138,7 @@ impl Repository {
             objects: HashSet::new(),
             new_objects: 0,
             reused_objects: 0,
+            carried_entries: 0,
             buf: Vec::new(),
         })
     }
@@ -360,6 +366,61 @@ impl SnapshotWriter<'_> {
         Ok(added)
     }
 
+    /// Põe no manifest um arquivo de um snapshot anterior **sem reler a
+    /// origem** (backup incremental). Cada pedaço precisa existir no
+    /// repositório; nenhum objeto é apagado nesta fase, então um objeto que
+    /// existe continua existindo. Datas e atributos são os de agora.
+    pub fn push_existing(
+        &mut self,
+        entry: &Entry,
+        times: Option<Times>,
+        attributes: Option<u32>,
+    ) -> Result<AddedEntry, RepoError> {
+        if entry.kind != EntryKind::File {
+            return Err(RepoError::InvalidEntryPath(format!(
+                "{}: só arquivos podem ser reaproveitados",
+                entry.display_path()
+            )));
+        }
+        let key = self.check_new_path(&entry.path)?;
+        let hash = entry
+            .content_hash
+            .clone()
+            .ok_or_else(|| RepoError::InvalidEntryPath(entry.display_path()))?;
+        let mut ids = Vec::with_capacity(entry.segments.len());
+        for s in &entry.segments {
+            let id = Id::parse(&s.object_id)
+                .ok_or_else(|| RepoError::InvalidEntryPath(entry.display_path()))?;
+            if !self.repo.paths.object(id).is_file() {
+                return Err(RepoError::ObjectMissing(id.to_hex()));
+            }
+            ids.push(id);
+        }
+        for id in ids {
+            if self.objects.insert(id) {
+                self.reused_objects += 1;
+            }
+        }
+        self.carried_entries += 1;
+        let added = AddedEntry {
+            path: entry.display_path(),
+            size: entry.size,
+            content_hash: hash.clone(),
+            segments: entry.segments.len(),
+        };
+        self.entries.push(Entry {
+            path: entry.path.clone(),
+            kind: EntryKind::File,
+            size: entry.size,
+            content_hash: Some(hash),
+            segments: entry.segments.clone(),
+            times,
+            attributes: attributes.map(|a| a & format::ATTRIBUTE_MASK),
+        });
+        self.seen.insert(key, false);
+        Ok(added)
+    }
+
     /// Atalho: captura e adiciona sem metadados. Falha de leitura da origem
     /// vira erro.
     pub fn add_file(
@@ -457,6 +518,7 @@ impl SnapshotWriter<'_> {
             commit,
             new_objects: self.new_objects,
             reused_objects: self.reused_objects,
+            carried_entries: self.carried_entries,
             journal_cleared,
         })
     }

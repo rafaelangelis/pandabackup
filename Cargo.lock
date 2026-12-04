@@ -2386,6 +2386,7 @@ dependencies = [
  "panda-fs-windows",
  "panda-keystore",
  "panda-logging",
+ "panda-monitor",
  "panda-repository",
  "panda-restore",
  "serde",
@@ -2469,6 +2470,22 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "panda-monitor"
+version = "0.1.0"
+dependencies = [
+ "panda-catalog",
+ "panda-engine",
+ "panda-fs-windows",
+ "panda-monitor",
+ "panda-repository",
+ "panda-restore",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

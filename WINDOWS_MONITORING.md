@@ -75,8 +75,8 @@ desconhecidas, nunca fingir que não ocorreram.
 
 ## 9. Política implementada no backup de pasta (Fase 3)
 
-Sem monitoramento ainda (Fase 4): o backup é sob demanda
-(`snapshot create --dir`). O que não é copiado vai para a lista
+Vale tanto para o backup sob demanda (`snapshot create --dir`) quanto
+para os ciclos do monitor (§10). O que não é copiado vai para a lista
 `skipped` do manifest, com o motivo; nada é ignorado em silêncio.
 
 | Item | Tratamento |
@@ -97,3 +97,72 @@ escrita; quem já o tinha aberto para escrita faz a abertura falhar
 (`inUse`). Tamanho e data de modificação são conferidos antes e depois.
 Arquivos comuns são abertos sem seguir reparse points: se um arquivo
 virar link entre a listagem e a abertura, ele é recusado (`link`).
+
+## 10. Monitoramento implementado (Fase 4)
+
+Comandos: `monitor add <repo> --dir <pasta> [--estabilidade 10s]
+[--teto 5m] [--conferencia 1h]`, `monitor run` (primeiro plano, Ctrl+C
+para parar em ordem), `monitor status`, `monitor remove <id>` (nenhum
+backup é apagado). Agente em segundo plano, início com o Windows, bandeja
+e USN Journal ficam para depois (ADR-014).
+
+**Vigia.** `ReadDirectoryChangesW` assíncrono (overlapped) na raiz, com
+subpastas, buffer de 64 KiB. Buffer estourado (`0` bytes ou
+`ERROR_NOTIFY_ENUM_DIR`) = eventos perdidos: lacuna `overflow` registrada
+e conferência completa agendada. Vigia que falha (raiz apagada) é
+reiniciado; se a pasta sumiu, o estado vira indisponível.
+
+**Fila persistente.** Cada aviso vira uma linha em `monitor_events`
+(catálogo cifrado) antes de qualquer processamento, agrupada por caminho
+(o mesmo arquivo alterado mil vezes ocupa uma linha). Teto padrão de
+100 000 linhas: o que não cabe gera a lacuna `queue_full` e a
+conferência completa cobre a pasta. Avisos do próprio repositório,
+quando ele fica dentro da pasta monitorada, são descartados (senão cada
+backup dispararia outro).
+
+**Ciclo.** O backup roda quando a pasta fica `--estabilidade` sem
+avisos novos, ou depois de `--teto` mesmo que continue mudando, e a cada
+`--conferencia` (conferência completa). Cada ciclo percorre a pasta
+inteira e compara com o último snapshot: arquivo com tamanho e datas
+iguais **e** sem aviso do vigia é reaproveitado (objetos conferidos que
+existem no repositório); os demais são lidos de novo. Se nada mudou, nada
+é gravado. A fila só é limpa até a "marca d'água" lida no início do
+ciclo, depois do commit; avisos que chegam durante o ciclo ficam para o
+próximo.
+
+**Arquivo em uso no ciclo.** Se já havia versão no snapshot anterior, ela
+é mantida no novo (o item aparece em `skipped` com "versão anterior
+mantida" e a restauração avisa), e uma nova tentativa é agendada
+(30 s, dobrando até 15 min). Sem versão anterior, o item fica como não
+copiado, igual à Fase 3. Uma subpasta que não pode ser listada mantém a
+subárvore do snapshot anterior.
+
+**Pasta indisponível ou trocada.** A identidade da pasta (número de
+série do volume + File ID) é gravada no cadastro e conferida antes e
+depois de cada ciclo e a cada 30 s. Pasta que sumiu (disco removido,
+letra desmapeada, pasta renomeada) → estado `unavailable`, lacuna aberta,
+**nada é gravado** (sumiço nunca vira exclusão). Outra pasta no mesmo
+caminho (outro pendrive na mesma letra, pasta recriada) →
+`volume_mismatch`, nada gravado. Quando a pasta original volta, a lacuna
+é fechada e uma conferência completa roda.
+
+**Retomada.** O monitor grava "vivo" a cada 30 s. Ao iniciar, registra
+a lacuna desde o último "vivo": `stopped` se a parada foi ordenada,
+`interrupted` se foi queda; e faz uma conferência completa, que pega o
+que mudou com ele desligado.
+
+**Limites (documentados, não escondidos).**
+- Não há promessa de guardar cada gravação intermediária: guarda-se o
+  estado depois que a pasta para de mudar.
+- Alteração que mantém tamanho **e** datas iguais só é percebida se o
+  vigia estava rodando quando ela aconteceu (com o monitor desligado,
+  a conferência compara tamanho e datas; a releitura completa de tudo é
+  cara demais para cada ciclo).
+- O vigia pode informar nomes curtos 8.3 em alguns casos; o aviso então
+  não casa com o caminho longo e vale a comparação de tamanho/datas.
+- Renomear/mover é tratado por caminho (sai de um lugar, aparece no
+  outro); acompanhar o mesmo arquivo pelo File ID é da Fase 5.
+- Cada ciclo com mudança grava um snapshot completo (manifest de todos
+  os arquivos, objetos reaproveitados); a limpeza por retenção é da
+  Fase 10.
+- Pasta indisponível e reconexão são percebidas em até 30 s.

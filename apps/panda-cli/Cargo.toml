@@ -19,6 +19,7 @@ panda-config.workspace = true
 panda-engine.workspace = true
 panda-fs-windows.workspace = true
 panda-logging.workspace = true
+panda-monitor.workspace = true
 panda-repository.workspace = true
 panda-restore.workspace = true
 serde.workspace = true

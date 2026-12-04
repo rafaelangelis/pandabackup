@@ -132,6 +132,9 @@ pub struct RestoreReport {
     pub bytes_verified: u64,
     /// Itens da seleção que não estavam no backup (com o motivo).
     pub not_in_backup: Vec<NotInBackup>,
+    /// Arquivos que não puderam ser lidos naquele backup (ex.: em uso) e
+    /// por isso guardam a versão anterior; restaurados com essa versão.
+    pub previous_version: Vec<NotInBackup>,
     /// Datas/atributos que não puderam ser aplicados (o conteúdo está certo).
     pub metadata_warnings: Vec<String>,
 }
@@ -287,17 +290,26 @@ fn run(
 
     // 2. Seleção.
     let (selected, strip, prefix) = select(&manifest.entries, req.selection.as_deref())?;
-    let not_in_backup = manifest
+    let in_manifest: HashSet<Vec<Vec<u16>>> =
+        manifest.entries.iter().map(|e| path_key(&e.path)).collect();
+    let (previous_version, not_in_backup): (Vec<_>, Vec<_>) = manifest
         .skipped
         .iter()
         .filter(|s| path_key(&s.path).starts_with(&prefix))
-        .map(|s| NotInBackup {
-            path: s.display_path(),
-            reason: s.reason,
-            reason_text: s.reason.describe(),
-            detail: s.detail.clone(),
+        .map(|s| {
+            (
+                in_manifest.contains(&path_key(&s.path)),
+                NotInBackup {
+                    path: s.display_path(),
+                    reason: s.reason,
+                    reason_text: s.reason.describe(),
+                    detail: s.detail.clone(),
+                },
+            )
         })
-        .collect();
+        .partition(|(kept, _)| *kept);
+    let previous_version = previous_version.into_iter().map(|(_, n)| n).collect();
+    let not_in_backup = not_in_backup.into_iter().map(|(_, n)| n).collect();
 
     // 3. Destino.
     let partial = prepare_destination(repo, req.destination)?;
@@ -313,6 +325,7 @@ fn run(
             directories: 0,
             bytes_verified: 0,
             not_in_backup,
+            previous_version,
             metadata_warnings: Vec::new(),
         },
         faults: &mut faults,

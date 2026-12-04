@@ -42,7 +42,7 @@ compressão, criptografar dados e permitir restauração verificável.
     avance sem minha aprovação."**
 4.  Faça commits frequentes e mantenha os testes verdes.
 
-## Estrutura do código (Fases 1–3)
+## Estrutura do código (Fases 1–4)
 
 ```
 Cargo.toml                 workspace Rust (toolchain fixado em rust-toolchain.toml)
@@ -53,8 +53,9 @@ crates/panda-keystore      chave do catálogo (CSPRNG + DPAPI)
 crates/panda-catalog       catálogo SQLCipher, migrações versionadas, verificação
 crates/panda-repository    formato do repositório v1, commit transacional, recuperação, verificação
 crates/panda-restore       restauração verificada em pasta nova
-crates/panda-engine        backup de pasta, restauração, sincronização do catálogo
-apps/panda-cli             pandabackup-cli: paths, catalog, repo, snapshot, restore
+crates/panda-engine        backup de pasta (completo e incremental), restauração, sincronização do catálogo
+crates/panda-monitor       monitoramento contínuo: vigia, fila persistente, ciclos, lacunas
+apps/panda-cli             pandabackup-cli: paths, catalog, repo, snapshot, restore, monitor
 apps/desktop               Tauri 2 + React + TypeScript (tela de diagnóstico)
 .github/workflows/ci.yml   CI (Windows + cargo-deny)
 scripts/ci-local.ps1       mesmos passos do CI, localmente
@@ -77,6 +78,9 @@ cargo run -p panda-cli -- snapshot create D:\teste\repo --dir C:\alguma\pasta
 cargo run -p panda-cli -- snapshot list D:\teste\repo
 cargo run -p panda-cli -- repo verify D:\teste\repo --full
 cargo run -p panda-cli -- restore D:\teste\repo <snapshot> --to D:\teste\restaurado
+cargo run -p panda-cli -- monitor add D:\teste\repo --dir C:\alguma\pasta   # backup a cada alteração
+cargo run -p panda-cli -- monitor run                    # Ctrl+C para parar
+cargo run -p panda-cli -- monitor status
 powershell -ExecutionPolicy Bypass -File scripts\ci-local.ps1   # tudo que o CI roda
 ```
 

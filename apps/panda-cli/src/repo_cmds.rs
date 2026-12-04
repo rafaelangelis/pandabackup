@@ -80,7 +80,7 @@ fn eng_err(e: EngineError) -> (&'static str, String) {
     (e.code(), e.to_string())
 }
 
-fn open_catalog(dirs: &AppDirs) -> Result<Catalog, (&'static str, String)> {
+pub(crate) fn open_catalog(dirs: &AppDirs) -> Result<Catalog, (&'static str, String)> {
     dirs.ensure()
         .map_err(|e| ("fs.ensure_dirs", e.to_string()))?;
     let (cat, _) = Catalog::open_or_create(&CatalogPaths::in_dir(&dirs.catalog), APP_VERSION)
@@ -570,6 +570,12 @@ fn print_restore(r: &RestoreReport) {
             .iter()
             .map(|s| (s.path.clone(), s.reason_text, s.detail.as_deref())),
         "Itens que NÃO estavam no backup (não restaurados)",
+    );
+    print_skipped(
+        r.previous_version
+            .iter()
+            .map(|s| (s.path.clone(), s.reason_text, s.detail.as_deref())),
+        "Arquivos restaurados com a versão ANTERIOR (não puderam ser lidos naquele backup)",
     );
     for w in &r.metadata_warnings {
         println!("Aviso: {w}");

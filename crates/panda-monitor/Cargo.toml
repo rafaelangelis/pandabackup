@@ -1,0 +1,31 @@
+[package]
+name = "panda-monitor"
+description = "Monitoramento contínuo do PANDA BACKUP: vigia, fila durável, estabilização e reconciliação"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[features]
+# Pontos de queda para testes (nunca habilitado em builds normais).
+fault-injection = []
+
+[dependencies]
+panda-catalog.workspace = true
+panda-engine.workspace = true
+panda-fs-windows.workspace = true
+panda-repository.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# Os testes de integração usam os pontos de queda deste próprio crate.
+panda-monitor = { workspace = true, features = ["fault-injection"] }
+panda-restore.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

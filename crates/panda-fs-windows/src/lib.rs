@@ -5,6 +5,9 @@
 //! - [`acl`]: DACL protegida restrita ao usuário atual e SYSTEM.
 //! - [`reparse`]: detecção de links simbólicos/junctions/reparse points.
 //! - [`attributes`]: atributos básicos (somente leitura, oculto, sistema).
+//! - [`identity`]: identidade de volume/pasta (detecta disco trocado).
+//! - [`watch`]: vigia de pasta (`ReadDirectoryChangesW`).
+//! - [`console`]: Ctrl+C vira pedido de parada ordenada.
 
 #[cfg(not(windows))]
 compile_error!("PANDA BACKUP suporta somente Windows (ver CLAUDE.md, seção 3).");
@@ -12,9 +15,12 @@ compile_error!("PANDA BACKUP suporta somente Windows (ver CLAUDE.md, seção 3).
 pub mod acl;
 pub mod atomic;
 pub mod attributes;
+pub mod console;
 pub mod dirs;
+pub mod identity;
 pub mod lock;
 pub mod reparse;
+pub mod watch;
 mod wide;
 
 pub use dirs::AppDirs;

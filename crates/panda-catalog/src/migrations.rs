@@ -46,6 +46,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "snapshot_source",
         sql: include_str!("../migrations/0003_snapshot_source.sql"),
     },
+    Migration {
+        version: 4,
+        name: "monitor",
+        sql: include_str!("../migrations/0004_monitor.sql"),
+    },
 ];
 
 /// Versão de esquema que esta build do aplicativo produz.

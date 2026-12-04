@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–3)
+## 10. Cobertura atual (Fases 1–4)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -101,6 +101,12 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Itens especiais | junction (não seguida), arquivo bloqueado e arquivo aberto para escrita (`inUse`), repositório dentro da origem; listados no snapshot, na restauração e no catálogo reconstruído; pasta de origem que é junction, arquivo, inexistente ou dentro do repositório é recusada sem registrar nada |
 | Restauração | seleção de pasta/arquivo, destino existente nunca sobrescrito, destino dentro do repositório, snapshot degradado recusado antes de criar algo, objeto corrompido no meio (destino não aparece, parcial fica), erro injetado e queda real do processo em cada ponto (destino só existe se concluído) |
 | CLI (Fase 3) | `snapshot create --dir`, `snapshot show` com pastas, `restore` completo e com `--path`, destino existente recusado, seleção inválida, objeto corrompido (código 1, destino não criado, aviso da parcial na tentativa seguinte) |
+| Vigia (Fase 4) | criar/alterar/renomear/mover/excluir com os avisos certos; perda forçada (buffer de 64 bytes + consumidor lento) vira `Overflow`; parada imediata; pasta raiz apagada vira `Failed`; buffer malformado recusado; identidade (volume + File ID) sobrevive a renomear e muda com pasta nova no mesmo caminho |
+| Catálogo v4 | migração v3 → v4 (e v1/v2 → v4) com cópia prévia; pasta única sem diferenciar maiúsculas; fila agrupada por caminho e limpa só até a marca d'água; fila cheia rejeita sem perder o que já estava; ciclo, lacunas abertas/fechadas e remoção sem tocar snapshots |
+| Backup incremental | sem mudança reaproveita e não grava nada; mesma data e tamanho só com aviso do vigia; arquivo em uso mantém a versão anterior e depois grava a nova; pasta que não pode ser listada mantém a subárvore; exclusão sozinha gera snapshot; pasta trocada ou parada pedida não publicam nada; objeto ausente nunca é reaproveitado |
+| Monitor (ponta a ponta, disco real) | todas as operações num ciclo, restauração idêntica à pasta, fila vazia, nenhum snapshot sem mudança; alterações com o monitor desligado + lacuna `stopped`; 1500 arquivos com perda de eventos → lacuna e snapshot com todos; fila de 5 → lacuna e nada perdido; pasta renomeada (indisponível, nada gravado), pasta impostora (recusada), volta com alterações; `subst` desconectado/trocado/reconectado; arquivo travado → versão anterior + nova tentativa → versão nova; repositório dentro da pasta não se realimenta; cadastro recusa pasta inexistente, arquivo, junction, pasta do repositório e pasta de dados do app |
+| Quedas do monitor | processo filho encerrado sem destrutores com aviso na fila, depois do commit do snapshot e depois de fechar o ciclo; ao reiniciar: repositório íntegro (verificação completa), nenhum snapshot `pending`, lacuna `interrupted`, fila vazia e último snapshot igual à pasta |
+| CLI (Fase 4) | `monitor add` (tempo inválido, pasta de dados recusada, duplicada), `run` em processo real com aviso de formato experimental, segundo `run` recusado, queda (estado continua `active`), reinício com lacuna, `status`, `remove` sem apagar snapshots, `run` sem pastas |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
@@ -120,3 +126,22 @@ verificação completa 1,4 s (dados no cache do Windows); restauração com
 releitura 11,8 s. Comparação independente (script Python com SHA-256,
 sem o código do PANDA): 2020 itens, 0 diferenças de conteúdo, data de
 modificação e atributos.
+
+Testes de mutação da Fase 4 (código restaurado depois): limpar a fila
+sem marca d'água → teste da fila; ignorar o aviso do vigia na
+comparação rápida → teste "mesma data e tamanho"; exclusão sozinha não
+contar como mudança → teste novo de exclusão (a mutação passou na
+primeira rodada, o que revelou a falta desse teste); não registrar a
+lacuna ao iniciar → teste de quedas; não conferir a identidade da pasta
+→ teste de pasta removida/trocada.
+
+Demonstração manual da Fase 4 (build release, pasta numa letra `subst`
+no disco D:, estabilidade 2 s): 256 MiB + 502 arquivos. Primeiro backup
+2,7 s depois de iniciar; alteração → backup em 2,2 s; criar + renomear
+pasta + mover + excluir → um backup em 2,5 s; arquivo travado → backup
+com a versão anterior em 2,2 s e versão nova na nova tentativa (30 s);
+letra desmapeada → indisponível, nada gravado; reconectada →
+conferência grava o arquivo criado enquanto estava fora; processo
+encerrado à força + alteração + reinício → lacuna "interrompido" e backup
+em 0,8 s. Restauração do último snapshot: 504 arquivos, 0 diferenças
+de SHA-256 contra a pasta; `repo verify --full` OK.

@@ -241,3 +241,26 @@ Timestamps: texto RFC 3339 UTC com microssegundos (`2026-12-04T03:00:00.000000Z`
 - Migração de catálogo existente: cópia prévia verificada
   (`catalog-v2-pre-v3-….db`); linhas antigas ficam com as colunas novas
   nulas.
+
+### 8.8 Esquema v4 (`0004_monitor.sql`, Fase 4)
+
+- `monitored_folders`: pasta monitorada (caminho sem diferenciar
+  maiúsculas, único por repositório), identidade da raiz (volume + File
+  ID, 49 caracteres), tempos de estabilidade/teto/conferência com limites
+  validados por `CHECK`, estado (`stopped`, `active`, `unavailable`,
+  `volume_mismatch`), último snapshot do monitor (FK → `snapshots`),
+  última conferência, último "vivo" e se a última parada foi ordenada.
+- `monitor_events`: fila persistente; caminho relativo em UTF-16LE
+  (`BLOB`, preserva surrogates isolados), único por pasta+caminho
+  (agrupamento), id crescente usado como marca d'água.
+- `monitor_gaps`: períodos sem garantia de captura imediata (`stopped`,
+  `interrupted`, `unavailable`, `volume_mismatch`, `overflow`,
+  `queue_full`, `watcher_failed`), com início e fim (nulo = em aberto).
+- Eventos de auditoria novos: `monitor.folder_added`,
+  `monitor.folder_removed` (com o número de avisos pendentes
+  descartados), `monitor.gap` (motivo; sem caminhos).
+- Remover uma pasta apaga só o cadastro, a fila e as lacunas dela, numa
+  transação; snapshots e repositório não são tocados.
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v3-pre-v4-….db`); tabelas novas vazias. Checksum congelado
+  no teste `published_migration_checksums_are_frozen`.

@@ -16,7 +16,10 @@
 
 mod backup;
 
-pub use backup::{FolderSnapshotOutcome, SkippedItem, create_snapshot_from_folder};
+pub use backup::{
+    FolderBackup, FolderBackupResult, FolderSnapshotOutcome, KEPT_PREVIOUS, SkippedItem,
+    backup_folder, create_snapshot_from_folder, is_transient,
+};
 
 use panda_catalog::{Catalog, CatalogError, SnapshotRecord, SnapshotStatus};
 use panda_repository::{
@@ -48,6 +51,12 @@ pub enum EngineError {
         "o snapshot foi concluído no repositório, mas o catálogo não foi atualizado ({0}); rode `catalog sync`"
     )]
     CatalogAfterCommit(CatalogError),
+    #[error(
+        "a pasta de origem foi trocada durante o backup (outro disco ou outra pasta no mesmo lugar); nada foi gravado"
+    )]
+    SourceReplaced,
+    #[error("backup interrompido a pedido; nada foi gravado")]
+    Cancelled,
 }
 
 impl EngineError {
@@ -59,6 +68,8 @@ impl EngineError {
             Self::NoFiles => "engine.no_files",
             Self::Source { .. } => "engine.source_file",
             Self::CatalogAfterCommit(_) => "engine.catalog_after_commit",
+            Self::SourceReplaced => "engine.source_replaced",
+            Self::Cancelled => "engine.cancelled",
         }
     }
 }
@@ -400,7 +411,7 @@ pub fn create_snapshot_from_files(
         for src in &sources {
             let result =
                 match backup::capture(&mut writer, &src.path, vec![src.name.clone()], src.attrs) {
-                    Ok(Ok(a)) => {
+                    Ok(Ok((a, _, _))) => {
                         entries.push(a);
                         continue;
                     }

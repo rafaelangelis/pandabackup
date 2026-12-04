@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 3;
-const NEXT: u32 = 4;
+const LATEST: u32 = 4;
+const NEXT: u32 = 5;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -485,6 +485,10 @@ fn published_migration_checksums_are_frozen() {
             3,
             "529085f9aee569ff33d3c409aeede33fb768d2ed71c760fa1d832567d3fa35ef",
         ),
+        (
+            4,
+            "be2e936b64c6177ff0fd026fa6bf5f750a4e724136612a6bc3a88dec3bc3f1f4",
+        ),
     ];
     for (version, expected) in frozen {
         let m = MIGRATIONS.iter().find(|m| m.version == *version).unwrap();
@@ -536,11 +540,11 @@ fn v1_catalog_migrates_to_latest_with_backup_and_keeps_data() {
     let id = cat.info().catalog_id.clone();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![2, 3]);
+    assert_eq!(rep.migrations_applied, vec![2, 3, 4]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v1-pre-v3-")
+            .starts_with("catalog-v1-pre-v4-")
     );
     assert_eq!(cat.info().catalog_id, id);
     assert!(audit_kinds(&cat).contains(&"teste.antes".to_owned()));
@@ -550,7 +554,7 @@ fn v1_catalog_migrates_to_latest_with_backup_and_keeps_data() {
 }
 
 #[test]
-fn v2_catalog_migrates_to_v3_keeping_snapshots() {
+fn v2_catalog_migrates_to_latest_keeping_snapshots() {
     let (_d, paths) = fresh();
     let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..2]).unwrap();
     cat.upsert_repository(REPO, "x", 1, "t").unwrap();
@@ -566,11 +570,11 @@ fn v2_catalog_migrates_to_v3_keeping_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![3]);
+    assert_eq!(rep.migrations_applied, vec![3, 4]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v2-pre-v3-")
+            .starts_with("catalog-v2-pre-v4-")
     );
     let got = cat.snapshot(a).unwrap().unwrap();
     assert_eq!(got.status, SnapshotStatus::Committed);
@@ -667,4 +671,197 @@ fn committed_snapshot_cannot_go_back_and_needs_manifest() {
     let mut orphan = snap(c, SnapshotStatus::Failed);
     orphan.repository_id = "55555555-5555-4555-8555-555555555555".into();
     assert!(cat.put_snapshots(&[orphan]).is_err());
+}
+
+// ------------------------------------------------------------ monitoramento
+
+fn units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn folder_for(cat: &Catalog, path: &str) -> String {
+    cat.add_monitored_folder(&NewMonitoredFolder {
+        repository_id: REPO,
+        source_path: path,
+        root_identity: &format!("{}:{}", "0".repeat(16), "1".repeat(32)),
+        stability_ms: 10_000,
+        max_wait_ms: 300_000,
+        reconcile_interval_s: 3600,
+    })
+    .unwrap()
+}
+
+#[test]
+fn v3_catalog_migrates_to_v4_keeping_snapshots() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..3]).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let a = "22222222-2222-4222-8222-222222222222";
+    cat.put_snapshots(&[snap(a, SnapshotStatus::Committed)])
+        .unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![4]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v3-pre-v4-")
+    );
+    assert_eq!(
+        cat.snapshot(a).unwrap().unwrap(),
+        snap(a, SnapshotStatus::Committed)
+    );
+    assert!(cat.monitored_folders().unwrap().is_empty());
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn monitored_folders_are_unique_per_repository_ignoring_case() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let id = folder_for(&cat, r"C:\Users\Ana\Documentos");
+    let err = cat
+        .add_monitored_folder(&NewMonitoredFolder {
+            repository_id: REPO,
+            source_path: r"c:\users\ana\DOCUMENTOS",
+            root_identity: &format!("{}:{}", "0".repeat(16), "1".repeat(32)),
+            stability_ms: 10_000,
+            max_wait_ms: 300_000,
+            reconcile_interval_s: 3600,
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), "catalog.duplicate");
+    let f = cat.monitored_folder(&id).unwrap().unwrap();
+    assert_eq!(f.state, MonitorState::Stopped);
+    assert_eq!(f.pending_events, 0);
+    // Valores fora dos limites são recusados pelo esquema.
+    assert!(
+        cat.add_monitored_folder(&NewMonitoredFolder {
+            repository_id: REPO,
+            source_path: r"D:\x",
+            root_identity: "curta",
+            stability_ms: 10_000,
+            max_wait_ms: 300_000,
+            reconcile_interval_s: 3600,
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn queue_coalesces_by_path_and_cycle_only_removes_up_to_watermark() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let f = folder_for(&cat, r"D:\Fotos");
+    let out = cat
+        .enqueue_monitor_events(
+            &f,
+            &[(units("a.txt"), "added"), (units(r"sub\b.txt"), "modified")],
+            100,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        EnqueueOutcome {
+            stored: 2,
+            rejected: 0
+        }
+    );
+    let w = cat.monitor_event_watermark(&f).unwrap().unwrap();
+    // Novo evento para "a.txt" durante o ciclo: id maior que a marca.
+    cat.enqueue_monitor_events(&f, &[(units("a.txt"), "modified")], 100)
+        .unwrap();
+    let all = cat.monitor_events_up_to(&f, i64::MAX).unwrap();
+    assert_eq!(all.len(), 2, "um item por caminho");
+    let a = all.iter().find(|e| e.path == units("a.txt")).unwrap();
+    assert!(a.id > w);
+    assert_eq!(a.action, "modified");
+    assert_eq!(cat.finish_monitor_cycle(&f, None, Some(w)).unwrap(), 1);
+    let left = cat.monitor_events_up_to(&f, i64::MAX).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].path, units("a.txt"));
+    // Nome com surrogate isolado: guardado sem perdas.
+    let odd = vec![0x61, 0xD800, 0x62];
+    cat.enqueue_monitor_events(&f, &[(odd.clone(), "added")], 100)
+        .unwrap();
+    assert!(
+        cat.monitor_events_up_to(&f, i64::MAX)
+            .unwrap()
+            .iter()
+            .any(|e| e.path == odd)
+    );
+}
+
+#[test]
+fn full_queue_counts_rejections_but_still_updates_known_paths() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let f = folder_for(&cat, r"D:\Fotos");
+    let evs: Vec<(Vec<u16>, &str)> = (0..5).map(|i| (units(&format!("{i}")), "added")).collect();
+    let out = cat.enqueue_monitor_events(&f, &evs, 3).unwrap();
+    assert_eq!(
+        out,
+        EnqueueOutcome {
+            stored: 3,
+            rejected: 2
+        }
+    );
+    let out = cat
+        .enqueue_monitor_events(&f, &[(units("0"), "modified")], 3)
+        .unwrap();
+    assert_eq!(
+        out,
+        EnqueueOutcome {
+            stored: 1,
+            rejected: 0
+        }
+    );
+    assert_eq!(cat.monitored_folder(&f).unwrap().unwrap().pending_events, 3);
+}
+
+#[test]
+fn cycle_records_base_snapshot_gaps_and_removal() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let f = folder_for(&cat, r"D:\Fotos");
+    let s = "33333333-3333-4333-8333-333333333333";
+    // A base precisa existir na tabela de snapshots.
+    assert!(cat.finish_monitor_cycle(&f, Some(s), None).is_err());
+    cat.put_snapshots(&[snap(s, SnapshotStatus::Committed)])
+        .unwrap();
+    cat.finish_monitor_cycle(&f, Some(s), None).unwrap();
+    cat.finish_monitor_cycle(&f, None, None).unwrap();
+    let got = cat.monitored_folder(&f).unwrap().unwrap();
+    assert_eq!(got.last_snapshot_id.as_deref(), Some(s));
+    assert!(got.last_reconciled_at.is_some());
+
+    cat.monitor_heartbeat(&f).unwrap();
+    assert!(!cat.monitored_folder(&f).unwrap().unwrap().stopped_cleanly);
+    cat.mark_monitor_stopped(&f).unwrap();
+    assert!(cat.monitored_folder(&f).unwrap().unwrap().stopped_cleanly);
+
+    cat.record_monitor_gap(&f, "2026-12-04T10:00:00Z", None, GapReason::Unavailable)
+        .unwrap();
+    let t = "2026-12-04T10:05:00Z";
+    cat.record_monitor_gap(&f, t, Some(t), GapReason::Overflow)
+        .unwrap();
+    assert_eq!(cat.close_monitor_gaps(&f).unwrap(), 1);
+    let gaps = cat.monitor_gaps(&f, 10).unwrap();
+    assert_eq!(gaps.len(), 2);
+    assert_eq!(gaps[0].reason, GapReason::Overflow);
+    assert!(gaps.iter().all(|g| g.ended_at.is_some()));
+    assert!(audit_kinds(&cat).contains(&"monitor.gap".to_owned()));
+
+    cat.enqueue_monitor_events(&f, &[(units("x"), "added")], 10)
+        .unwrap();
+    let removed = cat.remove_monitored_folder(&f).unwrap().unwrap();
+    assert_eq!((removed.pending_events, removed.gaps), (1, 2));
+    assert!(cat.monitored_folder(&f).unwrap().is_none());
+    assert!(cat.snapshot(s).unwrap().is_some(), "snapshots ficam");
+    assert!(cat.remove_monitored_folder(&f).unwrap().is_none());
+    assert!(cat.verify().unwrap().is_ok());
 }

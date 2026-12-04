@@ -9,6 +9,7 @@ members = [
     "crates/panda-repository",
     "crates/panda-restore",
     "crates/panda-engine",
+    "crates/panda-monitor",
     "apps/panda-cli",
     "apps/desktop/src-tauri",
 ]
@@ -31,6 +32,7 @@ panda-catalog = { path = "crates/panda-catalog" }
 panda-repository = { path = "crates/panda-repository" }
 panda-restore = { path = "crates/panda-restore" }
 panda-engine = { path = "crates/panda-engine" }
+panda-monitor = { path = "crates/panda-monitor" }
 
 # Externas (justificativas em DECISIONS.md, ADR-008 e ADR-011)
 blake3 = "1.8.9"

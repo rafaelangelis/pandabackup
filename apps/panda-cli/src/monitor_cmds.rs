@@ -1,0 +1,370 @@
+//! Comandos de monitoramento contínuo (Fase 4).
+
+use crate::repo_cmds::open_catalog;
+use crate::{APP_VERSION, CmdResult, cat_err, print_json};
+use clap::Subcommand;
+use panda_catalog::{GapReason, MonitorState, MonitoredFolder};
+use panda_engine::EXPERIMENTAL_WARNING;
+use panda_fs_windows::AppDirs;
+use panda_monitor::{FolderSettings, MonitorOptions, Notice, parse_duration};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+/// Sinal de parada ligado pelo Ctrl+C.
+static STOP: AtomicBool = AtomicBool::new(false);
+const MONITOR_LOCK: &str = "monitor.lock";
+
+#[derive(Subcommand, Debug)]
+pub enum MonitorCmd {
+    /// Cadastra uma pasta para backup automático a cada alteração.
+    Add {
+        /// Pasta do repositório.
+        repo: PathBuf,
+        /// Pasta a monitorar (com tudo o que houver dentro).
+        #[arg(long, value_name = "PASTA")]
+        dir: PathBuf,
+        /// Tempo sem novas alterações antes do backup (ex.: 10s).
+        #[arg(long, value_name = "TEMPO", default_value = "10s")]
+        estabilidade: String,
+        /// Teto de espera para pasta que não para de mudar (ex.: 5m).
+        #[arg(long, value_name = "TEMPO", default_value = "5m")]
+        teto: String,
+        /// Conferência completa periódica (ex.: 1h).
+        #[arg(long, value_name = "TEMPO", default_value = "1h")]
+        conferencia: String,
+    },
+    /// Monitora as pastas cadastradas até Ctrl+C.
+    Run,
+    /// Estado, fila, último backup e lacunas de cada pasta.
+    Status,
+    /// Deixa de monitorar uma pasta. Nenhum backup é apagado.
+    Remove {
+        /// Identificador da pasta (veja `monitor status`).
+        id: String,
+    },
+}
+
+fn duration(name: &str, s: &str) -> Result<Duration, (&'static str, String)> {
+    parse_duration(s).ok_or((
+        "monitor.settings",
+        format!("{name}: tempo inválido \"{s}\" (use ms, s, m, h ou d; ex.: 10s)"),
+    ))
+}
+
+fn mon_err(e: panda_monitor::MonitorError) -> (&'static str, String) {
+    (e.code(), e.to_string())
+}
+
+pub fn run(json: bool, dirs: &AppDirs, cmd: &MonitorCmd) -> CmdResult {
+    match cmd {
+        MonitorCmd::Add {
+            repo,
+            dir,
+            estabilidade,
+            teto,
+            conferencia,
+        } => {
+            let settings = FolderSettings {
+                stability: duration("--estabilidade", estabilidade)?,
+                max_wait: duration("--teto", teto)?,
+                reconcile_interval: duration("--conferencia", conferencia)?,
+            };
+            let cat = open_catalog(dirs)?;
+            let f = panda_monitor::add_folder(&cat, repo, dir, settings, Some(&dirs.root))
+                .map_err(mon_err)?;
+            if json {
+                print_json(&f);
+            } else {
+                println!("Pasta cadastrada: {}", f.source_path);
+                println!("Identificador: {}", f.id);
+                println!(
+                    "Backup após {} sem alterações (no máximo a cada {}); conferência completa a cada {}.",
+                    estabilidade, teto, conferencia
+                );
+                println!("Para começar: pandabackup-cli monitor run");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        MonitorCmd::Run => run_monitor(json, dirs),
+        MonitorCmd::Status => status(json, dirs),
+        MonitorCmd::Remove { id } => {
+            let cat = open_catalog(dirs)?;
+            match cat.remove_monitored_folder(id).map_err(cat_err)? {
+                Some(r) => {
+                    if json {
+                        print_json(&r);
+                    } else {
+                        println!("Pasta não é mais monitorada. Nenhum backup foi apagado.");
+                        if r.pending_events > 0 {
+                            println!(
+                                "{} alteração(ões) ainda não copiada(s) deixaram de ser acompanhadas.",
+                                r.pending_events
+                            );
+                        }
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                None => Err(("monitor.not_found", format!("pasta {id} não cadastrada"))),
+            }
+        }
+    }
+}
+
+fn run_monitor(json: bool, dirs: &AppDirs) -> CmdResult {
+    let cat = open_catalog(dirs)?;
+    // Um monitor por vez (dois gravariam snapshots em dobro).
+    let _lock =
+        panda_fs_windows::lock::acquire(&dirs.root.join(MONITOR_LOCK), Duration::from_millis(300))
+            .map_err(|_| {
+                (
+                    "monitor.already_running",
+                    "outro `monitor run` já está rodando".to_owned(),
+                )
+            })?;
+    panda_fs_windows::console::stop_on_ctrl_c(&STOP)
+        .map_err(|e| ("monitor.ctrl_c", e.to_string()))?;
+    if !json {
+        println!("{EXPERIMENTAL_WARNING}");
+        println!(
+            "Monitorando. O backup guarda o estado de cada arquivo depois que ele para de mudar, não cada gravação intermediária. Ctrl+C para parar."
+        );
+    }
+    let opts = MonitorOptions::new(APP_VERSION);
+    let summary =
+        panda_monitor::run(&cat, &opts, &STOP, &mut |n| print_notice(json, &n)).map_err(mon_err)?;
+    if !json {
+        println!(
+            "Monitor parado. Ciclos: {}, snapshots gravados: {}, conferências sem alteração: {}, erros: {}.",
+            summary.cycles, summary.snapshots, summary.unchanged, summary.errors
+        );
+        if summary.events_rejected > 0 {
+            println!(
+                "{} aviso(s) de alteração não couberam na fila; as conferências completas cobriram essas pastas.",
+                summary.events_rejected
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase", tag = "notice")]
+enum NoticeOut<'a> {
+    Watching {
+        folder: &'a str,
+    },
+    Unavailable {
+        folder: &'a str,
+        detail: &'a str,
+    },
+    VolumeMismatch {
+        folder: &'a str,
+    },
+    Gap {
+        folder: &'a str,
+        reason: GapReason,
+        since: &'a str,
+    },
+    Committed {
+        folder: &'a str,
+        snapshot_id: &'a str,
+        files: u64,
+        unchanged: u64,
+        kept_previous: u64,
+        skipped: usize,
+    },
+    Unchanged {
+        folder: &'a str,
+        files: u64,
+    },
+    RetryScheduled {
+        folder: &'a str,
+        after_ms: u128,
+    },
+    Error {
+        folder: &'a str,
+        code: &'a str,
+        message: &'a str,
+    },
+}
+
+fn print_notice(json: bool, n: &Notice) {
+    let at = panda_repository::now_utc();
+    if json {
+        let out = match n {
+            Notice::Watching { folder } => NoticeOut::Watching { folder },
+            Notice::Unavailable { folder, detail } => NoticeOut::Unavailable { folder, detail },
+            Notice::VolumeMismatch { folder } => NoticeOut::VolumeMismatch { folder },
+            Notice::Gap {
+                folder,
+                reason,
+                since,
+            } => NoticeOut::Gap {
+                folder,
+                reason: *reason,
+                since,
+            },
+            Notice::Committed {
+                folder,
+                snapshot_id,
+                files,
+                unchanged,
+                kept_previous,
+                skipped,
+            } => NoticeOut::Committed {
+                folder,
+                snapshot_id,
+                files: *files,
+                unchanged: *unchanged,
+                kept_previous: *kept_previous,
+                skipped: *skipped,
+            },
+            Notice::Unchanged { folder, files } => NoticeOut::Unchanged {
+                folder,
+                files: *files,
+            },
+            Notice::RetryScheduled { folder, after } => NoticeOut::RetryScheduled {
+                folder,
+                after_ms: after.as_millis(),
+            },
+            Notice::Error {
+                folder,
+                code,
+                message,
+            } => NoticeOut::Error {
+                folder,
+                code,
+                message,
+            },
+        };
+        if let Ok(s) = serde_json::to_string(&out) {
+            println!("{s}");
+        }
+        return;
+    }
+    let line = match n {
+        Notice::Watching { folder } => format!("Vigiando {folder}"),
+        Notice::Unavailable { folder, detail } => format!(
+            "PASTA INDISPONÍVEL: {folder} ({detail}). Nada será gravado até ela voltar; isso não conta como exclusão."
+        ),
+        Notice::VolumeMismatch { folder } => format!(
+            "ATENÇÃO: no lugar de {folder} há outro disco ou outra pasta. Nada será gravado até a pasta original voltar."
+        ),
+        Notice::Gap {
+            folder,
+            reason,
+            since,
+        } => format!(
+            "Lacuna registrada em {folder}: {} (desde {since}). Alterações nesse período são conferidas pela reconciliação.",
+            reason.describe()
+        ),
+        Notice::Committed {
+            folder,
+            snapshot_id,
+            files,
+            unchanged,
+            kept_previous,
+            skipped,
+        } => {
+            let mut s = format!(
+                "Backup gravado de {folder}: snapshot {snapshot_id}, {files} arquivo(s) ({unchanged} sem alteração, aproveitado(s))"
+            );
+            if *kept_previous > 0 {
+                s.push_str(&format!(
+                    "; {kept_previous} item(ns) em uso ficou(aram) com a versão anterior"
+                ));
+            }
+            if *skipped > 0 {
+                s.push_str(&format!(
+                    "; {skipped} item(ns) não copiado(s) (veja `snapshot show`)"
+                ));
+            }
+            s
+        }
+        Notice::Unchanged { folder, files } => {
+            format!("Conferido {folder}: {files} arquivo(s), nada mudou desde o último backup")
+        }
+        Notice::RetryScheduled { folder, after } => format!(
+            "Nova tentativa em {folder} daqui a {} s (arquivos em uso ou erro).",
+            after.as_secs().max(1)
+        ),
+        Notice::Error {
+            folder,
+            code,
+            message,
+        } => format!("ERRO em {folder} [{code}]: {message}"),
+    };
+    println!("[{at}] {line}");
+}
+
+fn state_text(s: MonitorState) -> &'static str {
+    match s {
+        MonitorState::Stopped => "parado",
+        MonitorState::Active => "monitorando",
+        MonitorState::Unavailable => "pasta indisponível",
+        MonitorState::VolumeMismatch => "outro disco/pasta no lugar",
+    }
+}
+
+fn status(json: bool, dirs: &AppDirs) -> CmdResult {
+    let cat = open_catalog(dirs)?;
+    let folders = cat.monitored_folders().map_err(cat_err)?;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Out {
+        folder: MonitoredFolder,
+        gaps: Vec<panda_catalog::Gap>,
+    }
+    let mut out = Vec::new();
+    for f in folders {
+        let gaps = cat.monitor_gaps(&f.id, 5).map_err(cat_err)?;
+        out.push(Out { folder: f, gaps });
+    }
+    if json {
+        print_json(&out);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if out.is_empty() {
+        println!("Nenhuma pasta monitorada. Cadastre com `monitor add <repo> --dir <pasta>`.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for o in &out {
+        let f = &o.folder;
+        println!("{}  [{}]", f.source_path, f.id);
+        let mut st = state_text(f.state).to_owned();
+        if let Some(d) = &f.state_detail {
+            st.push_str(&format!(" ({d})"));
+        }
+        println!("  Estado: {st}");
+        println!("  Alterações na fila: {}", f.pending_events);
+        println!(
+            "  Último backup: {}",
+            f.last_snapshot_id.as_deref().unwrap_or("nenhum ainda")
+        );
+        println!(
+            "  Última conferência: {}",
+            f.last_reconciled_at.as_deref().unwrap_or("nunca")
+        );
+        println!(
+            "  Espera: {} ms sem alterações (teto {} ms); conferência a cada {} s",
+            f.stability_ms, f.max_wait_ms, f.reconcile_interval_s
+        );
+        if !o.gaps.is_empty() {
+            println!(
+                "  Lacunas recentes (períodos em que alterações podem não ter sido vistas na hora):"
+            );
+            for g in &o.gaps {
+                println!(
+                    "    - {} → {}: {}",
+                    g.started_at,
+                    g.ended_at.as_deref().unwrap_or("em aberto"),
+                    g.reason_text
+                );
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

@@ -98,6 +98,8 @@ pub enum RepoError {
     },
     #[error("o objeto {0} já existe no repositório mas está corrompido; nada foi sobrescrito")]
     ObjectCorrupt(String),
+    #[error("o objeto {0} não existe no repositório")]
+    ObjectMissing(String),
     #[error("a releitura após a gravação falhou ({0}); o snapshot não foi concluído")]
     VerifyAfterWrite(&'static str),
     #[error("caminho de entrada inválido: {0}")]
@@ -139,6 +141,7 @@ impl RepoError {
             Self::Fs(FsError::ReparsePoint) => "repo.reparse_point",
             Self::Fs(_) | Self::Io { .. } => "repo.io_error",
             Self::ObjectCorrupt(_) => "repo.object_corrupt",
+            Self::ObjectMissing(_) => "repo.object_missing",
             Self::VerifyAfterWrite(_) => "repo.verify_after_write_failed",
             Self::InvalidEntryPath(_) => "repo.invalid_entry_path",
             Self::DuplicatePath(_) => "repo.duplicate_path",

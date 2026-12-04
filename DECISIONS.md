@@ -344,6 +344,54 @@ restauração; destino existente nunca sobrescrito. Mutações detectadas:
 restaurar direto no destino; seguir junctions; aplicar datas das pastas
 antes dos arquivos; ler compartilhando escrita.
 
+## ADR-014 --- Monitoramento contínuo em primeiro plano (Fase 4, aceito)
+
+**Contexto.** A Fase 4 pede vigia, fila persistente, debounce,
+reconciliação, tratamento de perda de eventos, retomada e suporte a
+NTFS. ADR-006/009 previam um agente em segundo plano com named pipe.
+
+**Escolha** (aprovada pelo usuário em 2026-12-04):
+1. `ReadDirectoryChangesW` + reconciliação por varredura. Leitura do USN
+   Journal (exige administrador) adiada para a Fase 8, junto com o VSS e
+   o auxiliar privilegiado.
+2. Monitor em primeiro plano pela CLI (`monitor run`, Ctrl+C para em
+   ordem). O agente em segundo plano, o início com o Windows (só com
+   confirmação do usuário), o named pipe e a bandeja ficam para quando
+   houver interface de backup: ADR-006 e ADR-009 ficam **parcialmente
+   adiados**, sem mudança de direção.
+3. Snapshot incremental automático incluído (reaproveita arquivos sem
+   mudança). Versões por arquivo, timeline e tombstones: Fase 5.
+4. Padrões: estabilidade 10 s, teto 5 min, conferência a cada 1 h, fila
+   de 100 000 avisos.
+5. Renomear/mover tratado por caminho; acompanhamento por File ID na
+   Fase 5.
+6. Sem dependências externas novas (crate interna `panda-monitor`;
+   `windows-sys` ganhou as features de Console e IO).
+
+**Decisões de implementação.**
+- Lock do repositório só durante cada ciclo; se outro processo o usa
+  (`repo.busy`), o ciclo espera 5 s e tenta de novo, sem lacuna.
+- Arquivo em uso com versão anterior: a versão anterior entra no
+  snapshot novo e o item fica listado como "versão anterior mantida"
+  (nunca some do backup só porque estava aberto).
+- Identidade da raiz conferida também durante o monitoramento ativo:
+  encontrado por teste que uma pasta renomeada continua sendo vigiada no
+  lugar novo e que desmapear uma letra (`subst /d`) não derruba o vigia.
+- Datas de pastas lidas item a item: a listagem do pai devolve datas
+  desatualizadas de pastas no NTFS (encontrado por teste).
+- `only_if_changed`: a linha `pending` do catálogo só é criada logo
+  antes do commit; ciclo sem mudança não deixa rastro no repositório.
+- Um `monitor run` por vez (lock em arquivo na pasta de dados).
+
+**Testes.** Ver TESTING.md §10 (Fase 4): operações reais com
+restauração e comparação, perda de eventos forçada, fila cheia,
+desligado/queda/reinício, pasta removida e trocada, `subst`, arquivo
+travado, repositório dentro da pasta, queda real em cada ponto do ciclo,
+CLI em processo real. Mutações detectadas: limpar a fila sem marca
+d'água; ignorar o aviso do vigia na comparação rápida; exclusão sozinha
+não contar como mudança; não registrar a lacuna ao iniciar; não conferir
+a identidade da pasta.
+
 ## ADRs pendentes
 
 -   Algoritmo AEAD definitivo e estratégia de nonce (Fase 7).

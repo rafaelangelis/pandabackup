@@ -1,4 +1,5 @@
-//! `pandabackup-cli`: catálogo, repositório e snapshots.
+//! `pandabackup-cli`: catálogo, repositório, snapshots, restauração e
+//! monitoramento.
 //!
 //! Nenhum comando apaga ou sobrescreve dados (a restauração só grava em
 //! pasta nova). `catalog init` só cria o
@@ -8,6 +9,7 @@
 //! apagados.
 #![allow(clippy::print_stdout)]
 
+mod monitor_cmds;
 mod repo_cmds;
 
 use clap::{Parser, Subcommand};
@@ -53,6 +55,9 @@ enum Command {
     /// Restaura um snapshot (ou parte dele) numa pasta nova, conferindo
     /// cada arquivo. Nunca sobrescreve nada.
     Restore(repo_cmds::RestoreArgs),
+    /// Monitoramento contínuo: backup automático depois de cada alteração.
+    #[command(subcommand)]
+    Monitor(monitor_cmds::MonitorCmd),
 }
 
 #[derive(Subcommand, Debug)]
@@ -135,6 +140,7 @@ fn run(cli: &Cli, dirs: &AppDirs) -> CmdResult {
         Command::Repo(cmd) => repo_cmds::run_repo(cli.json, dirs, cmd),
         Command::Snapshot(cmd) => repo_cmds::run_snapshot(cli.json, dirs, cmd),
         Command::Restore(args) => repo_cmds::run_restore(cli.json, dirs, args),
+        Command::Monitor(cmd) => monitor_cmds::run(cli.json, dirs, cmd),
         Command::Catalog(CatalogCmd::Sync { repo }) => repo_cmds::run_sync(cli.json, dirs, repo),
         Command::Paths => {
             #[derive(Serialize)]

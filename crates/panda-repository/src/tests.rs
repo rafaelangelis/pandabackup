@@ -744,3 +744,58 @@ fn manifest_from_a_future_version_is_reported_as_unsupported_not_corrupt() {
         .problems;
     assert_eq!(check[0].code, "manifest.unsupported_version");
 }
+
+#[test]
+fn carried_entries_need_their_objects_and_keep_current_metadata() {
+    let (_d, root) = new_repo();
+    let (mut repo, _) = Repository::open(&root).unwrap();
+    let big = pattern(SEGMENT_SIZE as usize + 7, 1);
+    let first = snapshot(&mut repo, &[("a.bin", &big), ("b.txt", b"beta")]);
+    let (_, m1) = repo.read_snapshot(&first).unwrap();
+    let t = Times {
+        created: 1,
+        modified: 2,
+    };
+
+    let second = sid();
+    let mut w = repo.begin_snapshot(&second, APP).unwrap();
+    for e in &m1.entries {
+        w.push_existing(e, Some(t), Some(0x2)).unwrap();
+    }
+    // Pasta não pode ser "reaproveitada" (vai por add_directory).
+    let mut dir = m1.entries[0].clone();
+    dir.path = name("pasta");
+    dir.kind = EntryKind::Directory;
+    assert!(matches!(
+        w.push_existing(&dir, None, None),
+        Err(RepoError::InvalidEntryPath(_))
+    ));
+    // Caminho repetido continua recusado.
+    assert!(matches!(
+        w.push_existing(&m1.entries[1], None, None),
+        Err(RepoError::DuplicatePath(_))
+    ));
+    let out = w.commit().unwrap();
+    assert_eq!(out.carried_entries, 2);
+    assert_eq!(out.new_objects, 0);
+    assert_eq!(out.reused_objects, 3);
+    assert_eq!(out.commit.object_count, 3);
+    let (_, m2) = repo.read_snapshot(&second).unwrap();
+    assert_eq!(m2.entries[0].segments, m1.entries[0].segments);
+    assert_eq!(m2.entries[0].times, Some(t));
+    assert_eq!(m2.entries[0].attributes, Some(0x2));
+    assert!(repo.verify(VerifyLevel::Full).unwrap().is_ok());
+
+    // Objeto ausente: a entrada é recusada, nada é publicado com buraco.
+    let b_obj = {
+        let id = Id::parse(&m1.entries[1].segments[0].object_id).unwrap();
+        repo.paths().object(id)
+    };
+    std::fs::remove_file(&b_obj).unwrap();
+    let third = sid();
+    let mut w = repo.begin_snapshot(&third, APP).unwrap();
+    let err = w.push_existing(&m1.entries[1], None, None).unwrap_err();
+    assert_eq!(err.code(), "repo.object_missing");
+    w.abandon().unwrap();
+    assert!(!committed_ids(&repo).contains(&third));
+}

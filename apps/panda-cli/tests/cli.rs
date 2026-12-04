@@ -38,7 +38,7 @@ fn init_status_verify_roundtrip() {
     assert!(o.status.success(), "{}", stderr(&o));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["report"]["created"], true);
-    assert_eq!(v["report"]["schemaVersion"], 3);
+    assert_eq!(v["report"]["schemaVersion"], 4);
     let id = v["info"]["catalogId"].as_str().unwrap().to_owned();
 
     let o = cli(base.path(), &["--json", "catalog", "init"]);
@@ -50,7 +50,7 @@ fn init_status_verify_roundtrip() {
     let o = cli(base.path(), &["--json", "catalog", "status"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["state"], "upToDate");
-    assert_eq!(v["schemaVersion"], 3);
+    assert_eq!(v["schemaVersion"], 4);
 
     let o = cli(base.path(), &["catalog", "verify"]);
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
@@ -484,5 +484,138 @@ fn restore_with_corrupt_object_never_creates_the_destination() {
         stdout(&o).contains("restauração interrompida anterior"),
         "{}",
         stdout(&o)
+    );
+}
+
+/// `monitor run` num processo real: lê a saída até `want` aparecer.
+fn spawn_monitor(base: &Path) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_pandabackup-cli"))
+        .arg("--data-dir")
+        .arg(base)
+        .args(["monitor", "run"])
+        .env_remove("PANDA_LOG")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn read_until(child: &mut std::process::Child, want: &str) -> String {
+    use std::io::BufRead;
+    let out = child.stdout.as_mut().unwrap();
+    let mut seen = String::new();
+    for line in std::io::BufReader::new(out).lines() {
+        let line = line.unwrap();
+        seen.push_str(&line);
+        seen.push('\n');
+        if line.contains(want) {
+            return seen;
+        }
+    }
+    panic!("saída terminou sem \"{want}\":\n{seen}");
+}
+
+#[test]
+fn monitor_add_run_status_and_remove() {
+    let base = tempfile::tempdir().unwrap();
+    let repo = base.path().join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let src = base.path().join("Documentos");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"a").unwrap();
+    let src_s = src.to_str().unwrap();
+    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+
+    let o = cli(
+        base.path(),
+        &[
+            "monitor",
+            "add",
+            repo_s,
+            "--dir",
+            src_s,
+            "--estabilidade",
+            "10x",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("monitor.settings"), "{}", stderr(&o));
+    // A pasta de dados do próprio aplicativo não pode ser monitorada.
+    let o = cli(
+        base.path(),
+        &[
+            "monitor",
+            "add",
+            repo_s,
+            "--dir",
+            base.path().to_str().unwrap(),
+        ],
+    );
+    assert!(stderr(&o).contains("monitor.folder"), "{}", stderr(&o));
+
+    let o = cli(
+        base.path(),
+        &[
+            "monitor",
+            "add",
+            repo_s,
+            "--dir",
+            src_s,
+            "--estabilidade",
+            "300ms",
+        ],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = cli(base.path(), &["monitor", "add", repo_s, "--dir", src_s]);
+    assert!(stderr(&o).contains("catalog.duplicate"), "{}", stderr(&o));
+    let st = json(&cli(base.path(), &["--json", "monitor", "status"]));
+    let id = st[0]["folder"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(st[0]["folder"]["state"], "stopped");
+
+    let mut child = spawn_monitor(base.path());
+    let out = read_until(&mut child, "Backup gravado");
+    assert!(out.contains("SEM criptografia"), "{out}");
+    // Um segundo monitor ao mesmo tempo é recusado.
+    let o = cli(base.path(), &["monitor", "run"]);
+    assert!(
+        stderr(&o).contains("monitor.already_running"),
+        "{}",
+        stderr(&o)
+    );
+    std::fs::write(src.join("b.txt"), b"b").unwrap();
+    read_until(&mut child, "Backup gravado");
+    // Encerrado sem aviso (como numa queda).
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let st = json(&cli(base.path(), &["--json", "monitor", "status"]));
+    assert_eq!(
+        st[0]["folder"]["state"], "active",
+        "parada não foi ordenada"
+    );
+    assert_eq!(st[0]["folder"]["pendingEvents"], 0);
+    let mut child = spawn_monitor(base.path());
+    let out = read_until(&mut child, "Conferido");
+    assert!(out.contains("interrompido sem aviso"), "{out}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let o = cli(base.path(), &["monitor", "status"]);
+    assert!(stdout(&o).contains("Lacunas recentes"), "{}", stdout(&o));
+
+    let list = json(&cli(base.path(), &["--json", "snapshot", "list", repo_s]));
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let o = cli(base.path(), &["monitor", "remove", &id]);
+    assert!(
+        stdout(&o).contains("Nenhum backup foi apagado"),
+        "{}",
+        stdout(&o)
+    );
+    let list = json(&cli(base.path(), &["--json", "snapshot", "list", repo_s]));
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let o = cli(base.path(), &["monitor", "run"]);
+    assert!(
+        stderr(&o).contains("nenhuma pasta monitorada"),
+        "{}",
+        stderr(&o)
     );
 }

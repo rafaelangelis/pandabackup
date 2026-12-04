@@ -15,8 +15,13 @@
 //! deverá poder ser reconstruído a partir dos manifests do repositório.
 
 pub mod migrations;
+mod monitor;
 mod records;
 
+pub use monitor::{
+    EnqueueOutcome, Gap, GapReason, MonitorState, MonitoredFolder, NewMonitoredFolder, QueuedEvent,
+    RemovedFolder,
+};
 pub use records::{RepositoryRecord, SnapshotRecord, SnapshotStatus};
 
 use migrations::{MIGRATIONS, Migration};
@@ -101,6 +106,8 @@ pub enum CatalogError {
     NotInitialized,
     #[error("outro processo está usando o catálogo; tente novamente")]
     Busy,
+    #[error("{0}")]
+    Duplicate(&'static str),
     #[error("erro do banco de dados: {0}")]
     Sqlite(String),
     #[error(transparent)]
@@ -124,6 +131,7 @@ impl CatalogError {
             Self::PragmaNotApplied(_) => "catalog.pragma_not_applied",
             Self::NotInitialized => "catalog.not_initialized",
             Self::Busy => "catalog.busy",
+            Self::Duplicate(_) => "catalog.duplicate",
             Self::Sqlite(_) => "catalog.sqlite_error",
             Self::Fs(_) => "catalog.filesystem_error",
         }
