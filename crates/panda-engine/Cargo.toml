@@ -1,6 +1,6 @@
 [package]
 name = "panda-engine"
-description = "Orquestração do PANDA BACKUP: liga repositório e catálogo (snapshots, sincronização, verificação)"
+description = "Orquestração do PANDA BACKUP: backup de pastas, restauração, sincronização do catálogo"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,9 @@ authors.workspace = true
 
 [dependencies]
 panda-catalog.workspace = true
+panda-fs-windows.workspace = true
 panda-repository.workspace = true
+panda-restore.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -19,6 +21,7 @@ uuid.workspace = true
 [dev-dependencies]
 blake3.workspace = true
 panda-repository = { workspace = true, features = ["fault-injection"] }
+panda-restore = { workspace = true, features = ["fault-injection"] }
 tempfile.workspace = true
 
 [lints]

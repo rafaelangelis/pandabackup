@@ -19,7 +19,6 @@ fn snapshot_from_files_is_committed_in_repo_and_catalog() {
     assert!(opened.recovery.is_empty());
     let out = create_snapshot_from_files(&cat, &mut opened.repo, &[a, b], APP).unwrap();
     assert_eq!(out.entries.len(), 2);
-    assert!(out.warnings.is_empty());
 
     let list = list_snapshots(&cat, &opened.repo).unwrap();
     assert_eq!(list.len(), 1);
@@ -39,7 +38,7 @@ fn snapshot_from_files_is_committed_in_repo_and_catalog() {
         .unwrap()
         .content_hash
         .clone();
-    assert_eq!(hash, blake3::hash(b"conteudo a").to_hex().to_string());
+    assert_eq!(hash, Some(blake3::hash(b"conteudo a").to_hex().to_string()));
 
     let kinds: Vec<String> = cat
         .recent_audit_events(20)

@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–2)
+## 10. Cobertura atual (Fases 1–3)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -95,8 +95,28 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Engine (repositório + catálogo) | snapshot concluído nos dois lados; catálogo reconstruído do zero a partir do repositório; erro em cada ponto deixa o catálogo coerente (`failed` antes do commit, `committed` depois) e o processo segue funcionando; arquivos de origem inválidos recusados antes de gravar; nome com surrogate isolado no disco; commit removido → `degraded`; objeto removido → `degraded`; `degraded` achado pela verificação completa não é desfeito pela rápida |
 | Quedas reais | processo filho encerrado sem destrutores em cada um dos 11 pontos; o pai reabre catálogo e repositório: snapshot interrompido `failed` (ou `committed` se a queda foi após o commit), verificação completa OK, novo snapshot funciona |
 | CLI (repositório) | `repo init` + `snapshot create/list/show` + `repo verify --full` ponta a ponta com aviso de formato experimental; corrupção → código de saída 2 e snapshot `degraded`; pasta com conteúdo recusada; pasta como arquivo de origem recusada; `catalog sync` reconstrói catálogo em outra pasta de dados |
+| Manifest v2 | pastas antes do conteúdo, arquivo e pasta com o mesmo nome, campos v2 recusados em v1, JSON da Fase 2 lido, versão futura = "não suportada" (não "corrompido"), itens não copiados com detalhe limitado, captura descartada vira órfão, erro de leitura da origem separado de erro do repositório |
+| Compatibilidade | repositório gravado pelo binário da Fase 2 (fixture imutável): listar, verificar completo e restaurar byte a byte |
+| Backup de pasta (disco real) | vazio, pequeno, 20 MiB, Unicode (acentos, emoji, CJK, combinados, grego/cirílico), nome de 255 caracteres, surrogate isolado, caminho > 400 caracteres, pastas vazias, datas e atributos; originais alterados/apagados depois do backup; restauração idêntica em conteúdo, nomes, datas e atributos |
+| Itens especiais | junction (não seguida), arquivo bloqueado e arquivo aberto para escrita (`inUse`), repositório dentro da origem; listados no snapshot, na restauração e no catálogo reconstruído; pasta de origem que é junction, arquivo, inexistente ou dentro do repositório é recusada sem registrar nada |
+| Restauração | seleção de pasta/arquivo, destino existente nunca sobrescrito, destino dentro do repositório, snapshot degradado recusado antes de criar algo, objeto corrompido no meio (destino não aparece, parcial fica), erro injetado e queda real do processo em cada ponto (destino só existe se concluído) |
+| CLI (Fase 3) | `snapshot create --dir`, `snapshot show` com pastas, `restore` completo e com `--path`, destino existente recusado, seleção inválida, objeto corrompido (código 1, destino não criado, aviso da parcial na tentativa seguinte) |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
 publicado antes do manifest → detectado pelos testes de erro injetado e de
 quedas.
+
+Testes de mutação da Fase 3 (código restaurado depois): restaurar direto
+no destino → detectado pelo teste de quedas da restauração; seguir
+junctions → teste de itens especiais; datas das pastas antes dos arquivos
+→ teste de ida e volta; ler compartilhando escrita → teste de itens
+especiais.
+
+Demonstração manual da Fase 3 (build release, NTFS local no disco D:): pasta com
+2016 arquivos e 4 pastas (1 074 611 167 bytes, incluindo 1 GiB
+aleatório), uma junction e um arquivo bloqueado. Backup 12,6 s;
+verificação completa 1,4 s (dados no cache do Windows); restauração com
+releitura 11,8 s. Comparação independente (script Python com SHA-256,
+sem o código do PANDA): 2020 itens, 0 diferenças de conteúdo, data de
+modificação e atributos.

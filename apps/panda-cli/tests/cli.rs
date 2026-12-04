@@ -38,7 +38,7 @@ fn init_status_verify_roundtrip() {
     assert!(o.status.success(), "{}", stderr(&o));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["report"]["created"], true);
-    assert_eq!(v["report"]["schemaVersion"], 2);
+    assert_eq!(v["report"]["schemaVersion"], 3);
     let id = v["info"]["catalogId"].as_str().unwrap().to_owned();
 
     let o = cli(base.path(), &["--json", "catalog", "init"]);
@@ -50,7 +50,7 @@ fn init_status_verify_roundtrip() {
     let o = cli(base.path(), &["--json", "catalog", "status"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["state"], "upToDate");
-    assert_eq!(v["schemaVersion"], 2);
+    assert_eq!(v["schemaVersion"], 3);
 
     let o = cli(base.path(), &["catalog", "verify"]);
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
@@ -293,4 +293,196 @@ fn catalog_sync_rebuilds_lost_catalog() {
     assert_eq!(v["sync"]["discovered"], 1);
     let list = json(&cli(other.path(), &["--json", "snapshot", "list", repo_s]));
     assert_eq!(list[0]["status"], "committed");
+}
+
+fn tree_bytes(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            if p.is_dir() {
+                stack.push(p);
+                out.push((rel, None));
+            } else {
+                out.push((rel, Some(std::fs::read(&p).unwrap())));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn folder_backup_and_verified_restore_end_to_end() {
+    let base = tempfile::tempdir().unwrap();
+    let repo = base.path().join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let src = base.path().join("Meus Documentos");
+    std::fs::create_dir_all(src.join("Fotos").join("2024")).unwrap();
+    std::fs::create_dir(src.join("vazia")).unwrap();
+    std::fs::write(src.join("relatório.txt"), "ação".as_bytes()).unwrap();
+    std::fs::write(
+        src.join("Fotos").join("2024").join("praia 🌊.jpg"),
+        vec![9u8; 9_000_000],
+    )
+    .unwrap();
+    std::fs::write(src.join("vazio.bin"), b"").unwrap();
+    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+
+    let o = cli(
+        base.path(),
+        &["snapshot", "create", repo_s, "--dir", src.to_str().unwrap()],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("SEM criptografia"), "{out}");
+    assert!(out.contains("3 arquivo(s), 3 pasta(s)"), "{out}");
+    assert!(
+        out.contains("Todos os itens da pasta foram copiados"),
+        "{out}"
+    );
+
+    let list = json(&cli(base.path(), &["--json", "snapshot", "list", repo_s]));
+    assert_eq!(list[0]["status"], "committed");
+    assert_eq!(list[0]["sourcePath"], src.to_str().unwrap());
+    assert_eq!(list[0]["skippedCount"], 0);
+    let id = list[0]["id"].as_str().unwrap().to_owned();
+    let o = cli(base.path(), &["snapshot", "show", repo_s, &id]);
+    assert!(stdout(&o).contains(r"[pasta] Fotos\2024"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("(versão 2)"), "{}", stdout(&o));
+
+    let dest = base.path().join("restaurado");
+    let dest_s = dest.to_str().unwrap();
+    let o = cli(base.path(), &["restore", repo_s, &id, "--to", dest_s]);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("Restauração concluída e conferida"));
+    assert_eq!(tree_bytes(&dest), tree_bytes(&src));
+
+    // Nunca sobrescreve: o destino já existe.
+    std::fs::write(dest.join("relatório.txt"), b"editado pelo usuario").unwrap();
+    let o = cli(base.path(), &["restore", repo_s, &id, "--to", dest_s]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("restore.destination_exists"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(
+        std::fs::read(dest.join("relatório.txt")).unwrap(),
+        b"editado pelo usuario"
+    );
+
+    // Só uma subpasta.
+    let part = base.path().join("so-fotos");
+    let o = cli(
+        base.path(),
+        &[
+            "restore",
+            repo_s,
+            &id,
+            "--to",
+            part.to_str().unwrap(),
+            "--path",
+            "fotos/2024",
+        ],
+    );
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(
+        std::fs::read(part.join("2024").join("praia 🌊.jpg"))
+            .unwrap()
+            .len(),
+        9_000_000
+    );
+    let o = cli(
+        base.path(),
+        &[
+            "restore",
+            repo_s,
+            &id,
+            "--to",
+            part.to_str().unwrap(),
+            "--path",
+            r"..\x",
+        ],
+    );
+    assert!(
+        stderr(&o).contains("restore.invalid_selection"),
+        "{}",
+        stderr(&o)
+    );
+
+    // Escolher --dir e --file juntos, ou nenhum, é erro de uso.
+    let o = cli(base.path(), &["snapshot", "create", repo_s]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = cli(
+        base.path(),
+        &[
+            "snapshot",
+            "create",
+            repo_s,
+            "--dir",
+            src.to_str().unwrap(),
+            "--file",
+            "x",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2));
+}
+
+#[test]
+fn restore_with_corrupt_object_never_creates_the_destination() {
+    let base = tempfile::tempdir().unwrap();
+    let repo = base.path().join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let src = base.path().join("origem");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"dados importantes").unwrap();
+    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    assert!(
+        cli(
+            base.path(),
+            &["snapshot", "create", repo_s, "--dir", src.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    let id = json(&cli(base.path(), &["--json", "snapshot", "list", repo_s]))[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sub = std::fs::read_dir(repo.join("objects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let obj = std::fs::read_dir(sub.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mut b = std::fs::read(obj.path()).unwrap();
+    b[20] ^= 1;
+    std::fs::write(obj.path(), b).unwrap();
+
+    let dest = base.path().join("restaurado");
+    let o = cli(
+        base.path(),
+        &["restore", repo_s, &id, "--to", dest.to_str().unwrap()],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("repo.object_corrupt"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("NÃO foi criado"), "{}", stderr(&o));
+    assert!(!dest.exists());
+    // Na próxima tentativa, o usuário é avisado da pasta parcial anterior.
+    let o = cli(
+        base.path(),
+        &["restore", repo_s, &id, "--to", dest.to_str().unwrap()],
+    );
+    assert!(
+        stdout(&o).contains("restauração interrompida anterior"),
+        "{}",
+        stdout(&o)
+    );
 }

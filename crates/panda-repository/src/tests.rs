@@ -218,7 +218,7 @@ fn roundtrip_empty_small_and_multi_segment_files() {
     assert_eq!(by_name("exato.bin").segments.len(), 1);
     assert_eq!(
         by_name("grande.bin").content_hash,
-        blake3::hash(&big).to_hex().to_string()
+        Some(blake3::hash(&big).to_hex().to_string())
     );
 
     let v = repo.verify(VerifyLevel::Full).unwrap();
@@ -557,4 +557,190 @@ fn unexpected_files_are_reported_not_ignored() {
     let (repo, _) = Repository::open(&root).unwrap();
     let v = repo.verify(VerifyLevel::Quick).unwrap();
     assert_eq!(v.unexpected_files.len(), 2, "{:?}", v.unexpected_files);
+}
+
+// ------------------------------------------------------- manifest versão 2
+
+fn names(parts: &[&str]) -> Vec<Name> {
+    parts.iter().map(|p| Name::Text((*p).into())).collect()
+}
+
+#[test]
+fn directories_metadata_and_skipped_items_roundtrip() {
+    let (_d, root) = new_repo();
+    let (mut repo, _) = Repository::open(&root).unwrap();
+    let id = sid();
+    let mut w = repo.begin_snapshot(&id, APP).unwrap();
+    w.set_source_label(Some(Name::Text("Documentos".into())))
+        .unwrap();
+    let t = Times {
+        created: 133_000_000_000_000_000,
+        modified: 133_000_000_000_000_123,
+    };
+    w.add_directory(names(&["vazia"]), Some(t), Some(0x2))
+        .unwrap();
+    w.add_directory(names(&["sub"]), Some(t), Some(0)).unwrap();
+    w.add_directory(names(&["sub", "mais"]), None, None)
+        .unwrap();
+    let c = w
+        .capture_file(names(&["sub", "mais", "a.txt"]), &mut &b"abc"[..])
+        .unwrap()
+        .unwrap();
+    // Bits fora do conjunto suportado são descartados (só 0x1|0x2|0x4).
+    w.push_file(c, Some(t), Some(0x1 | 0x20)).unwrap();
+    w.add_skipped(
+        names(&["sub", "link"]),
+        SkipReason::Link,
+        Some("x".repeat(1000)),
+    );
+    let out = w.commit().unwrap();
+    assert_eq!(out.commit.entry_count, 4);
+    assert_eq!(out.commit.logical_bytes, 3);
+    assert_eq!(out.commit.object_count, 1);
+
+    let (_, m) = repo.read_snapshot(&id).unwrap();
+    assert_eq!(m.format_version, format::MANIFEST_V2);
+    assert_eq!(m.preservation, format::PRESERVATION_V2);
+    assert_eq!(m.source_label, Some(Name::Text("Documentos".into())));
+    assert_eq!(m.file_count(), 1);
+    let file = m.entries.iter().find(|e| !e.is_dir()).unwrap();
+    assert_eq!(file.times, Some(t));
+    assert_eq!(file.attributes, Some(0x1));
+    assert_eq!(m.skipped.len(), 1);
+    assert_eq!(m.skipped[0].reason, SkipReason::Link);
+    assert_eq!(
+        m.skipped[0].detail.as_ref().unwrap().chars().count(),
+        format::MAX_SKIP_DETAIL_CHARS
+    );
+    let v = repo.verify(VerifyLevel::Full).unwrap();
+    assert!(v.is_ok(), "{v:?}");
+    assert_eq!(v.snapshots[0].skipped_count, Some(1));
+    assert_eq!(v.snapshots[0].manifest_version, Some(2));
+}
+
+#[test]
+fn entries_need_their_folder_first_and_unique_names() {
+    let (_d, root) = new_repo();
+    let (mut repo, _) = Repository::open(&root).unwrap();
+    let mut w = repo.begin_snapshot(&sid(), APP).unwrap();
+    assert_eq!(
+        w.add_directory(names(&["a", "b"]), None, None)
+            .unwrap_err()
+            .code(),
+        "repo.invalid_entry_path"
+    );
+    assert_eq!(
+        w.add_file(names(&["a", "f"]), &mut &b"x"[..])
+            .unwrap_err()
+            .code(),
+        "repo.invalid_entry_path"
+    );
+    w.add_file(names(&["a"]), &mut &b"x"[..]).unwrap();
+    // "a" é arquivo: não serve de pasta, e o nome não pode repetir.
+    assert!(w.add_directory(names(&["a", "b"]), None, None).is_err());
+    assert_eq!(
+        w.add_directory(names(&["A"]), None, None)
+            .unwrap_err()
+            .code(),
+        "repo.duplicate_path"
+    );
+    w.commit().unwrap();
+}
+
+#[test]
+fn discarded_capture_is_not_in_the_manifest_and_leaves_an_orphan() {
+    let (_d, root) = new_repo();
+    let (mut repo, _) = Repository::open(&root).unwrap();
+    let id = sid();
+    let mut w = repo.begin_snapshot(&id, APP).unwrap();
+    let discarded = w
+        .capture_file(names(&["mudou.txt"]), &mut &b"versao lida"[..])
+        .unwrap()
+        .unwrap();
+    drop(discarded);
+    w.add_skipped(names(&["mudou.txt"]), SkipReason::ChangedDuringRead, None);
+    w.add_file(names(&["ok.txt"]), &mut &b"ok"[..]).unwrap();
+    w.commit().unwrap();
+    let (_, m) = repo.read_snapshot(&id).unwrap();
+    assert_eq!(m.entries.len(), 1);
+    let v = repo.verify(VerifyLevel::Full).unwrap();
+    assert!(v.is_ok(), "{v:?}");
+    assert_eq!(v.orphan_objects, 1);
+}
+
+#[test]
+fn source_read_error_is_returned_separately_from_repository_errors() {
+    struct Failing;
+    impl std::io::Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(33))
+        }
+    }
+    let (_d, root) = new_repo();
+    let (mut repo, _) = Repository::open(&root).unwrap();
+    let mut w = repo.begin_snapshot(&sid(), APP).unwrap();
+    let inner = w.capture_file(names(&["x"]), &mut Failing).unwrap();
+    assert_eq!(inner.unwrap_err().raw_os_error(), Some(33));
+    // O mesmo caminho continua livre para ser registrado.
+    w.add_file(names(&["x"]), &mut &b"1"[..]).unwrap();
+    w.commit().unwrap();
+}
+
+#[test]
+fn read_object_checks_identity_and_length() {
+    let (_d, root) = new_repo();
+    let (mut repo, _) = Repository::open(&root).unwrap();
+    let id = snapshot(&mut repo, &[("a", b"conteudo")]);
+    let (_, m) = repo.read_snapshot(&id).unwrap();
+    let seg = &m.entries[0].segments[0];
+    let oid = Id::parse(&seg.object_id).unwrap();
+    assert_eq!(repo.read_object(oid, seg.len).unwrap(), b"conteudo");
+    assert!(repo.read_object(oid, seg.len + 1).is_err());
+    let p = repo.paths().object(oid);
+    let mut b = std::fs::read(&p).unwrap();
+    b[16] ^= 1;
+    std::fs::write(&p, b).unwrap();
+    assert_eq!(
+        repo.read_object(oid, seg.len).unwrap_err().code(),
+        "repo.object_corrupt"
+    );
+}
+
+#[test]
+fn manifest_from_a_future_version_is_reported_as_unsupported_not_corrupt() {
+    let (_d, root) = new_repo();
+    let (repo, _) = Repository::open(&root).unwrap();
+    let snap = sid();
+    let json = format!(
+        r#"{{"formatVersion":3,"repositoryId":"{}","snapshotId":"{snap}","createdAt":"t","preservation":"x","entries":[],"campoNovo":1}}"#,
+        repo.id()
+    );
+    let (bytes, mid) = envelope::seal(Kind::Manifest, json.as_bytes());
+    std::fs::write(repo.paths().manifest(mid), bytes).unwrap();
+    let commit = CommitRecord {
+        format_version: 1,
+        repository_id: repo.id().into(),
+        snapshot_id: snap.clone(),
+        manifest_id: mid.to_hex(),
+        started_at: "a".into(),
+        committed_at: "b".into(),
+        entry_count: 0,
+        logical_bytes: 0,
+        object_count: 0,
+    };
+    let (bytes, _) = envelope::seal(Kind::Commit, &serde_json::to_vec(&commit).unwrap());
+    std::fs::write(repo.paths().commit(&snap), bytes).unwrap();
+    assert_eq!(
+        repo.read_snapshot(&snap).unwrap_err().code(),
+        "repo.unsupported_format"
+    );
+    let check = repo
+        .check_snapshot(
+            &snap,
+            VerifyLevel::Quick,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+        )
+        .problems;
+    assert_eq!(check[0].code, "manifest.unsupported_version");
 }

@@ -115,9 +115,10 @@ O SQL acima é ilustrativo, não esquema final. Definir tratamento de
 `INTEGER` para tamanhos grandes, criptografia de campos, normalização e
 índices antes de congelar o esquema.
 
-## 8. Implementação atual (Fases 1–2)
+## 8. Implementação atual (Fases 1–3)
 
-Fundação (Fase 1) e repositórios/snapshots (Fase 2, migração 0002).
+Fundação (Fase 1), repositórios/snapshots (Fase 2, migração 0002) e
+origem dos snapshots (Fase 3, migração 0003).
 Tabelas de arquivos, versões, chunks etc. virão em migrações próprias nas
 fases seguintes.
 
@@ -226,3 +227,17 @@ Timestamps: texto RFC 3339 UTC com microssegundos (`2026-12-04T03:00:00.000000Z`
   `snapshot.committed`, `snapshot.failed`.
 - Migração de um catálogo v1 existente: cópia prévia verificada em
   `backups\catalog-v1-pre-v2-….db` (8.4), dados preservados.
+
+### 8.7 Esquema v3 (`0003_snapshot_source.sql`, Fase 3)
+
+- `snapshots.source_path`: pasta de origem do snapshot (sensível; só no
+  catálogo cifrado). Nulo para snapshots de arquivos soltos e para os
+  reconstruídos por `catalog sync` (o repositório guarda só o nome da
+  pasta). A sincronização nunca apaga um caminho já registrado.
+- `snapshots.skipped_count`: itens da origem não copiados (a lista com os
+  motivos fica no manifest). Reconstruído pela sincronização.
+- Eventos de auditoria novos: `restore.completed`, `restore.failed`
+  (contagens e código de erro; sem caminhos).
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v2-pre-v3-….db`); linhas antigas ficam com as colunas novas
+  nulas.

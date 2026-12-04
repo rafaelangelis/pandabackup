@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 2;
-const NEXT: u32 = 3;
+const LATEST: u32 = 3;
+const NEXT: u32 = 4;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -75,7 +75,7 @@ fn creates_fresh_catalog() {
     let (_d, paths) = fresh();
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
     assert!(rep.created && rep.key_created);
-    assert_eq!(rep.migrations_applied, vec![1, 2]);
+    assert_eq!(rep.migrations_applied, (1..=LATEST).collect::<Vec<_>>());
     assert_eq!(rep.pre_migration_backup, None);
     assert_eq!(rep.schema_version, LATEST);
     assert_eq!(cat.info().catalog_id.len(), 36);
@@ -420,7 +420,7 @@ fn concurrent_first_open_creates_exactly_one_catalog() {
         .iter()
         .flat_map(|(_, r)| r.migrations_applied.clone())
         .collect();
-    assert_eq!(migrated, vec![1, 2]);
+    assert_eq!(migrated, (1..=LATEST).collect::<Vec<_>>());
 }
 
 #[test]
@@ -468,8 +468,8 @@ fn close_checkpoints_wal_into_main_file() {
     assert_eq!(n, 1);
 }
 
-/// A migração 0001 já foi aplicada em catálogos reais: o checksum dela não
-/// pode mudar nunca. Se este teste falhar, alguém editou 0001_init.sql.
+/// Migrações publicadas já foram aplicadas em catálogos reais: o checksum
+/// delas não pode mudar nunca. Se este teste falhar, alguém editou uma delas.
 #[test]
 fn published_migration_checksums_are_frozen() {
     let frozen: &[(u32, &str)] = &[
@@ -480,6 +480,10 @@ fn published_migration_checksums_are_frozen() {
         (
             2,
             "ebd93aeb41d90ddace44300909e13b3b3b67a9c8c52602755ff45184aa1f5dc6",
+        ),
+        (
+            3,
+            "529085f9aee569ff33d3c409aeede33fb768d2ed71c760fa1d832567d3fa35ef",
         ),
     ];
     for (version, expected) in frozen {
@@ -519,28 +523,76 @@ fn snap(id: &str, status: SnapshotStatus) -> SnapshotRecord {
         entry_count: committed.then_some(3),
         logical_bytes: committed.then_some(u64::from(u32::MAX) + 10),
         status_detail: None,
+        source_path: Some(r"C:\Users\Ana\Documentos".into()),
+        skipped_count: committed.then_some(2),
     }
 }
 
 #[test]
-fn v1_catalog_migrates_to_v2_with_backup_and_keeps_data() {
+fn v1_catalog_migrates_to_latest_with_backup_and_keeps_data() {
     let (_d, paths) = fresh();
     let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..1]).unwrap();
     cat.record_audit("teste.antes", true, None).unwrap();
     let id = cat.info().catalog_id.clone();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![2]);
+    assert_eq!(rep.migrations_applied, vec![2, 3]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v1-pre-v2-")
+            .starts_with("catalog-v1-pre-v3-")
     );
     assert_eq!(cat.info().catalog_id, id);
     assert!(audit_kinds(&cat).contains(&"teste.antes".to_owned()));
     assert!(table_exists(&cat.conn, "repositories"));
     assert!(table_exists(&cat.conn, "snapshots"));
     assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn v2_catalog_migrates_to_v3_keeping_snapshots() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..2]).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let a = "22222222-2222-4222-8222-222222222222";
+    // Linha gravada pelo esquema v2 (sem as colunas novas).
+    cat.conn
+        .execute(
+            "INSERT INTO snapshots (id, repository_id, status, started_at, committed_at,
+                                    manifest_id, entry_count, logical_bytes, updated_at)
+             VALUES (?1, ?2, 'committed', 's', 'c', ?3, 3, 10, 'u')",
+            rusqlite::params![a, REPO, "a".repeat(64)],
+        )
+        .unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![3]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v2-pre-v3-")
+    );
+    let got = cat.snapshot(a).unwrap().unwrap();
+    assert_eq!(got.status, SnapshotStatus::Committed);
+    assert_eq!(got.entry_count, Some(3));
+    assert_eq!((got.source_path, got.skipped_count), (None, None));
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn sync_without_source_path_keeps_the_registered_one() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let a = "22222222-2222-4222-8222-222222222222";
+    cat.insert_pending_snapshot(a, REPO, "s", Some(r"D:\Fotos"))
+        .unwrap();
+    let mut rec = snap(a, SnapshotStatus::Committed);
+    rec.source_path = None;
+    cat.put_snapshots(&[rec]).unwrap();
+    let got = cat.snapshot(a).unwrap().unwrap();
+    assert_eq!(got.source_path.as_deref(), Some(r"D:\Fotos"));
+    assert_eq!(got.skipped_count, Some(2));
 }
 
 #[test]
@@ -561,7 +613,7 @@ fn repositories_and_snapshots_roundtrip() {
 
     let a = "22222222-2222-4222-8222-222222222222";
     let b = "33333333-3333-4333-8333-333333333333";
-    cat.insert_pending_snapshot(a, REPO, "2026-12-04T10:00:00.000000Z")
+    cat.insert_pending_snapshot(a, REPO, "2026-12-04T10:00:00.000000Z", None)
         .unwrap();
     assert_eq!(
         cat.snapshot(a).unwrap().unwrap().status,

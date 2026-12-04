@@ -58,3 +58,22 @@ Ordenar por timestamp UTC, exibindo hora local. Diferenciar evento
 detectado, captura iniciada, versão comprometida e upload remoto
 concluído. Não mostrar um evento como versão restaurável antes do
 commit.
+
+## 7. Implementação atual (Fase 3)
+
+- `pandabackup-cli restore <repo> <snapshot> --to <pasta-nova> [--path <item>]`:
+  snapshot completo ou um arquivo/pasta dele, sempre em pasta **nova**.
+  Fluxo e garantias: REPOSITORY_FORMAT.md §10.9.
+- "Nunca sobrescrever silenciosamente": nesta fase só existe a opção
+  "restaurar em local alternativo"; restaurar por cima do original
+  (manter ambos / renomear / substituir com confirmação) fica para a
+  interface (Fase 12).
+- Metadados aplicados: datas de criação/modificação e atributos somente
+  leitura, oculto e sistema. ACLs, dono, streams alternativos e hard
+  links: Fase 8.
+- O relatório lista os itens que não estavam no backup (com o motivo) e
+  qualquer metadado que não pôde ser aplicado. A auditoria registra
+  `restore.completed` / `restore.failed` com contagens, sem caminhos.
+- Verificação da restauração: releitura do arquivo gravado. A releitura
+  pode vir do cache do Windows (não prova que o setor físico está bom);
+  um restore drill completo com mídia separada é da Fase 11/13.

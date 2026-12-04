@@ -54,6 +54,10 @@ pub struct SnapshotCheck {
     pub objects_checked: u64,
     /// Bytes de conteúdo relidos e conferidos (só na verificação completa).
     pub content_bytes_verified: u64,
+    /// Versão do manifest, quando ele pôde ser lido.
+    pub manifest_version: Option<u16>,
+    /// Itens da origem que não foram copiados (manifest v2).
+    pub skipped_count: Option<u64>,
     pub problems: Vec<Problem>,
 }
 
@@ -103,6 +107,8 @@ impl Repository {
             commit: None,
             objects_checked: 0,
             content_bytes_verified: 0,
+            manifest_version: None,
+            skipped_count: None,
             problems: Vec::new(),
         };
         let commit = match self.read_commit(snapshot_id) {
@@ -127,12 +133,15 @@ impl Repository {
             Err(e) => {
                 let code = match e {
                     RepoError::FileMissing(_) => "manifest.missing",
+                    RepoError::UnsupportedRecordVersion { .. } => "manifest.unsupported_version",
                     _ => "manifest.corrupt",
                 };
                 check.problems.push(Problem::new(code, e.to_string()));
                 return check;
             }
         };
+        check.manifest_version = Some(manifest.format_version);
+        check.skipped_count = Some(manifest.skipped.len() as u64);
         if manifest.entries.len() as u64 != commit.entry_count
             || manifest.logical_bytes() != commit.logical_bytes
         {
@@ -156,6 +165,9 @@ impl Repository {
         check: &mut SnapshotCheck,
     ) {
         for entry in &manifest.entries {
+            if entry.is_dir() {
+                continue;
+            }
             let path = entry.display_path();
             let mut hasher = blake3::Hasher::new();
             let mut complete = true;
@@ -235,7 +247,7 @@ impl Repository {
             }
             if level == VerifyLevel::Full && complete {
                 let hash = hasher.finalize().to_hex().to_string();
-                if size != entry.size || hash != entry.content_hash {
+                if size != entry.size || entry.content_hash.as_deref() != Some(hash.as_str()) {
                     check.problems.push(Problem::new(
                         "content.hash_mismatch",
                         format!("{path}: conteúdo reconstruído não confere"),

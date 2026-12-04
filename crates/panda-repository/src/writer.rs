@@ -2,10 +2,13 @@
 
 use crate::envelope::{self, Id, Kind};
 use crate::fault::FaultPoint;
-use crate::format::{self, CommitRecord, Entry, EntryKind, JournalRecord, Manifest, Name, Segment};
+use crate::format::{
+    self, CommitRecord, Entry, EntryKind, JournalRecord, Manifest, Name, Segment, SkipReason,
+    Skipped, Times,
+};
 use crate::{Published, RepoError, Repository, StagePoints, now_utc, read_file, to_json};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 const OBJECT_POINTS: StagePoints = StagePoints {
@@ -38,11 +41,27 @@ pub struct SnapshotWriter<'r> {
     snapshot_id: String,
     started_at: String,
     entries: Vec<Entry>,
-    seen: HashSet<Vec<Vec<u16>>>,
+    /// Caminho (sem maiúsculas) → é pasta?
+    seen: HashMap<Vec<Vec<u16>>, bool>,
+    skipped: Vec<Skipped>,
+    source_label: Option<Name>,
+    /// Objetos gravados ou conferidos por este snapshot (inclusive de
+    /// arquivos descartados depois da leitura).
     objects: HashSet<Id>,
     new_objects: u64,
     reused_objects: u64,
     buf: Vec<u8>,
+}
+
+/// Conteúdo de um arquivo já gravado no repositório, ainda **fora** do
+/// manifest. Vira entrada com [`SnapshotWriter::push_file`]; se for
+/// descartado, seus objetos ficam órfãos (nunca apagados nesta fase).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedFile {
+    path: Vec<Name>,
+    pub size: u64,
+    pub content_hash: String,
+    segments: Vec<Segment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -108,7 +127,9 @@ impl Repository {
             snapshot_id: snapshot_id.to_owned(),
             started_at,
             entries: Vec::new(),
-            seen: HashSet::new(),
+            seen: HashMap::new(),
+            skipped: Vec::new(),
+            source_label: None,
             objects: HashSet::new(),
             new_objects: 0,
             reused_objects: 0,
@@ -162,14 +183,14 @@ fn check_object(path: &std::path::Path, id: Id, limit: u64) -> Result<(), RepoEr
 }
 
 /// Lê até encher `buf` ou chegar ao fim; devolve quantos bytes leu.
-fn read_full(reader: &mut dyn Read, buf: &mut [u8]) -> Result<usize, RepoError> {
+fn read_full(reader: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(RepoError::io("ler arquivo de origem", e)),
+            Err(e) => return Err(e),
         }
     }
     Ok(filled)
@@ -184,30 +205,92 @@ impl SnapshotWriter<'_> {
         &self.started_at
     }
 
-    /// Adiciona um arquivo lendo `reader` até o fim, em pedaços de tamanho
-    /// fixo. O conteúdo nunca é mantido inteiro na memória.
-    pub fn add_file(
-        &mut self,
-        path: Vec<Name>,
-        reader: &mut dyn Read,
-    ) -> Result<AddedEntry, RepoError> {
-        if path.is_empty() || path.len() > format::MAX_PATH_DEPTH {
-            return Err(RepoError::InvalidEntryPath("caminho vazio".into()));
+    /// Nome da pasta de origem, guardado no manifest.
+    pub fn set_source_label(&mut self, label: Option<Name>) -> Result<(), RepoError> {
+        if let Some(l) = &label {
+            l.validate()
+                .map_err(|r| RepoError::InvalidEntryPath(format!("{}: {r}", l.display())))?;
         }
-        for n in &path {
+        self.source_label = label;
+        Ok(())
+    }
+
+    /// Confere se `path` pode entrar no manifest: nomes válidos, não
+    /// repetido e (com mais de um componente) dentro de uma pasta já
+    /// adicionada.
+    fn check_new_path(&self, path: &[Name]) -> Result<Vec<Vec<u16>>, RepoError> {
+        if path.is_empty() || path.len() > format::MAX_PATH_DEPTH {
+            return Err(RepoError::InvalidEntryPath(
+                "caminho vazio ou profundo demais".into(),
+            ));
+        }
+        for n in path {
             n.validate()
                 .map_err(|r| RepoError::InvalidEntryPath(format!("{}: {r}", n.display())))?;
         }
-        let display = path
-            .iter()
-            .map(Name::display)
-            .collect::<Vec<_>>()
-            .join("\\");
-        let key: Vec<Vec<u16>> = path.iter().map(Name::collision_key).collect();
-        if self.seen.contains(&key) {
-            return Err(RepoError::DuplicatePath(display));
+        let key = format::path_key(path);
+        if self.seen.contains_key(&key) {
+            return Err(RepoError::DuplicatePath(format::display_path(path)));
         }
+        if key.len() > 1 && self.seen.get(&key[..key.len() - 1]) != Some(&true) {
+            return Err(RepoError::InvalidEntryPath(format!(
+                "{}: a pasta que o contém não foi adicionada antes",
+                format::display_path(path)
+            )));
+        }
+        Ok(key)
+    }
 
+    /// Adiciona uma pasta (vazia ou não). As pastas precisam vir antes do
+    /// que está dentro delas.
+    pub fn add_directory(
+        &mut self,
+        path: Vec<Name>,
+        times: Option<Times>,
+        attributes: Option<u32>,
+    ) -> Result<(), RepoError> {
+        let key = self.check_new_path(&path)?;
+        self.entries.push(Entry {
+            path,
+            kind: EntryKind::Directory,
+            size: 0,
+            content_hash: None,
+            segments: Vec::new(),
+            times,
+            attributes: attributes.map(|a| a & format::ATTRIBUTE_MASK),
+        });
+        self.seen.insert(key, true);
+        Ok(())
+    }
+
+    /// Registra um item da origem que não foi copiado, com o motivo.
+    pub fn add_skipped(&mut self, path: Vec<Name>, reason: SkipReason, detail: Option<String>) {
+        let detail = detail.map(|d| {
+            d.chars()
+                .take(format::MAX_SKIP_DETAIL_CHARS)
+                .collect::<String>()
+        });
+        self.skipped.push(Skipped {
+            path,
+            reason,
+            detail,
+        });
+    }
+
+    /// Lê `reader` até o fim e grava o conteúdo em pedaços de tamanho fixo;
+    /// o conteúdo nunca é mantido inteiro na memória. O arquivo ainda **não**
+    /// entra no manifest (ver [`push_file`](Self::push_file)).
+    ///
+    /// Erro externo = falha do repositório (o snapshot deve ser abandonado);
+    /// erro interno = falha ao ler a origem (o arquivo pode ser registrado
+    /// como não copiado e o snapshot continua).
+    pub fn capture_file(
+        &mut self,
+        path: Vec<Name>,
+        reader: &mut dyn Read,
+    ) -> Result<Result<CapturedFile, std::io::Error>, RepoError> {
+        self.check_new_path(&path)?;
+        let display = format::display_path(&path);
         let seg_size = self.repo.segment_size() as usize;
         if self.buf.len() != seg_size {
             self.buf = vec![0u8; seg_size];
@@ -216,7 +299,10 @@ impl SnapshotWriter<'_> {
         let mut size: u64 = 0;
         let mut segments = Vec::new();
         loop {
-            let n = read_full(reader, &mut self.buf)?;
+            let n = match read_full(reader, &mut self.buf) {
+                Ok(n) => n,
+                Err(e) => return Ok(Err(e)),
+            };
             if n == 0 {
                 break;
             }
@@ -239,22 +325,52 @@ impl SnapshotWriter<'_> {
                 break;
             }
         }
-        let content_hash = hasher.finalize().to_hex().to_string();
-        let seg_count = segments.len();
-        self.entries.push(Entry {
+        Ok(Ok(CapturedFile {
             path,
-            kind: EntryKind::File,
             size,
-            content_hash: content_hash.clone(),
+            content_hash: hasher.finalize().to_hex().to_string(),
             segments,
+        }))
+    }
+
+    /// Põe no manifest um arquivo capturado, com seus metadados.
+    pub fn push_file(
+        &mut self,
+        file: CapturedFile,
+        times: Option<Times>,
+        attributes: Option<u32>,
+    ) -> Result<AddedEntry, RepoError> {
+        let key = self.check_new_path(&file.path)?;
+        let added = AddedEntry {
+            path: format::display_path(&file.path),
+            size: file.size,
+            content_hash: file.content_hash.clone(),
+            segments: file.segments.len(),
+        };
+        self.entries.push(Entry {
+            path: file.path,
+            kind: EntryKind::File,
+            size: file.size,
+            content_hash: Some(file.content_hash),
+            segments: file.segments,
+            times,
+            attributes: attributes.map(|a| a & format::ATTRIBUTE_MASK),
         });
-        self.seen.insert(key);
-        Ok(AddedEntry {
-            path: display,
-            size,
-            content_hash,
-            segments: seg_count,
-        })
+        self.seen.insert(key, false);
+        Ok(added)
+    }
+
+    /// Atalho: captura e adiciona sem metadados. Falha de leitura da origem
+    /// vira erro.
+    pub fn add_file(
+        &mut self,
+        path: Vec<Name>,
+        reader: &mut dyn Read,
+    ) -> Result<AddedEntry, RepoError> {
+        let captured = self
+            .capture_file(path, reader)?
+            .map_err(|e| RepoError::io("ler arquivo de origem", e))?;
+        self.push_file(captured, None, None)
     }
 
     /// Publica o manifest e o registro de commit. Só retorna `Ok` com o
@@ -262,12 +378,14 @@ impl SnapshotWriter<'_> {
     pub fn commit(self) -> Result<CommitOutcome, RepoError> {
         let repo = self.repo;
         let manifest = Manifest {
-            format_version: envelope::FORMAT_VERSION,
+            format_version: format::MANIFEST_VERSION,
             repository_id: repo.id().to_owned(),
             snapshot_id: self.snapshot_id.clone(),
             created_at: now_utc(),
-            preservation: format::PRESERVATION_CONTENT_ONLY.into(),
+            preservation: format::PRESERVATION_V2.into(),
+            source_label: self.source_label,
             entries: self.entries,
+            skipped: self.skipped,
         };
         manifest.validate(repo.id(), &self.snapshot_id, repo.segment_size())?;
         let json = to_json(&manifest, "manifest")?;
@@ -295,7 +413,12 @@ impl SnapshotWriter<'_> {
             committed_at: now_utc(),
             entry_count: manifest.entries.len() as u64,
             logical_bytes: manifest.logical_bytes(),
-            object_count: self.objects.len() as u64,
+            object_count: manifest
+                .entries
+                .iter()
+                .flat_map(|e| e.segments.iter().map(|s| s.object_id.as_str()))
+                .collect::<HashSet<_>>()
+                .len() as u64,
         };
         commit.validate(repo.id(), &self.snapshot_id)?;
         let (bytes, _) = envelope::seal(Kind::Commit, &to_json(&commit, "registro de commit")?);

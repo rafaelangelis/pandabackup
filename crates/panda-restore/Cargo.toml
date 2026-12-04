@@ -1,0 +1,32 @@
+[package]
+name = "panda-restore"
+description = "Restauração verificada do PANDA BACKUP: reconstrói snapshots em pasta nova e confere o conteúdo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[features]
+# Pontos de falha para testes (nunca habilitado em builds normais).
+fault-injection = ["panda-repository/fault-injection"]
+
+[dependencies]
+blake3.workspace = true
+panda-fs-windows.workspace = true
+panda-repository.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+panda-repository = { workspace = true, features = ["fault-injection"] }
+# Os testes de integração usam os pontos de falha deste próprio crate.
+panda-restore = { workspace = true, features = ["fault-injection"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

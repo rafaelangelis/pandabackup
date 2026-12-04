@@ -1,4 +1,4 @@
-//! Repositórios e snapshots no catálogo (migração 0002).
+//! Repositórios e snapshots no catálogo (migrações 0002 e 0003).
 //!
 //! O catálogo é índice: estas linhas espelham o que o repositório diz e são
 //! corrigidas a partir dele na sincronização (ADR-002).
@@ -64,6 +64,10 @@ pub struct SnapshotRecord {
     pub entry_count: Option<u64>,
     pub logical_bytes: Option<u64>,
     pub status_detail: Option<String>,
+    /// Pasta de origem (só no catálogo; o repositório guarda o nome dela).
+    pub source_path: Option<String>,
+    /// Itens da origem que não foram copiados (lista no manifest).
+    pub skipped_count: Option<u64>,
 }
 
 fn to_i64(v: Option<u64>) -> Result<Option<i64>, CatalogError> {
@@ -74,6 +78,7 @@ fn to_i64(v: Option<u64>) -> Result<Option<i64>, CatalogError> {
 fn snapshot_from_row(r: &Row<'_>) -> rusqlite::Result<(SnapshotRecord, String)> {
     let entry_count: Option<i64> = r.get(6)?;
     let logical_bytes: Option<i64> = r.get(7)?;
+    let skipped_count: Option<i64> = r.get(10)?;
     Ok((
         SnapshotRecord {
             id: r.get(0)?,
@@ -85,12 +90,14 @@ fn snapshot_from_row(r: &Row<'_>) -> rusqlite::Result<(SnapshotRecord, String)> 
             entry_count: entry_count.and_then(|v| u64::try_from(v).ok()),
             logical_bytes: logical_bytes.and_then(|v| u64::try_from(v).ok()),
             status_detail: r.get(8)?,
+            source_path: r.get(9)?,
+            skipped_count: skipped_count.and_then(|v| u64::try_from(v).ok()),
         },
         r.get(2)?,
     ))
 }
 
-const SNAPSHOT_COLUMNS: &str = "id, repository_id, status, started_at, committed_at, manifest_id, entry_count, logical_bytes, status_detail";
+const SNAPSHOT_COLUMNS: &str = "id, repository_id, status, started_at, committed_at, manifest_id, entry_count, logical_bytes, status_detail, source_path, skipped_count";
 
 impl Catalog {
     /// Registra o repositório ou atualiza local e último acesso. Devolve
@@ -145,11 +152,12 @@ impl Catalog {
         id: &str,
         repository_id: &str,
         started_at: &str,
+        source_path: Option<&str>,
     ) -> Result<(), CatalogError> {
         self.conn.execute(
-            "INSERT INTO snapshots (id, repository_id, status, started_at, updated_at)
-             VALUES (?1, ?2, 'pending', ?3, ?4)",
-            params![id, repository_id, started_at, now_utc()],
+            "INSERT INTO snapshots (id, repository_id, status, started_at, updated_at, source_path)
+             VALUES (?1, ?2, 'pending', ?3, ?4, ?5)",
+            params![id, repository_id, started_at, now_utc(), source_path],
         )?;
         Ok(())
     }
@@ -189,14 +197,17 @@ impl Catalog {
 
     /// Grava (insere ou substitui) vários snapshots numa única transação.
     /// O gatilho do esquema impede que um concluído volte a pendente/falhou.
+    /// `source_path` nulo não apaga o já registrado (o repositório não o
+    /// conhece, então a sincronização não pode perdê-lo).
     pub fn put_snapshots(&self, records: &[SnapshotRecord]) -> Result<(), CatalogError> {
         let tx = self.conn.unchecked_transaction()?;
         let now = now_utc();
         for r in records {
             tx.execute(
                 "INSERT INTO snapshots (id, repository_id, status, started_at, committed_at,
-                                        manifest_id, entry_count, logical_bytes, status_detail, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                                        manifest_id, entry_count, logical_bytes, status_detail, updated_at,
+                                        source_path, skipped_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT (id) DO UPDATE SET
                     repository_id = excluded.repository_id,
                     status = excluded.status,
@@ -206,7 +217,9 @@ impl Catalog {
                     entry_count = excluded.entry_count,
                     logical_bytes = excluded.logical_bytes,
                     status_detail = excluded.status_detail,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at,
+                    source_path = COALESCE(excluded.source_path, snapshots.source_path),
+                    skipped_count = excluded.skipped_count",
                 params![
                     r.id,
                     r.repository_id,
@@ -220,6 +233,8 @@ impl Catalog {
                         .as_ref()
                         .map(|d| d.chars().take(1024).collect::<String>()),
                     now,
+                    r.source_path,
+                    to_i64(r.skipped_count)?,
                 ],
             )?;
         }

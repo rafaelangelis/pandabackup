@@ -5,7 +5,7 @@
 //!   PANDA-REPOSITORY   cabeçalho (imutável)
 //!   repo.lock          lock exclusivo entre processos (nunca apagado)
 //!   objects\ab\<id>    pedaços de conteúdo (imutáveis)
-//!   manifests\<id>     lista de arquivos de um snapshot (imutável)
+//!   manifests\<id>     lista de arquivos e pastas de um snapshot (imutável)
 //!   commits\<uuid>     registro de commit: o snapshot existe se e só se este é válido
 //!   journal\<uuid>     snapshot em andamento
 //!   tmp\               gravações temporárias
@@ -32,9 +32,12 @@ pub use envelope::{EnvelopeError, Id};
 pub use fault::FaultPoint;
 #[cfg(any(test, feature = "fault-injection"))]
 pub use fault::{CRASH_EXIT_CODE, FaultAction, FaultPlan};
-pub use format::{CommitRecord, Entry, InvalidRecord, Manifest, Name, RepoHeader};
+pub use format::{
+    CommitRecord, Entry, EntryKind, InvalidRecord, Manifest, Name, RepoHeader, SkipReason, Skipped,
+    Times,
+};
 pub use verify::{Problem, SnapshotCheck, SnapshotState, VerifyLevel, VerifyReport};
-pub use writer::{AddedEntry, CommitOutcome, SnapshotWriter};
+pub use writer::{AddedEntry, CapturedFile, CommitOutcome, SnapshotWriter};
 
 use envelope::Kind;
 use fault::Faults;
@@ -111,6 +114,10 @@ pub enum RepoError {
     ManifestTooLarge,
     #[error("falha injetada para teste em {0}")]
     FaultInjected(&'static str),
+    #[error(
+        "{record} na versão {version}, que esta versão do aplicativo não conhece; atualize o aplicativo"
+    )]
+    UnsupportedRecordVersion { record: &'static str, version: u16 },
 }
 
 impl RepoError {
@@ -140,6 +147,7 @@ impl RepoError {
             Self::SnapshotNotFound(_) => "repo.snapshot_not_found",
             Self::ManifestTooLarge => "repo.manifest_too_large",
             Self::FaultInjected(_) => "repo.fault_injected",
+            Self::UnsupportedRecordVersion { .. } => "repo.unsupported_format",
         }
     }
 
@@ -496,17 +504,47 @@ impl Repository {
         if !path.exists() {
             return Err(RepoError::FileMissing("manifest"));
         }
-        let (m, actual) = read_record::<Manifest>(
-            &path,
-            Kind::Manifest,
-            format::MAX_MANIFEST_BYTES,
-            "manifest",
-        )?;
+        let bytes = read_file(&path, format::MAX_MANIFEST_BYTES, "manifest")?;
+        let (payload, actual) = envelope::open(Kind::Manifest, &bytes)?;
         if actual != id {
             return Err(EnvelopeError::HashMismatch("manifest").into());
         }
+        // A versão é lida antes do resto: um manifest de versão futura pode
+        // ter campos que esta build recusaria como desconhecidos, e o erro
+        // certo é "versão não suportada", não "corrompido".
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct VersionProbe {
+            format_version: u16,
+        }
+        let probe: VersionProbe = parse_json(payload, "manifest")?;
+        if probe.format_version != format::MANIFEST_V1
+            && probe.format_version != format::MANIFEST_V2
+        {
+            return Err(RepoError::UnsupportedRecordVersion {
+                record: "manifest",
+                version: probe.format_version,
+            });
+        }
+        let m: Manifest = parse_json(payload, "manifest")?;
         m.validate(self.id(), snapshot_id, self.segment_size())?;
         Ok(m)
+    }
+
+    /// Lê um objeto (pedaço de conteúdo) conferindo o envelope, o
+    /// identificador e o tamanho esperado. Devolve só o conteúdo.
+    pub fn read_object(&self, id: Id, len: u32) -> Result<Vec<u8>, RepoError> {
+        let path = self.paths.object(id);
+        let limit = u64::from(len) + envelope::OVERHEAD;
+        let mut bytes = read_file(&path, limit, "objeto")?;
+        match envelope::open(Kind::Object, &bytes) {
+            Ok((payload, got)) if got == id && payload.len() == len as usize => {}
+            _ => return Err(RepoError::ObjectCorrupt(id.to_hex())),
+        }
+        let start = envelope::PREFIX_LEN;
+        bytes.truncate(start + len as usize);
+        bytes.drain(..start);
+        Ok(bytes)
     }
 
     /// Identificadores dos snapshots com registro de commit (nomes válidos),
@@ -643,11 +681,17 @@ pub(crate) fn read_record<T: serde::de::DeserializeOwned>(
 ) -> Result<(T, Id), RepoError> {
     let bytes = read_file(path, limit, record)?;
     let (payload, id) = envelope::open(kind, &bytes)?;
-    let value = serde_json::from_slice(payload).map_err(|e| RepoError::Json {
+    Ok((parse_json(payload, record)?, id))
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(
+    payload: &[u8],
+    record: &'static str,
+) -> Result<T, RepoError> {
+    serde_json::from_slice(payload).map_err(|e| RepoError::Json {
         record,
         detail: e.to_string().chars().take(200).collect(),
-    })?;
-    Ok((value, id))
+    })
 }
 
 pub(crate) fn read_file(path: &Path, limit: u64, what: &'static str) -> Result<Vec<u8>, RepoError> {

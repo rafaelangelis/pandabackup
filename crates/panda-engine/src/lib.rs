@@ -1,6 +1,9 @@
 //! Orquestração do PANDA BACKUP: liga o repositório (fonte da verdade) ao
 //! catálogo (índice reconstruível, ADR-002).
 //!
+//! - [`create_snapshot_from_folder`]: backup de uma pasta (Fase 3).
+//! - [`restore_snapshot`]: restauração verificada em pasta nova.
+//!
 //! Ordem de um snapshot:
 //! 1. catálogo: snapshot `pending`;
 //! 2. repositório: journal → objetos → manifest → registro de commit;
@@ -11,17 +14,22 @@
 //! que o repositório realmente tem: sem commit válido, o snapshot é
 //! `failed`; com commit, `committed` (ou `degraded` se faltar algo).
 
+mod backup;
+
+pub use backup::{FolderSnapshotOutcome, SkippedItem, create_snapshot_from_folder};
+
 use panda_catalog::{Catalog, CatalogError, SnapshotRecord, SnapshotStatus};
 use panda_repository::{
     AddedEntry, CommitOutcome, InitOutcome, Name, RecoveryReport, RepoError, Repository,
     SnapshotCheck, SnapshotState, VerifyLevel,
 };
+use panda_restore::{RestoreFailure, RestoreReport, RestoreRequest};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Aviso exibido em toda operação que grava no repositório nesta fase.
-pub const EXPERIMENTAL_WARNING: &str = "AVISO: repositório experimental SEM criptografia (Fase 2). \
+pub const EXPERIMENTAL_WARNING: &str = "AVISO: repositório experimental SEM criptografia (formato v1). \
      Não guarde dados reais nele; a criptografia chega na Fase 7.";
 
 #[derive(Debug, thiserror::Error)]
@@ -82,7 +90,6 @@ pub struct SnapshotOutcome {
     pub snapshot_id: String,
     pub entries: Vec<AddedEntry>,
     pub commit: CommitOutcome,
-    pub warnings: Vec<String>,
 }
 
 fn location_of(path: &Path) -> Result<String, EngineError> {
@@ -210,6 +217,12 @@ pub fn sync_catalog_with(
             entry_count: commit.map(|c| c.entry_count),
             logical_bytes: commit.map(|c| c.logical_bytes),
             status_detail: summarize(c),
+            // O repositório não guarda o caminho completo; o catálogo
+            // mantém o que já tinha (ver `put_snapshots`).
+            source_path: old.and_then(|o| o.source_path.clone()),
+            skipped_count: c
+                .skipped_count
+                .or_else(|| old.and_then(|o| o.skipped_count)),
         };
         let keeps_degraded = level == VerifyLevel::Quick
             && rec.status == SnapshotStatus::Committed
@@ -266,10 +279,10 @@ pub fn sync_catalog_with(
 struct Source {
     path: PathBuf,
     name: Name,
-    size: u64,
+    attrs: u32,
 }
 
-fn source_err(path: &Path, reason: impl Into<String>) -> EngineError {
+pub(crate) fn source_err(path: &Path, reason: impl Into<String>) -> EngineError {
     EngineError::Source {
         path: path.display().to_string(),
         reason: reason.into(),
@@ -290,10 +303,7 @@ fn prepare_sources(files: &[PathBuf]) -> Result<Vec<Source>, EngineError> {
             return Err(source_err(path, "link simbólico/reparse point recusado"));
         }
         if !meta.is_file() {
-            return Err(source_err(
-                path,
-                "não é um arquivo (pastas entram na Fase 3)",
-            ));
+            return Err(source_err(path, "não é um arquivo (para pastas use --dir)"));
         }
         let file_name = path
             .file_name()
@@ -301,60 +311,65 @@ fn prepare_sources(files: &[PathBuf]) -> Result<Vec<Source>, EngineError> {
         let name = Name::from_os(file_name);
         name.validate().map_err(|r| source_err(path, r))?;
         if !seen.insert(name.collision_key()) {
-            return Err(source_err(
-                path,
-                "dois arquivos com o mesmo nome (pastas entram na Fase 3)",
-            ));
+            return Err(source_err(path, "dois arquivos com o mesmo nome"));
         }
         out.push(Source {
             path: path.clone(),
             name,
-            size: meta.len(),
+            attrs: meta.file_attributes(),
         });
     }
     Ok(out)
 }
 
-/// **Experimental (Fase 2).** Cria um snapshot com os arquivos dados, cada
-/// um pelo nome, sem pastas nem metadados. Restauração: Fase 3.
-pub fn create_snapshot_from_files(
+/// Conclui um snapshot no catálogo: `committed` se o repositório concluiu;
+/// senão resolve o que ficou no repositório (journal/temporários, como na
+/// abertura), sincroniza (o repositório decide o que de fato aconteceu: sem
+/// commit válido → `failed`) e registra a falha.
+pub(crate) fn finish_snapshot<T>(
     catalog: &Catalog,
     repo: &mut Repository,
-    files: &[PathBuf],
-    app_version: &str,
-) -> Result<SnapshotOutcome, EngineError> {
-    let sources = prepare_sources(files)?;
-    let snapshot_id = uuid::Uuid::new_v4().to_string();
-    catalog.insert_pending_snapshot(&snapshot_id, repo.id(), &panda_repository::now_utc())?;
-
-    let result = write_snapshot(repo, &snapshot_id, &sources, app_version);
-    match result {
-        Ok((entries, commit, warnings)) => {
+    snapshot_id: &str,
+    written: Result<T, EngineError>,
+    info: fn(&T) -> (&CommitOutcome, Option<u64>),
+) -> Result<T, EngineError> {
+    match written {
+        Ok(w) => {
+            let (commit, skipped_count) = info(&w);
+            let c = &commit.commit;
             let rec = SnapshotRecord {
-                id: snapshot_id.clone(),
+                id: snapshot_id.to_owned(),
                 repository_id: repo.id().to_owned(),
                 status: SnapshotStatus::Committed,
-                started_at: Some(commit.commit.started_at.clone()),
-                committed_at: Some(commit.commit.committed_at.clone()),
-                manifest_id: Some(commit.commit.manifest_id.clone()),
-                entry_count: Some(commit.commit.entry_count),
-                logical_bytes: Some(commit.commit.logical_bytes),
+                started_at: Some(c.started_at.clone()),
+                committed_at: Some(c.committed_at.clone()),
+                manifest_id: Some(c.manifest_id.clone()),
+                entry_count: Some(c.entry_count),
+                logical_bytes: Some(c.logical_bytes),
                 status_detail: None,
+                source_path: None,
+                skipped_count,
             };
             catalog
                 .put_snapshots(&[rec])
                 .map_err(EngineError::CatalogAfterCommit)?;
-            let _ = catalog.record_audit("snapshot.committed", true, Some(&snapshot_id));
-            Ok(SnapshotOutcome {
-                snapshot_id,
-                entries,
-                commit,
-                warnings,
-            })
+            let _ = catalog.record_audit("snapshot.committed", true, Some(snapshot_id));
+            Ok(w)
         }
         Err(e) => {
-            // O repositório decide o que de fato aconteceu: sem commit
-            // válido → failed; com commit → committed.
+            // Seguro: o lock é nosso e o writer da operação já não existe.
+            match repo.recover() {
+                Ok(r) if !r.is_empty() => tracing::info!(
+                    abandoned = r.abandoned.len(),
+                    completed = r.completed.len(),
+                    temp_files_removed = r.temp_files_removed,
+                    "restos da operação que falhou resolvidos"
+                ),
+                Ok(_) => {}
+                Err(re) => {
+                    tracing::error!(code = re.code(), "recuperação após falha não concluída")
+                }
+            }
             if let Err(sync_err) = sync_catalog(catalog, repo) {
                 tracing::error!(
                     code = sync_err.code(),
@@ -367,48 +382,83 @@ pub fn create_snapshot_from_files(
     }
 }
 
-type Written = (Vec<AddedEntry>, CommitOutcome, Vec<String>);
-
-fn write_snapshot(
+/// Cria um snapshot com os arquivos dados, cada um pelo nome (sem pastas).
+/// Qualquer arquivo que não possa ser lido faz o snapshot falhar.
+pub fn create_snapshot_from_files(
+    catalog: &Catalog,
     repo: &mut Repository,
-    snapshot_id: &str,
-    sources: &[Source],
+    files: &[PathBuf],
     app_version: &str,
-) -> Result<Written, EngineError> {
-    let mut writer = repo.begin_snapshot(snapshot_id, app_version)?;
-    let mut entries = Vec::with_capacity(sources.len());
-    let mut warnings = Vec::new();
-    for src in sources {
-        let added = std::fs::File::open(&src.path)
-            .map_err(|e| source_err(&src.path, e.to_string()))
-            .and_then(|mut f| {
-                writer
-                    .add_file(vec![src.name.clone()], &mut f)
-                    .map_err(EngineError::from)
-            });
-        match added {
-            Ok(a) => {
-                if a.size != src.size {
-                    warnings.push(format!(
-                        "{}: o tamanho mudou durante a leitura ({} → {} bytes); foi guardado o que foi lido",
-                        a.path, src.size, a.size
-                    ));
-                }
-                entries.push(a);
+) -> Result<SnapshotOutcome, EngineError> {
+    let sources = prepare_sources(files)?;
+    let snapshot_id = uuid::Uuid::new_v4().to_string();
+    catalog.insert_pending_snapshot(&snapshot_id, repo.id(), &panda_repository::now_utc(), None)?;
+
+    let written = (|| {
+        let mut writer = repo.begin_snapshot(&snapshot_id, app_version)?;
+        let mut entries = Vec::with_capacity(sources.len());
+        for src in &sources {
+            let result =
+                match backup::capture(&mut writer, &src.path, vec![src.name.clone()], src.attrs) {
+                    Ok(Ok(a)) => {
+                        entries.push(a);
+                        continue;
+                    }
+                    Ok(Err((reason, detail))) => Err(source_err(
+                        &src.path,
+                        match detail {
+                            Some(d) => format!("{} ({d})", reason.describe()),
+                            None => reason.describe().to_owned(),
+                        },
+                    )),
+                    Err(e) => Err(e),
+                };
+            if let Err(ab) = writer.abandon() {
+                tracing::warn!(
+                    code = ab.code(),
+                    "journal não removido; a recuperação resolve"
+                );
             }
-            Err(e) => {
-                if let Err(ab) = writer.abandon() {
-                    tracing::warn!(
-                        code = ab.code(),
-                        "journal não removido; a recuperação resolve"
-                    );
-                }
-                return Err(e);
-            }
+            return result;
+        }
+        Ok((entries, writer.commit()?))
+    })();
+    let (entries, commit) =
+        finish_snapshot(catalog, repo, &snapshot_id, written, |w| (&w.1, Some(0)))?;
+    Ok(SnapshotOutcome {
+        snapshot_id,
+        entries,
+        commit,
+    })
+}
+
+/// Restaura um snapshot (ou parte dele) numa pasta nova e registra a
+/// operação na auditoria (sem caminhos).
+pub fn restore_snapshot(
+    catalog: &Catalog,
+    repo: &Repository,
+    req: &RestoreRequest<'_>,
+) -> Result<RestoreReport, RestoreFailure> {
+    let result = panda_restore::restore(repo, req);
+    match &result {
+        Ok(r) => {
+            let detail = format!(
+                "snapshot={} arquivos={} pastas={} bytes={} nao_copiados={} avisos={}",
+                r.snapshot_id,
+                r.files,
+                r.directories,
+                r.bytes_verified,
+                r.not_in_backup.len(),
+                r.metadata_warnings.len()
+            );
+            let _ = catalog.record_audit("restore.completed", true, Some(&detail));
+        }
+        Err(f) => {
+            let detail = format!("snapshot={} erro={}", req.snapshot_id, f.error.code());
+            let _ = catalog.record_audit("restore.failed", false, Some(&detail));
         }
     }
-    let commit = writer.commit()?;
-    Ok((entries, commit, warnings))
+    result
 }
 
 /// Snapshots do repositório segundo o catálogo (sincronizado na abertura).

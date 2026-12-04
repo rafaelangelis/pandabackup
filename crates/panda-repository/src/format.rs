@@ -3,16 +3,34 @@
 //! Todo registro é validado ao ser lido **e** antes de ser gravado. Campos
 //! desconhecidos são recusados: qualquer mudança exige nova versão de
 //! formato (CLAUDE.md, regra 13).
+//!
+//! Versões do manifest (REPOSITORY_FORMAT.md §10):
+//! - **1** (Fase 2): só arquivos, só conteúdo. Continua sendo lida.
+//! - **2** (Fase 3): pastas, datas, atributos básicos, nome da pasta de
+//!   origem e lista de itens não copiados. É a versão gravada agora.
 
 use crate::envelope::Id;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 pub const FORMAT_NAME: &str = "panda-backup-repository";
 pub const STABILITY_EXPERIMENTAL: &str = "experimental-unencrypted";
 /// Tamanho dos pedaços de conteúdo (segmentação fixa, sem CDC).
 pub const SEGMENT_SIZE: u32 = 8 * 1024 * 1024;
 pub const PRESERVATION_CONTENT_ONLY: &str = "content-only";
+/// Conteúdo + datas de criação/modificação + atributos de [`ATTRIBUTE_MASK`].
+pub const PRESERVATION_V2: &str = "content-times-basic-attributes";
+
+/// Versões de manifest que esta build lê.
+pub const MANIFEST_V1: u16 = 1;
+pub const MANIFEST_V2: u16 = 2;
+/// Versão de manifest que esta build grava.
+pub const MANIFEST_VERSION: u16 = MANIFEST_V2;
+
+/// Atributos guardados e restaurados: somente leitura, oculto e sistema.
+pub const ATTRIBUTE_MASK: u32 = 0x1 | 0x2 | 0x4;
+/// Limite do texto de detalhe de um item não copiado.
+pub const MAX_SKIP_DETAIL_CHARS: usize = 256;
 
 /// Limites de leitura (proteção contra arquivos adulterados/gigantes).
 pub const MAX_HEADER_BYTES: u64 = 64 * 1024;
@@ -209,10 +227,124 @@ impl Name {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EntryKind {
     File,
+    /// Manifest v2.
+    Directory,
+}
+
+/// Datas do Windows (FILETIME: intervalos de 100 ns desde 1601-01-01 UTC),
+/// guardadas sem conversão para não perder precisão.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Times {
+    pub created: u64,
+    pub modified: u64,
+}
+
+/// Por que um item da origem não foi copiado (manifest v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkipReason {
+    /// Link simbólico, junction ou ponto de montagem (não seguido).
+    Link,
+    /// Arquivo/pasta que só existe na nuvem (ler baixaria pela rede).
+    CloudOnly,
+    /// Bloqueado por outro programa (VSS: Fase 8).
+    InUse,
+    AccessDenied,
+    /// Mudou enquanto era lido; o conteúdo lido não foi guardado.
+    ChangedDuringRead,
+    /// Nome que não pode ser restaurado com segurança.
+    InvalidName,
+    /// Outro item da mesma pasta tem o mesmo nome sem diferenciar maiúsculas.
+    NameCollision,
+    /// Caminho mais profundo que o limite do formato.
+    TooDeep,
+    /// Sumiu entre a listagem e a leitura.
+    Vanished,
+    /// A própria pasta do repositório (dentro da origem).
+    Repository,
+    /// Tipo que não é arquivo nem pasta.
+    Unsupported,
+    ReadError,
+}
+
+impl SkipReason {
+    /// Texto para o usuário.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Link => "link simbólico ou junction (não seguido)",
+            Self::CloudOnly => "só existe na nuvem (não foi baixado)",
+            Self::InUse => "em uso por outro programa",
+            Self::AccessDenied => "acesso negado",
+            Self::ChangedDuringRead => "mudou durante a leitura",
+            Self::InvalidName => "nome não suportado",
+            Self::NameCollision => "nome repetido (só difere em maiúsculas)",
+            Self::TooDeep => "caminho profundo demais",
+            Self::Vanished => "foi apagado durante o backup",
+            Self::Repository => "é o próprio repositório de backup",
+            Self::Unsupported => "tipo de item não suportado",
+            Self::ReadError => "erro de leitura",
+        }
+    }
+}
+
+/// Item encontrado na origem e **não** copiado. Nunca é restaurado; existe
+/// para que nada seja descartado em silêncio (CLAUDE.md, regra 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Skipped {
+    pub path: Vec<Name>,
+    pub reason: SkipReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Skipped {
+    pub fn display_path(&self) -> String {
+        display_path(&self.path)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.path.is_empty() || self.path.len() > MAX_PATH_DEPTH + 1 {
+            return Err("caminho vazio ou profundo demais".into());
+        }
+        for n in &self.path {
+            // Nomes inválidos são justamente um motivo de não copiar; só a
+            // forma canônica e o tamanho são exigidos.
+            if let Name::Wtf16(w) = n
+                && String::from_utf16(&w.wtf16).is_ok()
+            {
+                return Err("nome em forma não canônica".into());
+            }
+            if n.units().is_empty() || n.units().len() > 32_767 {
+                return Err("nome vazio ou longo demais".into());
+            }
+        }
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.chars().count() > MAX_SKIP_DETAIL_CHARS)
+        {
+            return Err("detalhe longo demais".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn display_path(path: &[Name]) -> String {
+    path.iter()
+        .map(Name::display)
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+/// Chave de colisão de um caminho inteiro.
+pub fn path_key(path: &[Name]) -> Vec<Vec<u16>> {
+    path.iter().map(Name::collision_key).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,33 +359,56 @@ pub struct Segment {
 pub struct Entry {
     pub path: Vec<Name>,
     pub kind: EntryKind,
+    /// Tamanho do arquivo; 0 para pastas.
     pub size: u64,
-    /// BLAKE3-256 do conteúdo completo do arquivo original.
-    pub content_hash: String,
+    /// BLAKE3-256 do conteúdo completo do arquivo original. Ausente em pastas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<Segment>,
+    /// Manifest v2; ausente quando não pôde ser lido.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times: Option<Times>,
+    /// Manifest v2: só os bits de [`ATTRIBUTE_MASK`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<u32>,
 }
 
 impl Entry {
     pub fn display_path(&self) -> String {
-        self.path
-            .iter()
-            .map(Name::display)
-            .collect::<Vec<_>>()
-            .join("\\")
+        display_path(&self.path)
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.kind == EntryKind::Directory
     }
 
     pub fn object_ids(&self) -> impl Iterator<Item = Option<Id>> + '_ {
         self.segments.iter().map(|s| Id::parse(&s.object_id))
     }
 
-    fn validate(&self, segment_size: u32) -> Result<(), String> {
+    fn validate(&self, segment_size: u32, version: u16) -> Result<(), String> {
         if self.path.is_empty() || self.path.len() > MAX_PATH_DEPTH {
             return Err("caminho vazio ou profundo demais".into());
         }
         for n in &self.path {
             n.validate()?;
         }
-        if Id::parse(&self.content_hash).is_none() {
+        if version == MANIFEST_V1
+            && (self.kind != EntryKind::File || self.times.is_some() || self.attributes.is_some())
+        {
+            return Err("campo não existe na versão 1".into());
+        }
+        if self.attributes.is_some_and(|a| a & !ATTRIBUTE_MASK != 0) {
+            return Err("atributos fora do conjunto suportado".into());
+        }
+        if self.kind == EntryKind::Directory {
+            if self.size != 0 || !self.segments.is_empty() || self.content_hash.is_some() {
+                return Err("pasta com conteúdo".into());
+            }
+            return Ok(());
+        }
+        if self.content_hash.as_deref().and_then(Id::parse).is_none() {
             return Err("hash de conteúdo inválido".into());
         }
         let mut total: u64 = 0;
@@ -282,13 +437,22 @@ impl Entry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Manifest {
+    /// Versão do manifest ([`MANIFEST_V1`] ou [`MANIFEST_V2`]).
     pub format_version: u16,
     pub repository_id: String,
     pub snapshot_id: String,
     pub created_at: String,
-    /// O que é preservado na restauração. Fase 2: só conteúdo.
+    /// O que é preservado na restauração.
     pub preservation: String,
+    /// Manifest v2: nome da pasta de origem (o caminho completo fica só no
+    /// catálogo cifrado).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<Name>,
+    /// Em v2, as pastas vêm antes do que está dentro delas.
     pub entries: Vec<Entry>,
+    /// Manifest v2: itens da origem que não foram copiados.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<Skipped>,
 }
 
 impl Manifest {
@@ -299,8 +463,9 @@ impl Manifest {
         segment_size: u32,
     ) -> Result<(), InvalidRecord> {
         const R: &str = "manifest";
-        if self.format_version != crate::envelope::FORMAT_VERSION {
-            return Err(invalid(R, "versão de formato não suportada"));
+        let v = self.format_version;
+        if v != MANIFEST_V1 && v != MANIFEST_V2 {
+            return Err(invalid(R, format!("versão {v} não suportada")));
         }
         if self.repository_id != repository_id {
             return Err(invalid(R, "pertence a outro repositório"));
@@ -308,19 +473,47 @@ impl Manifest {
         if self.snapshot_id != snapshot_id || !is_canonical_uuid(&self.snapshot_id) {
             return Err(invalid(R, "snapshot não confere"));
         }
-        if self.preservation != PRESERVATION_CONTENT_ONLY {
+        let expected_preservation = if v == MANIFEST_V1 {
+            PRESERVATION_CONTENT_ONLY
+        } else {
+            PRESERVATION_V2
+        };
+        if self.preservation != expected_preservation {
             return Err(invalid(R, "política de preservação desconhecida"));
         }
-        let mut seen = HashSet::new();
+        if v == MANIFEST_V1 && (self.source_label.is_some() || !self.skipped.is_empty()) {
+            return Err(invalid(R, "campo não existe na versão 1"));
+        }
+        if let Some(label) = &self.source_label {
+            label
+                .validate()
+                .map_err(|r| invalid(R, format!("nome da origem: {r}")))?;
+        }
+        // Caminho (sem maiúsculas) → é pasta?
+        let mut seen: HashMap<Vec<Vec<u16>>, bool> = HashMap::new();
         for (i, e) in self.entries.iter().enumerate() {
-            e.validate(segment_size)
+            e.validate(segment_size, v)
                 .map_err(|r| invalid(R, format!("entrada {i}: {r}")))?;
-            let key: Vec<Vec<u16>> = e.path.iter().map(Name::collision_key).collect();
-            if !seen.insert(key) {
+            let key = path_key(&e.path);
+            if v == MANIFEST_V2 && key.len() > 1 && seen.get(&key[..key.len() - 1]) != Some(&true) {
+                return Err(invalid(
+                    R,
+                    format!("entrada {i}: a pasta que a contém não vem antes"),
+                ));
+            }
+            if seen.insert(key, e.is_dir()).is_some() {
                 return Err(invalid(R, format!("entrada {i}: caminho repetido")));
             }
         }
+        for (i, s) in self.skipped.iter().enumerate() {
+            s.validate()
+                .map_err(|r| invalid(R, format!("item não copiado {i}: {r}")))?;
+        }
         Ok(())
+    }
+
+    pub fn file_count(&self) -> u64 {
+        self.entries.iter().filter(|e| !e.is_dir()).count() as u64
     }
 
     pub fn logical_bytes(&self) -> u64 {
@@ -421,7 +614,7 @@ mod tests {
             path: vec![Name::Text("a".into())],
             kind: EntryKind::File,
             size,
-            content_hash: "0".repeat(64),
+            content_hash: Some("0".repeat(64)),
             segments: lens
                 .iter()
                 .map(|&len| Segment {
@@ -429,17 +622,148 @@ mod tests {
                     len,
                 })
                 .collect(),
+            times: None,
+            attributes: None,
+        }
+    }
+
+    fn dir(path: &[&str]) -> Entry {
+        Entry {
+            path: path.iter().map(|p| Name::Text((*p).into())).collect(),
+            kind: EntryKind::Directory,
+            size: 0,
+            content_hash: None,
+            segments: Vec::new(),
+            times: Some(Times {
+                created: 1,
+                modified: 2,
+            }),
+            attributes: Some(0),
+        }
+    }
+
+    const REPO: &str = "11111111-1111-4111-8111-111111111111";
+    const SNAP: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn manifest(version: u16, entries: Vec<Entry>) -> Manifest {
+        Manifest {
+            format_version: version,
+            repository_id: REPO.into(),
+            snapshot_id: SNAP.into(),
+            created_at: "t".into(),
+            preservation: if version == MANIFEST_V1 {
+                PRESERVATION_CONTENT_ONLY.into()
+            } else {
+                PRESERVATION_V2.into()
+            },
+            source_label: None,
+            entries,
+            skipped: Vec::new(),
         }
     }
 
     #[test]
     fn entry_segment_rules() {
-        entry(0, &[]).validate(10).unwrap();
-        entry(25, &[10, 10, 5]).validate(10).unwrap();
-        assert!(entry(25, &[10, 5, 10]).validate(10).is_err());
-        assert!(entry(26, &[10, 10, 5]).validate(10).is_err());
-        assert!(entry(11, &[11]).validate(10).is_err());
-        assert!(entry(0, &[0]).validate(10).is_err());
+        entry(0, &[]).validate(10, MANIFEST_V2).unwrap();
+        entry(25, &[10, 10, 5]).validate(10, MANIFEST_V2).unwrap();
+        assert!(entry(25, &[10, 5, 10]).validate(10, MANIFEST_V2).is_err());
+        assert!(entry(26, &[10, 10, 5]).validate(10, MANIFEST_V2).is_err());
+        assert!(entry(11, &[11]).validate(10, MANIFEST_V2).is_err());
+        assert!(entry(0, &[0]).validate(10, MANIFEST_V2).is_err());
+        let mut no_hash = entry(0, &[]);
+        no_hash.content_hash = None;
+        assert!(no_hash.validate(10, MANIFEST_V2).is_err());
+        let mut bad_attr = entry(0, &[]);
+        bad_attr.attributes = Some(0x20);
+        assert!(bad_attr.validate(10, MANIFEST_V2).is_err());
+    }
+
+    #[test]
+    fn directories_need_no_content_and_come_before_their_children() {
+        let mut child = entry(0, &[]);
+        child.path = vec![Name::Text("d".into()), Name::Text("f".into())];
+        manifest(MANIFEST_V2, vec![dir(&["d"]), child.clone()])
+            .validate(REPO, SNAP, 10)
+            .unwrap();
+        // Filho antes da pasta, ou sem a pasta.
+        assert!(
+            manifest(MANIFEST_V2, vec![child.clone(), dir(&["d"])])
+                .validate(REPO, SNAP, 10)
+                .is_err()
+        );
+        assert!(
+            manifest(MANIFEST_V2, vec![child.clone()])
+                .validate(REPO, SNAP, 10)
+                .is_err()
+        );
+        // Pai que é arquivo.
+        let mut file_d = entry(0, &[]);
+        file_d.path = vec![Name::Text("D".into())];
+        assert!(
+            manifest(MANIFEST_V2, vec![file_d, child])
+                .validate(REPO, SNAP, 10)
+                .is_err()
+        );
+        // Pasta com conteúdo.
+        let mut fat = dir(&["x"]);
+        fat.size = 1;
+        assert!(
+            manifest(MANIFEST_V2, vec![fat])
+                .validate(REPO, SNAP, 10)
+                .is_err()
+        );
+        // Pasta e arquivo com o mesmo nome.
+        assert!(
+            manifest(MANIFEST_V2, vec![dir(&["a"]), entry(0, &[])])
+                .validate(REPO, SNAP, 10)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn version_1_rejects_version_2_fields() {
+        manifest(MANIFEST_V1, vec![entry(0, &[])])
+            .validate(REPO, SNAP, 10)
+            .unwrap();
+        assert!(
+            manifest(MANIFEST_V1, vec![dir(&["d"])])
+                .validate(REPO, SNAP, 10)
+                .is_err()
+        );
+        let mut m = manifest(MANIFEST_V1, vec![]);
+        m.skipped.push(Skipped {
+            path: vec![Name::Text("x".into())],
+            reason: SkipReason::InUse,
+            detail: None,
+        });
+        assert!(m.validate(REPO, SNAP, 10).is_err());
+        let mut m = manifest(MANIFEST_V1, vec![]);
+        m.preservation = PRESERVATION_V2.into();
+        assert!(m.validate(REPO, SNAP, 10).is_err());
+        for v in [0, 3] {
+            assert!(manifest(v, vec![]).validate(REPO, SNAP, 10).is_err());
+        }
+    }
+
+    #[test]
+    fn skipped_items_keep_invalid_names_but_bounded_detail() {
+        let mut m = manifest(MANIFEST_V2, vec![]);
+        m.skipped.push(Skipped {
+            path: vec![Name::Text("con\u{1}trole".into())],
+            reason: SkipReason::InvalidName,
+            detail: Some("x".repeat(MAX_SKIP_DETAIL_CHARS)),
+        });
+        m.validate(REPO, SNAP, 10).unwrap();
+        m.skipped[0].detail = Some("x".repeat(MAX_SKIP_DETAIL_CHARS + 1));
+        assert!(m.validate(REPO, SNAP, 10).is_err());
+    }
+
+    #[test]
+    fn version_1_json_from_phase_2_still_parses() {
+        let json = r#"{"formatVersion":1,"repositoryId":"11111111-1111-4111-8111-111111111111","snapshotId":"22222222-2222-4222-8222-222222222222","createdAt":"t","preservation":"content-only","entries":[{"path":["a"],"kind":"file","size":0,"contentHash":"0000000000000000000000000000000000000000000000000000000000000000","segments":[]}]}"#;
+        let m: Manifest = serde_json::from_str(json).unwrap();
+        m.validate(REPO, SNAP, 10).unwrap();
+        assert_eq!(m.entries[0].content_hash.as_deref(), Some(&*"0".repeat(64)));
     }
 
     #[test]

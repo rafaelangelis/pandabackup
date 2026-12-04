@@ -1,11 +1,12 @@
-//! Comandos de repositório e snapshots.
+//! Comandos de repositório, snapshots e restauração.
 
 use crate::{APP_VERSION, CmdResult, cat_err, print_json};
-use clap::Subcommand;
+use clap::{ArgGroup, Args, Subcommand};
 use panda_catalog::{Catalog, CatalogPaths, SnapshotRecord, SnapshotStatus};
 use panda_engine::{EXPERIMENTAL_WARNING, EngineError, OpenedRepository};
 use panda_fs_windows::AppDirs;
-use panda_repository::{RecoveryReport, SnapshotState, VerifyLevel, VerifyReport};
+use panda_repository::{Name, RecoveryReport, SnapshotState, VerifyLevel, VerifyReport};
+use panda_restore::{RestoreReport, RestoreRequest};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -33,13 +34,17 @@ pub enum RepoCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum SnapshotCmd {
-    /// EXPERIMENTAL: guarda arquivos soltos num snapshot (sem pastas, sem
-    /// metadados; restauração chega na Fase 3).
+    /// Cria um snapshot de uma pasta inteira (--dir) ou de arquivos soltos
+    /// (--file, repetível). Repositório EXPERIMENTAL, sem criptografia.
+    #[command(group(ArgGroup::new("origem").required(true).args(["dir", "files"])))]
     Create {
         /// Pasta do repositório.
         repo: PathBuf,
+        /// Pasta a guardar, com tudo o que houver dentro.
+        #[arg(long, value_name = "PASTA")]
+        dir: Option<PathBuf>,
         /// Arquivo a guardar (repita para vários).
-        #[arg(long = "file", value_name = "ARQUIVO", required = true)]
+        #[arg(long = "file", value_name = "ARQUIVO")]
         files: Vec<PathBuf>,
     },
     /// Snapshots do repositório (catálogo sincronizado com o repositório).
@@ -47,13 +52,28 @@ pub enum SnapshotCmd {
         /// Pasta do repositório.
         repo: PathBuf,
     },
-    /// Detalhes e arquivos de um snapshot concluído.
+    /// Detalhes, arquivos, pastas e itens não copiados de um snapshot.
     Show {
         /// Pasta do repositório.
         repo: PathBuf,
         /// Identificador do snapshot.
         id: String,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct RestoreArgs {
+    /// Pasta do repositório.
+    repo: PathBuf,
+    /// Identificador do snapshot.
+    snapshot: String,
+    /// Pasta nova onde o conteúdo será criado (não pode existir).
+    #[arg(long, value_name = "PASTA")]
+    to: PathBuf,
+    /// Só este arquivo ou pasta do snapshot (ex.: "Fotos\2024"). Vai para
+    /// dentro do destino com o próprio nome.
+    #[arg(long, value_name = "CAMINHO")]
+    path: Option<PathBuf>,
 }
 
 fn eng_err(e: EngineError) -> (&'static str, String) {
@@ -261,10 +281,25 @@ fn print_verify(r: &VerifyReport) {
 pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult {
     let cat = open_catalog(dirs)?;
     match cmd {
-        SnapshotCmd::Create { repo, files } => {
+        SnapshotCmd::Create { repo, dir, files } => {
             let mut opened = open_repo(json, &cat, repo)?;
             if !json {
                 println!("{EXPERIMENTAL_WARNING}");
+            }
+            if let Some(dir) = dir {
+                let out = panda_engine::create_snapshot_from_folder(
+                    &cat,
+                    &mut opened.repo,
+                    dir,
+                    APP_VERSION,
+                )
+                .map_err(eng_err)?;
+                if json {
+                    print_json(&out);
+                } else {
+                    print_folder_outcome(&out);
+                }
+                return Ok(ExitCode::SUCCESS);
             }
             let out = panda_engine::create_snapshot_from_files(
                 &cat,
@@ -284,9 +319,6 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                     "Objetos gravados: {} novo(s), {} já existente(s) (conferido(s) antes de reaproveitar)",
                     out.commit.new_objects, out.commit.reused_objects
                 );
-                for w in &out.warnings {
-                    println!("ATENÇÃO: {w}");
-                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -318,22 +350,42 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                 });
             } else {
                 println!("Snapshot {}", commit.snapshot_id);
+                if let Some(label) = &manifest.source_label {
+                    println!("Origem:     pasta \"{}\"", label.display());
+                }
                 println!("Iniciado:   {}", commit.started_at);
                 println!("Concluído:  {}", commit.committed_at);
-                println!("Manifest:   {}", commit.manifest_id);
                 println!(
-                    "Arquivos:   {}  ({} bytes)",
-                    commit.entry_count, commit.logical_bytes
+                    "Manifest:   {} (versão {})",
+                    commit.manifest_id, manifest.format_version
+                );
+                let dirs = manifest.entries.len() as u64 - manifest.file_count();
+                println!(
+                    "Conteúdo:   {} arquivo(s), {} pasta(s), {} bytes",
+                    manifest.file_count(),
+                    dirs,
+                    commit.logical_bytes
                 );
                 for e in &manifest.entries {
-                    println!(
-                        "  {}  {} bytes  {} pedaço(s)  BLAKE3 {}",
-                        e.display_path(),
-                        e.size,
-                        e.segments.len(),
-                        e.content_hash
-                    );
+                    if e.is_dir() {
+                        println!("  [pasta] {}", e.display_path());
+                    } else {
+                        println!(
+                            "  {}  {} bytes  {} pedaço(s)  BLAKE3 {}",
+                            e.display_path(),
+                            e.size,
+                            e.segments.len(),
+                            e.content_hash.as_deref().unwrap_or("-")
+                        );
+                    }
                 }
+                print_skipped(
+                    manifest
+                        .skipped
+                        .iter()
+                        .map(|s| (s.display_path(), s.reason.describe(), s.detail.as_deref())),
+                    "Itens da origem NÃO copiados",
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -354,7 +406,7 @@ fn print_list(list: &[SnapshotRecord]) {
             .unwrap_or("-");
         let files = s
             .entry_count
-            .map_or_else(String::new, |n| format!("  {n} arquivo(s)"));
+            .map_or_else(String::new, |n| format!("  {n} item(ns)"));
         let bytes = s
             .logical_bytes
             .map_or_else(String::new, |n| format!("  {n} bytes"));
@@ -363,6 +415,12 @@ fn print_list(list: &[SnapshotRecord]) {
             s.id,
             status_pt(s.status)
         );
+        if let Some(p) = &s.source_path {
+            println!("      origem: {p}");
+        }
+        if let Some(n) = s.skipped_count.filter(|n| *n > 0) {
+            println!("      {n} item(ns) da origem não copiado(s) (veja `snapshot show`)");
+        }
         if let Some(d) = &s.status_detail {
             println!("      {d}");
         }
@@ -391,4 +449,129 @@ pub fn run_sync(json: bool, dirs: &AppDirs, repo: &Path) -> CmdResult {
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_skipped<'a>(
+    items: impl ExactSizeIterator<Item = (String, &'a str, Option<&'a str>)>,
+    title: &str,
+) {
+    let n = items.len();
+    if n == 0 {
+        return;
+    }
+    println!("{title} ({n}):");
+    for (path, reason, detail) in items {
+        match detail {
+            Some(d) => println!("  - {path}: {reason} ({d})"),
+            None => println!("  - {path}: {reason}"),
+        }
+    }
+}
+
+fn print_folder_outcome(out: &panda_engine::FolderSnapshotOutcome) {
+    println!("Snapshot concluído: {}", out.snapshot_id);
+    println!("Origem: {}", out.source);
+    println!(
+        "Guardado: {} arquivo(s), {} pasta(s), {} bytes",
+        out.files, out.directories, out.logical_bytes
+    );
+    println!(
+        "Objetos gravados: {} novo(s), {} já existente(s) (conferido(s) antes de reaproveitar)",
+        out.commit.new_objects, out.commit.reused_objects
+    );
+    if out.skipped.is_empty() {
+        println!("Todos os itens da pasta foram copiados.");
+    } else {
+        println!("CONCLUÍDO COM AVISOS:");
+        print_skipped(
+            out.skipped
+                .iter()
+                .map(|s| (s.path.clone(), s.reason_text, s.detail.as_deref())),
+            "Itens NÃO copiados",
+        );
+    }
+}
+
+/// Caminho dentro do snapshot ("a\b" ou "a/b") → nomes.
+fn selection_of(path: &Path) -> Result<Vec<Name>, (&'static str, String)> {
+    use std::path::Component;
+    let mut out = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(n) => out.push(Name::from_os(n)),
+            _ => {
+                return Err((
+                    "restore.invalid_selection",
+                    format!(
+                        "use um caminho relativo dentro do snapshot, sem unidade nem \"..\": {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn run_restore(json: bool, dirs: &AppDirs, args: &RestoreArgs) -> CmdResult {
+    let cat = open_catalog(dirs)?;
+    let opened = open_repo(json, &cat, &args.repo)?;
+    let selection = args.path.as_deref().map(selection_of).transpose()?;
+    let earlier = panda_restore::partial_folders_near(&args.to);
+    if !json {
+        for p in &earlier {
+            println!(
+                "Aviso: há uma restauração interrompida anterior em {} (não foi apagada).",
+                p.display()
+            );
+        }
+    }
+    let req = RestoreRequest {
+        snapshot_id: &args.snapshot,
+        destination: &args.to,
+        selection,
+    };
+    match panda_engine::restore_snapshot(&cat, &opened.repo, &req) {
+        Ok(report) => {
+            if json {
+                print_json(&report);
+            } else {
+                print_restore(&report);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(f) => {
+            let mut msg = f.error.to_string();
+            if let Some(p) = &f.partial_folder {
+                msg.push_str(&format!(
+                    ". O destino NÃO foi criado; o que chegou a ser restaurado ficou em {} (não foi apagado)",
+                    p.display()
+                ));
+            }
+            Err((f.error.code(), msg))
+        }
+    }
+}
+
+fn print_restore(r: &RestoreReport) {
+    println!("Restauração concluída e conferida.");
+    println!("Destino: {}", r.destination);
+    println!(
+        "{} arquivo(s) e {} pasta(s); {} bytes gravados, relidos do disco e conferidos com o BLAKE3 do backup.",
+        r.files, r.directories, r.bytes_verified
+    );
+    if r.manifest_version == 1 {
+        println!(
+            "Snapshot antigo (formato da Fase 2): só o conteúdo foi guardado; datas e atributos não existem nele."
+        );
+    }
+    print_skipped(
+        r.not_in_backup
+            .iter()
+            .map(|s| (s.path.clone(), s.reason_text, s.detail.as_deref())),
+        "Itens que NÃO estavam no backup (não restaurados)",
+    );
+    for w in &r.metadata_warnings {
+        println!("Aviso: {w}");
+    }
 }

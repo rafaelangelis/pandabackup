@@ -1,6 +1,7 @@
 //! `pandabackup-cli`: catálogo, repositório e snapshots.
 //!
-//! Nenhum comando apaga ou sobrescreve dados. `catalog init` só cria o
+//! Nenhum comando apaga ou sobrescreve dados (a restauração só grava em
+//! pasta nova). `catalog init` só cria o
 //! que falta e aplica migrações (com cópia prévia verificada). Abrir um
 //! repositório pode concluir ou abandonar operações interrompidas (journal)
 //! e remover temporários de gravações incompletas; objetos nunca são
@@ -49,6 +50,9 @@ enum Command {
     /// Snapshots de um repositório.
     #[command(subcommand)]
     Snapshot(repo_cmds::SnapshotCmd),
+    /// Restaura um snapshot (ou parte dele) numa pasta nova, conferindo
+    /// cada arquivo. Nunca sobrescreve nada.
+    Restore(repo_cmds::RestoreArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -130,6 +134,7 @@ fn run(cli: &Cli, dirs: &AppDirs) -> CmdResult {
     match &cli.command {
         Command::Repo(cmd) => repo_cmds::run_repo(cli.json, dirs, cmd),
         Command::Snapshot(cmd) => repo_cmds::run_snapshot(cli.json, dirs, cmd),
+        Command::Restore(args) => repo_cmds::run_restore(cli.json, dirs, args),
         Command::Catalog(CatalogCmd::Sync { repo }) => repo_cmds::run_sync(cli.json, dirs, repo),
         Command::Paths => {
             #[derive(Serialize)]

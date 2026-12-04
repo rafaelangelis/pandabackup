@@ -84,7 +84,7 @@ verificação, commit marker final e leitura de confirmação.
 -   Manter ferramenta de verificação e exportação.
 -   Não alterar formato silenciosamente.
 
-## 10. Formato v1 implementado (Fase 2) — experimental, sem criptografia
+## 10. Formato v1 implementado (Fases 2–3) — experimental, sem criptografia
 
 > **Não guarde dados reais num repositório v1.** Ele não tem criptografia
 > nem autenticação com chave (Fases 6–7). O cabeçalho declara
@@ -140,10 +140,11 @@ desconhecidos → erro `repo.unsupported_format`, nada é alterado.
     `objectId = blake3-256-of-envelope`, `contentHash = blake3-256`,
     `segmentation = fixed`, `segmentSize = 8388608`, `codec = none`,
     `crypto = none`).
-  - Manifest: `formatVersion`, `repositoryId`, `snapshotId`, `createdAt`,
-    `preservation = "content-only"`, `entries[]` com `path` (lista de
-    componentes), `kind = "file"`, `size`, `contentHash` (BLAKE3 do arquivo
-    inteiro) e `segments[]` (`objectId`, `len`).
+  - Manifest **versão 1** (Fase 2): `formatVersion = 1`, `repositoryId`,
+    `snapshotId`, `createdAt`, `preservation = "content-only"`, `entries[]`
+    com `path` (lista de componentes), `kind = "file"`, `size`,
+    `contentHash` (BLAKE3 do arquivo inteiro) e `segments[]` (`objectId`,
+    `len`). Manifest **versão 2** (Fase 3, gravada agora): §10.8.
   - Commit: `formatVersion`, `repositoryId`, `snapshotId`, `manifestId`,
     `startedAt`, `committedAt`, `entryCount`, `logicalBytes`, `objectCount`.
   - Journal: `formatVersion`, `repositoryId`, `snapshotId`, `startedAt`,
@@ -154,9 +155,10 @@ desconhecidos → erro `repo.unsupported_format`, nada é alterado.
   única). Recusados também: vazio, `.`, `..`, `\ / : * ? " < > |`,
   caracteres de controle e mais de 255 unidades. Caminhos repetidos
   (sem diferenciar maiúsculas) são recusados.
-- **Política de preservação v1:** só conteúdo. Atributos, datas, ACLs,
-  streams alternativos, hard links, junctions e symlinks ficam fora
-  (Fases 3 e 8); a entrada `preservation` registra isso no manifest.
+- **Política de preservação:** manifest v1 = só conteúdo; manifest v2 =
+  conteúdo, datas de criação/modificação e atributos somente leitura,
+  oculto e sistema (§10.8). ACLs, dono, streams alternativos e hard links
+  ficam para a Fase 8; a entrada `preservation` registra a política.
 - **Limites de leitura:** cabeçalho, commit e journal 64 KiB; manifest
   256 MiB; objeto = tamanho do pedaço + 48.
 
@@ -207,3 +209,63 @@ com `MOVEFILE_WRITE_THROUGH` e **sem** substituir → releitura e conferência.
   do rename depende de `MOVEFILE_WRITE_THROUGH` (NTFS local).
 - Um processo por vez: leitores (`list`, `verify`) também tomam o lock.
 - Só disco local; destinos de rede/nuvem terão protocolo próprio (§8, Fase 9).
+
+### 10.8 Manifest versão 2 (Fase 3)
+
+O cabeçalho do repositório, o envelope, os objetos, o commit e o journal
+**não mudaram**. Só o manifest ganhou versão nova (`formatVersion = 2`,
+`preservation = "content-times-basic-attributes"`):
+
+| Campo | Onde | Conteúdo |
+|---|---|---|
+| `sourceLabel` | manifest, opcional | nome da pasta de origem (o caminho completo fica só no catálogo cifrado) |
+| `kind` | entrada | `"file"` ou `"directory"` |
+| `contentHash`, `segments` | entrada | só em arquivos (pastas: tamanho 0, sem os dois campos) |
+| `times` | entrada, opcional | `{created, modified}` em FILETIME (100 ns desde 1601, UTC), sem conversão |
+| `attributes` | entrada, opcional | só os bits 0x1 (somente leitura), 0x2 (oculto), 0x4 (sistema) |
+| `skipped[]` | manifest, opcional | itens da origem **não copiados**: `path`, `reason`, `detail` (≤ 256 caracteres) |
+
+Regras extras de validação: cada pasta vem antes do que está dentro dela
+(toda entrada com mais de um componente precisa da pasta-mãe já listada);
+arquivo e pasta não podem ter o mesmo caminho (sem diferenciar
+maiúsculas). Motivos de `skipped`: `link`, `cloudOnly`, `inUse`,
+`accessDenied`, `changedDuringRead`, `invalidName`, `nameCollision`,
+`tooDeep`, `vanished`, `repository`, `unsupported`, `readError`. Itens
+de `skipped` nunca são restaurados; servem para que nada seja descartado
+em silêncio.
+
+**Leitura de versões.** O leitor olha `formatVersion` antes do resto:
+versão desconhecida gera `repo.unsupported_format` ("atualize o
+aplicativo") e, na verificação, `manifest.unsupported_version`; nunca é
+tratada como corrupção.
+
+**Compatibilidade.** Esta versão lê manifests v1 e v2. O teste
+`phase_2_repository_v1_still_lists_verifies_and_restores` usa um
+repositório gravado pelo binário da Fase 2 (`crates/panda-restore/tests/
+fixtures/repo-v1-fase2`, imutável) e confere listar, verificar e
+restaurar byte a byte.
+
+**Rollback.** Não há migração de dados: snapshots v1 continuam v1;
+snapshots novos são v2. Se o aplicativo da Fase 2 for usado de novo, ele
+mostra os snapshots v2 como `degraded` ("versão de formato não
+suportada"), mas não apaga nem altera nada; voltar ao aplicativo atual e
+rodar `repo verify --full` devolve o estado `committed`.
+
+### 10.9 Restauração (Fase 3)
+
+1. Confere o snapshot (rápida); `degraded` é recusado.
+2. Cria `<destino>.panda-parcial-<8 hex>` ao lado do destino. O destino
+   não pode existir e não pode ficar dentro do repositório.
+3. Cada arquivo é criado com `create_new` (nunca sobrescreve), montado a
+   partir dos objetos (cada um conferido pelo envelope e pelo id),
+   recebe flush, é **relido do disco** e comparado com o `contentHash`.
+4. Datas e atributos dos arquivos; das pastas por último, das mais fundas
+   para as mais rasas. Falha de metadado vira aviso no relatório (o
+   conteúdo já foi conferido).
+5. A pasta parcial é renomeada para o destino (`MoveFileExW` sem
+   substituir). Só então a restauração está concluída.
+
+Se algo falhar ou o processo cair, o destino não aparece; a pasta parcial
+fica no disco (nunca é apagada automaticamente) e a CLI avisa dela.
+Manifests v1 não listam pastas: as pastas intermediárias são criadas
+conforme necessário.

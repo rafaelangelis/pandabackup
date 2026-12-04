@@ -290,6 +290,60 @@ dois foram detectados pela suíte.
 **Dependências.** Nenhuma nova (blake3, serde_json, uuid, time já
 estavam na ADR-011).
 
+## ADR-013 --- Backup de pasta e restauração verificada (Fase 3, aceito)
+
+**Contexto.** A Fase 3 pede backup de pasta, restauração em diretório
+alternativo e conferência por hash, com arquivos pequenos, grandes,
+vazios, Unicode e nomes longos. O manifest v1 só tinha arquivos e só
+conteúdo.
+
+**Escolha** (aprovada pelo usuário em 2026-12-04):
+1. Manifest versão 2 (REPOSITORY_FORMAT.md §10.8): pastas, datas,
+   atributos básicos, nome da origem e lista de itens não copiados. O
+   restante do formato não muda; v1 continua legível (teste com
+   repositório gravado pela Fase 2).
+2. Metadados preservados: datas de criação/modificação e atributos
+   somente leitura/oculto/sistema. ACLs, dono, streams alternativos e
+   hard links: Fase 8.
+3. Restauração de um item (`--path`) incluída: custo baixo, mesma
+   segurança da restauração completa.
+4. Arquivo que muda durante a leitura é registrado como não copiado
+   (nunca vira versão possivelmente corrompida). Na prática, a abertura
+   sem compartilhar escrita transforma quase todos esses casos em
+   `inUse`; a conferência de tamanho/data é a segunda barreira.
+5. Só CLI nesta fase; tela no aplicativo depois da Fase 7.
+6. Nomes repetidos só em maiúsculas: o segundo é registrado como não
+   copiado.
+7. Sem dependências externas novas (crate interna `panda-restore`).
+
+**Decisões de implementação.**
+- Restauração numa pasta parcial irmã do destino, renomeada só no fim:
+  o destino aparece completo ou não aparece. A parcial nunca é apagada
+  automaticamente (regra 10); a CLI avisa dela.
+- Releitura de cada arquivo restaurado e comparação com o BLAKE3 do
+  manifest (além da conferência de cada objeto lido).
+- Após uma falha de backup, o próprio processo roda a recuperação (ainda
+  com o lock), em vez de deixar o journal para a próxima abertura.
+  Encontrado por teste: sem isso, `repo verify` na mesma sessão acusava
+  "operação sem resolução".
+- Caminhos longos nas chamadas Win32 diretas (`MoveFileExW`,
+  `SetFileAttributesW`): prefixo `\\?\` acima de 240 caracteres, como faz
+  a biblioteca padrão.
+- Manifest lido em duas etapas (versão primeiro) para distinguir "versão
+  futura" de "corrompido".
+
+**Testes.** Ida e volta com arquivos reais (vazio, pequeno, 20 MiB,
+Unicode variado, nome de 255 caracteres, surrogate isolado, caminho com
+mais de 400 caracteres, pastas vazias, datas e atributos), com os
+originais alterados e apagados depois do backup; itens especiais
+(junction, arquivo bloqueado, arquivo aberto para escrita, repositório
+dentro da origem); pastas de origem inválidas; erro injetado em cada
+ponto do commit durante o backup de pasta; erro injetado e queda real do
+processo em cada ponto da restauração; objeto corrompido durante a
+restauração; destino existente nunca sobrescrito. Mutações detectadas:
+restaurar direto no destino; seguir junctions; aplicar datas das pastas
+antes dos arquivos; ler compartilhando escrita.
+
 ## ADRs pendentes
 
 -   Algoritmo AEAD definitivo e estratégia de nonce (Fase 7).

@@ -20,6 +20,7 @@ panda-engine.workspace = true
 panda-fs-windows.workspace = true
 panda-logging.workspace = true
 panda-repository.workspace = true
+panda-restore.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

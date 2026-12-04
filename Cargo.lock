@@ -2387,6 +2387,7 @@ dependencies = [
  "panda-keystore",
  "panda-logging",
  "panda-repository",
+ "panda-restore",
  "serde",
  "serde_json",
  "tempfile",
@@ -2427,7 +2428,9 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "panda-catalog",
+ "panda-fs-windows",
  "panda-repository",
+ "panda-restore",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -2481,6 +2484,22 @@ dependencies = [
  "time",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "panda-restore"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "panda-fs-windows",
+ "panda-repository",
+ "panda-restore",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

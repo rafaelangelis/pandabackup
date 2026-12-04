@@ -4,12 +4,14 @@
 //! - [`atomic`]: escrita atômica e durável (temp → flush → `MoveFileExW`).
 //! - [`acl`]: DACL protegida restrita ao usuário atual e SYSTEM.
 //! - [`reparse`]: detecção de links simbólicos/junctions/reparse points.
+//! - [`attributes`]: atributos básicos (somente leitura, oculto, sistema).
 
 #[cfg(not(windows))]
 compile_error!("PANDA BACKUP suporta somente Windows (ver CLAUDE.md, seção 3).");
 
 pub mod acl;
 pub mod atomic;
+pub mod attributes;
 pub mod dirs;
 pub mod lock;
 pub mod reparse;

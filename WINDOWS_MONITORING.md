@@ -72,3 +72,28 @@ Na inicialização: - recuperar fila persistente; - verificar volumes e
 identidade; - reconciliar alterações desde cursor; - executar scan de
 consistência quando necessário; - marcar lacunas históricas como
 desconhecidas, nunca fingir que não ocorreram.
+
+## 9. Política implementada no backup de pasta (Fase 3)
+
+Sem monitoramento ainda (Fase 4): o backup é sob demanda
+(`snapshot create --dir`). O que não é copiado vai para a lista
+`skipped` do manifest, com o motivo; nada é ignorado em silêncio.
+
+| Item | Tratamento |
+|---|---|
+| Symlink, junction, ponto de montagem (tag "substituta de nome") | não seguido; `link` |
+| Arquivo/pasta só na nuvem (`RECALL_ON_DATA_ACCESS`, `RECALL_ON_OPEN`, `OFFLINE`) | não lido (ler baixaria pela rede); `cloudOnly` |
+| Nuvem já baixada, compactação do Windows (WOF), deduplicação | lido normalmente |
+| Arquivo aberto para escrita ou bloqueado por outro programa | `inUse` (VSS: Fase 8) |
+| Arquivo que muda durante a leitura | conteúdo descartado; `changedDuringRead` |
+| Nome inválido / repetido só em maiúsculas (pasta com diferenciação de maiúsculas) | `invalidName` / `nameCollision` |
+| A pasta do próprio repositório dentro da origem | `repository` |
+| Streams alternativos, ACLs, hard links | não preservados nesta fase (cada hard link vira um arquivo comum) |
+| Arquivos esparsos | lidos como conteúdo completo; restaurados não esparsos |
+
+Leitura: cada arquivo é aberto com compartilhamento só de leitura e
+exclusão. Enquanto é lido, nenhum outro programa consegue abri-lo para
+escrita; quem já o tinha aberto para escrita faz a abertura falhar
+(`inUse`). Tamanho e data de modificação são conferidos antes e depois.
+Arquivos comuns são abertos sem seguir reparse points: se um arquivo
+virar link entre a listagem e a abertura, ele é recusado (`link`).
