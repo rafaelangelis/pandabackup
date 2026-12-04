@@ -1,0 +1,72 @@
+# STORAGE PROVIDERS --- Destinos de armazenamento
+
+## 1. Contrato comum
+
+Cada provider implementa operações equivalentes: - `capabilities()` -
+`put_object(object_id, stream, metadata)` - `get_object(object_id)` -
+`head_object(object_id)` - `delete_object(object_id)` quando permitido -
+`list_objects(prefix)` quando suportado -
+`verify_object(object_id, expected_integrity)` - `health_check()`
+
+Documentar semântica de consistência, atomicidade, limites, tamanho
+máximo, retomada e custo de requisições.
+
+## 2. Ordem de implementação
+
+1.  Diretório local em NTFS.
+2.  Unidade removível.
+3.  SMB/NAS.
+4.  SFTP.
+5.  S3 compatível.
+6.  Integrações específicas de nuvem (Drive, OneDrive, Dropbox etc.).
+
+## 3. Upload seguro
+
+-   Enviar objeto imutável.
+-   Usar multipart/resumable quando disponível.
+-   Validar tamanho e checksum.
+-   Só publicar commit depois da confirmação.
+-   Persistir estado da transferência.
+-   Retomar sem duplicar ou corromper.
+-   Respeitar rate limit e retry com backoff.
+-   Nunca expor tokens em logs.
+
+## 4. Rede e disponibilidade
+
+-   Fila local de envio.
+-   Retentativas com backoff exponencial e jitter.
+-   Limite de banda e concorrência.
+-   Pausar ao detectar rede indisponível.
+-   Não marcar snapshot como remoto até confirmação.
+-   Exibir estado local/remoto separadamente.
+
+## 5. Credenciais
+
+Guardar segredos em Windows Credential Manager/DPAPI ou solução
+apropriada. Permitir revogar e atualizar credenciais. Não embutir
+credenciais em URL ou configuração exportada.
+
+## 6. S3 e imutabilidade
+
+-   Suporte a multipart upload.
+-   ETag não deve ser tratado universalmente como checksum do conteúdo.
+-   Usar checksum explícito quando suportado.
+-   Object Lock exige configuração e permissões específicas no bucket.
+-   Testar retenção e governança do lado do serviço.
+-   Custos de API, egress e armazenamento devem ser
+    exibidos/documentados.
+
+## 7. SMB/NAS
+
+-   Lidar com desconexão, credenciais expiradas e mudança de endereço.
+-   Não presumir rename atômico.
+-   Validar leitura após escrita.
+-   Testar locks e concorrência.
+-   Evitar que caminho de rede alterado aponte para servidor não
+    confiável.
+
+## 8. Teste de conformidade
+
+Todos os providers passam por testes comuns: objeto truncado, rede
+interrompida, retry, duplicidade, checksum inválido, destino somente
+leitura, falta de espaço e remoção durante job.

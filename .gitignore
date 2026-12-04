@@ -1,0 +1,32 @@
+# Rust
+/target/
+**/target/
+
+# Node / frontend
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Tauri
+**/src-tauri/gen/schemas/
+
+# Dados locais, logs e catálogos de teste: nunca versionar
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+/.local/
+
+# Segredos
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+
+# Editor / SO
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
