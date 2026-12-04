@@ -190,6 +190,53 @@ impl Drop for LocalGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
+
+    /// Como o Windows escreve este SID dentro de um SDDL. SIDs conhecidos
+    /// viram apelidos (ex.: o Administrador local embutido, RID 500, vira
+    /// `LA`), então o texto `S-1-5-…` nem sempre aparece literalmente.
+    #[allow(unsafe_code)]
+    fn sddl_token_for_sid(sid: &str) -> String {
+        let src = wide::os_to_wide(std::ffi::OsStr::new(&format!("O:{sid}"))).unwrap();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `src` termina em NUL; `sd` recebe memória LocalAlloc.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                src.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0);
+        let _g = LocalGuard(sd);
+        let mut out: *mut u16 = ptr::null_mut();
+        // SAFETY: `sd` válido; `out` recebe memória LocalAlloc.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                OWNER_SECURITY_INFORMATION,
+                &mut out,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0);
+        let _g2 = LocalGuard(out.cast());
+        // SAFETY: string terminada em NUL alocada pelo sistema.
+        let s = unsafe { wide::from_wide_ptr(out) };
+        s.strip_prefix("O:").unwrap().to_owned()
+    }
+
+    #[test]
+    fn sddl_token_keeps_unknown_sids_and_aliases_well_known() {
+        // SID de domínio qualquer fica literal; SIDs conhecidos viram apelido.
+        assert_eq!(
+            sddl_token_for_sid("S-1-5-21-1-2-3-500"),
+            "S-1-5-21-1-2-3-500"
+        );
+        assert_eq!(sddl_token_for_sid("S-1-5-18"), "SY");
+    }
 
     #[test]
     fn sid_looks_like_a_user_sid() {
@@ -205,10 +252,10 @@ mod tests {
 
         restrict_to_current_user(dir.path()).unwrap();
 
-        let sid = current_user_sid().unwrap();
+        let user = format!(";;;{})", sddl_token_for_sid(&current_user_sid().unwrap()));
         let sddl = dacl_sddl(dir.path()).unwrap();
         assert!(sddl.starts_with("D:P"), "DACL não protegida: {sddl}");
-        assert!(sddl.contains(&sid), "{sddl}");
+        assert!(sddl.contains(&user), "{sddl}");
         assert!(sddl.contains(";;;SY)"), "{sddl}");
         assert_eq!(sddl.matches("(A;").count(), 2, "ACEs extras: {sddl}");
         for broad in [";;;BU)", ";;;WD)", ";;;AU)", ";;;BA)"] {
@@ -218,7 +265,7 @@ mod tests {
         // Arquivo pré-existente passa a herdar apenas as duas ACEs.
         let child_sddl = dacl_sddl(&child).unwrap();
         assert_eq!(child_sddl.matches("(A;").count(), 2, "{child_sddl}");
-        assert!(child_sddl.contains(&sid), "{child_sddl}");
+        assert!(child_sddl.contains(&user), "{child_sddl}");
         // E continua acessível ao usuário.
         assert_eq!(std::fs::read(&child).unwrap(), b"x");
     }
