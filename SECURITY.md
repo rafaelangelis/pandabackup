@@ -106,6 +106,26 @@ alertas e recuperação. Não apagar histórico automaticamente durante
 suspeita. Para imutabilidade real, usar Object Lock/WORM ou retenção
 controlada por credenciais separadas no destino remoto.
 
+## 8.1 Destinos (Fase 9)
+
+- Cadastrar um destino é o consentimento para gravar nele (inclusive na
+  rede); nada é enviado sem `destino enviar`.
+- Repositório sem criptografia nunca vai para pasta de rede.
+- Os arquivos vão cifrados como estão no original: o envio não usa nem
+  pede a senha. A conferência completa e a restauração da cópia pedem.
+- SMB usa a identidade do Windows; nenhuma senha de compartilhamento é
+  guardada pelo aplicativo.
+- A pasta da cópia recebe a mesma DACL restrita do repositório quando é
+  criada pelo aplicativo em disco local ou removível (melhor esforço). Em
+  pasta de rede ela não é aplicada: valem as permissões do
+  compartilhamento, configuradas no servidor.
+- Junções e links dentro da cópia são recusados (desviariam gravações).
+- A cópia não é imutável: quem acessa a pasta pode apagar ou alterar
+  arquivos (R57). A conferência detecta, mas não impede.
+- Troca de senha chega à cópia no próximo envio; até lá a cópia abre com
+  a senha antiga, e uma cópia antiga guardada continua abrindo com ela
+  (R46).
+
 ## 9. Auditoria e privacidade
 
 Registrar alterações de configuração, restaurações, exclusões e falhas.

@@ -282,6 +282,11 @@ pub struct RestoreArgs {
     /// Número da versão (de `history versions`).
     #[arg(long, value_name = "N", requires = "file")]
     versao: Option<u32>,
+    /// Restaura da cópia (destino) em vez do repositório original: útil
+    /// quando o original se perdeu. Aceita o identificador do destino, o
+    /// começo dele ou a pasta.
+    #[arg(long, value_name = "DESTINO")]
+    copia: Option<String>,
 }
 
 fn eng_err(e: EngineError) -> (&'static str, String) {
@@ -1059,9 +1064,53 @@ fn selection_of(path: &Path) -> Result<Vec<Name>, (&'static str, String)> {
     Ok(out)
 }
 
+/// Repositório de onde a restauração lê: o original ou a cópia.
+enum Source {
+    Original(Box<OpenedRepository>),
+    Copy(Box<panda_repository::Repository>),
+}
+
+impl Source {
+    fn repo(&self) -> &panda_repository::Repository {
+        match self {
+            Self::Original(o) => &o.repo,
+            Self::Copy(r) => r,
+        }
+    }
+}
+
+fn restore_source(
+    json: bool,
+    cat: &Catalog,
+    args: &RestoreArgs,
+) -> Result<Source, (&'static str, String)> {
+    let Some(copia) = &args.copia else {
+        return Ok(Source::Original(Box::new(open_repo(
+            json, cat, &args.repo,
+        )?)));
+    };
+    let d = crate::dest_cmds::resolve(cat, copia)?;
+    // O original pode ter se perdido; se ainda existir, tem de ser o mesmo.
+    if let Ok(h) = panda_repository::Repository::probe(&args.repo)
+        && h.repository_id != d.repository_id
+    {
+        return Err((
+            "destination.other_repository",
+            "o destino informado é cópia de outro repositório".to_owned(),
+        ));
+    }
+    let creds = crate::secrets::credentials_for(Path::new(&d.location))?;
+    let repo = panda_engine::destination::open_copy(cat, &d.id, &creds).map_err(eng_err)?;
+    if !json {
+        println!("Restaurando da cópia em {}.", d.location);
+    }
+    Ok(Source::Copy(Box::new(repo)))
+}
+
 pub fn run_restore(json: bool, dirs: &AppDirs, args: &RestoreArgs) -> CmdResult {
     let cat = open_catalog(dirs)?;
-    let opened = open_repo(json, &cat, &args.repo)?;
+    let source = restore_source(json, &cat, args)?;
+    let repo = source.repo();
     let selection = args.path.as_deref().map(selection_of).transpose()?;
     let earlier = panda_restore::partial_folders_near(&args.to);
     if !json {
@@ -1075,7 +1124,7 @@ pub fn run_restore(json: bool, dirs: &AppDirs, args: &RestoreArgs) -> CmdResult 
     let result = match (&args.snapshot, &args.file, args.versao) {
         (Some(snapshot), _, _) => panda_engine::restore_snapshot(
             &cat,
-            &opened.repo,
+            repo,
             &RestoreRequest {
                 snapshot_id: snapshot,
                 destination: &args.to,
@@ -1083,7 +1132,7 @@ pub fn run_restore(json: bool, dirs: &AppDirs, args: &RestoreArgs) -> CmdResult 
             },
         ),
         (None, Some(file), Some(n)) => {
-            let history = crate::history_cmds::history_of(&cat, opened.repo.id(), file)?;
+            let history = crate::history_cmds::history_of(&cat, repo.id(), file)?;
             let Some(v) = history.version(n) else {
                 return Err((
                     "history.no_version",
@@ -1110,7 +1159,7 @@ pub fn run_restore(json: bool, dirs: &AppDirs, args: &RestoreArgs) -> CmdResult 
                     v.row.snapshot_id
                 );
             }
-            panda_engine::history::restore_version(&cat, &opened.repo, v, &args.to)
+            panda_engine::history::restore_version(&cat, repo, v, &args.to)
         }
         _ => {
             return Err((

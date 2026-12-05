@@ -8,11 +8,16 @@ license.workspace = true
 publish.workspace = true
 authors.workspace = true
 
+[features]
+# Falhas injetáveis no envio para destinos (testes).
+fault-injection = ["panda-storage/fault-injection"]
+
 [dependencies]
 panda-catalog.workspace = true
 panda-fs-windows.workspace = true
 panda-repository.workspace = true
 panda-restore.workspace = true
+panda-storage.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -20,6 +25,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 blake3.workspace = true
+panda-engine = { path = ".", features = ["fault-injection"] }
 panda-repository = { workspace = true, features = ["fault-injection"] }
 panda-restore = { workspace = true, features = ["fault-injection"] }
 serde_json.workspace = true

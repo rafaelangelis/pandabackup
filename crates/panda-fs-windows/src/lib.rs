@@ -6,6 +6,7 @@
 //! - [`reparse`]: detecção de links simbólicos/junctions/reparse points.
 //! - [`attributes`]: atributos básicos (somente leitura, oculto, sistema).
 //! - [`identity`]: identidade de volume/pasta (detecta disco trocado).
+//! - [`medium`]: tipo de mídia (disco fixo, removível, rede).
 //! - [`watch`]: vigia de pasta (`ReadDirectoryChangesW`).
 //! - [`console`]: Ctrl+C vira pedido de parada ordenada.
 //! - [`vss`]: cópia de sombra do volume (arquivos em uso; exige administrador).
@@ -21,6 +22,7 @@ pub mod dirs;
 pub mod identity;
 pub mod localtime;
 pub mod lock;
+pub mod medium;
 pub mod reparse;
 pub mod vss;
 pub mod watch;

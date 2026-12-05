@@ -15,12 +15,14 @@
 //! deverá poder ser reconstruído a partir dos manifests do repositório.
 
 mod chunks;
+mod destinations;
 mod history;
 pub mod migrations;
 mod monitor;
 mod records;
 
 pub use chunks::{ChunkPending, ChunkRow, ChunkSummary, SnapshotMetrics};
+pub use destinations::{DestinationRecord, NewDestination, SendResult};
 pub use history::{ChangeKind, ChangeRow, FileChange, HistoryLine, HistoryRecord, HistorySnapshot};
 pub use monitor::{
     EnqueueOutcome, Gap, GapReason, MonitorState, MonitoredFolder, NewMonitoredFolder, QueuedEvent,

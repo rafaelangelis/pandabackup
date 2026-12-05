@@ -394,3 +394,23 @@ fn new_recovery_key_replaces_the_old_one() {
     assert!(o.status.success(), "{}", out(&o));
     assert!(out(&o).contains("CÓPIA antiga"), "{}", out(&o));
 }
+
+/// O PowerShell 5.1 manda um BOM UTF-8 antes do texto do pipe: ele não faz
+/// parte da senha (criar e abrir funcionam como sem o BOM).
+#[test]
+fn a_byte_order_mark_from_powershell_is_not_part_of_the_password() {
+    let base = tempfile::tempdir().unwrap();
+    let b = base.path();
+    let repo = b.join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let o = cli(
+        b,
+        &["--senha-stdin", "repo", "init", "--kdf-minimo", repo_s],
+        &format!("\u{feff}{PW}\r\n{PW}\r\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    for input in [format!("\u{feff}{PW}\r\n"), format!("{PW}\n")] {
+        let o = cli(b, &["--senha-stdin", "snapshot", "list", repo_s], &input);
+        assert!(o.status.success(), "{}", out(&o));
+    }
+}

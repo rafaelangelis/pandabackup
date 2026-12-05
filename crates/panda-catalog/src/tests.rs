@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 6;
-const NEXT: u32 = 7;
+const LATEST: u32 = 7;
+const NEXT: u32 = 8;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -497,6 +497,10 @@ fn published_migration_checksums_are_frozen() {
             6,
             "d183eae7442501b6a58277858d8f492ee67f70789cb1b2384a5349853923531d",
         ),
+        (
+            7,
+            "7f8cbbf0132e2f1cc982a0d214e032d7dfda02f2be71fa0ffe05de5c4534e09d",
+        ),
     ];
     for (version, expected) in frozen {
         let m = MIGRATIONS.iter().find(|m| m.version == *version).unwrap();
@@ -548,11 +552,11 @@ fn v1_catalog_migrates_to_latest_with_backup_and_keeps_data() {
     let id = cat.info().catalog_id.clone();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![2, 3, 4, 5, 6]);
+    assert_eq!(rep.migrations_applied, vec![2, 3, 4, 5, 6, 7]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v1-pre-v6-")
+            .starts_with("catalog-v1-pre-v7-")
     );
     assert_eq!(cat.info().catalog_id, id);
     assert!(audit_kinds(&cat).contains(&"teste.antes".to_owned()));
@@ -578,11 +582,11 @@ fn v2_catalog_migrates_to_latest_keeping_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![3, 4, 5, 6]);
+    assert_eq!(rep.migrations_applied, vec![3, 4, 5, 6, 7]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v2-pre-v6-")
+            .starts_with("catalog-v2-pre-v7-")
     );
     let got = cat.snapshot(a).unwrap().unwrap();
     assert_eq!(got.status, SnapshotStatus::Committed);
@@ -709,11 +713,11 @@ fn v3_catalog_migrates_to_latest_keeping_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![4, 5, 6]);
+    assert_eq!(rep.migrations_applied, vec![4, 5, 6, 7]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v3-pre-v6-")
+            .starts_with("catalog-v3-pre-v7-")
     );
     assert_eq!(
         cat.snapshot(a).unwrap().unwrap(),
@@ -884,11 +888,11 @@ fn v4_catalog_migrates_to_latest_with_an_empty_history() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![5, 6]);
+    assert_eq!(rep.migrations_applied, vec![5, 6, 7]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v4-pre-v6-")
+            .starts_with("catalog-v4-pre-v7-")
     );
     assert_eq!(
         cat.snapshot(a).unwrap().unwrap(),
@@ -1128,11 +1132,11 @@ fn v5_catalog_migrates_to_v6_keeping_history_and_empty_chunk_index() {
     .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![6]);
+    assert_eq!(rep.migrations_applied, vec![6, 7]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v5-pre-v6-")
+            .starts_with("catalog-v5-pre-v7-")
     );
     // O índice de versões fica; o de pedaços começa vazio, por indexar.
     assert_eq!(cat.history_lines(REPO).unwrap().len(), 1);
@@ -1204,4 +1208,79 @@ fn chunk_index_and_metrics_roundtrip() {
         "snapshot precisa existir"
     );
     assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn v6_catalog_migrates_to_v7_keeping_data_and_without_destinations() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..6]).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![7]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v6-pre-v7-")
+    );
+    assert_eq!(cat.repositories().unwrap().len(), 1);
+    assert!(cat.destinations(None).unwrap().is_empty());
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn destinations_roundtrip_and_one_location_serves_one_repository() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    let other = "99999999-9999-4999-8999-999999999999";
+    cat.upsert_repository(other, "y", 3, "t").unwrap();
+    let d = cat
+        .add_destination(&NewDestination {
+            repository_id: REPO,
+            kind: "folder",
+            location: r"E:\Copia",
+            medium: "removable",
+        })
+        .unwrap();
+    assert_eq!(d.last_result, None);
+    assert_eq!(d.snapshots_on_copy, None);
+    // O mesmo local (maiúsculas diferentes) não pode servir outro repositório.
+    let err = cat
+        .add_destination(&NewDestination {
+            repository_id: other,
+            kind: "folder",
+            location: r"e:\copia",
+            medium: "removable",
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), "catalog.duplicate");
+    assert_eq!(cat.destination_at(r"E:\COPIA").unwrap().unwrap().id, d.id);
+    // Envio parcial não apaga o último sucesso; o completo atualiza.
+    cat.record_send(&d.id, SendResult::Ok, None, None, Some(3))
+        .unwrap();
+    let ok = cat.destination(&d.id).unwrap().unwrap();
+    assert_eq!(ok.last_result, Some(SendResult::Ok));
+    assert_eq!(ok.snapshots_on_copy, Some(3));
+    let success = ok.last_success_at.clone().unwrap();
+    let long = "x".repeat(5000);
+    cat.record_send(
+        &d.id,
+        SendResult::Partial,
+        Some("destination.unavailable"),
+        Some(&long),
+        None,
+    )
+    .unwrap();
+    let p = cat.destination(&d.id).unwrap().unwrap();
+    assert_eq!(p.last_result, Some(SendResult::Partial));
+    assert_eq!(p.last_code.as_deref(), Some("destination.unavailable"));
+    assert_eq!(p.last_detail.unwrap().chars().count(), 1000);
+    assert_eq!(p.last_success_at.unwrap(), success);
+    assert_eq!(p.snapshots_on_copy, Some(3));
+    assert_eq!(cat.destinations(Some(REPO)).unwrap().len(), 1);
+    assert!(cat.destinations(Some(other)).unwrap().is_empty());
+    assert!(cat.remove_destination(&d.id).unwrap());
+    assert!(!cat.remove_destination(&d.id).unwrap());
+    assert!(cat.destinations(None).unwrap().is_empty());
 }

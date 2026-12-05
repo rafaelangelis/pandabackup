@@ -42,7 +42,7 @@ compressão, criptografar dados e permitir restauração verificável.
     avance sem minha aprovação."**
 4.  Faça commits frequentes e mantenha os testes verdes.
 
-## Estrutura do código (Fases 1–6)
+## Estrutura do código (Fases 1–9)
 
 ```
 Cargo.toml                 workspace Rust (toolchain fixado em rust-toolchain.toml)
@@ -55,7 +55,8 @@ crates/panda-repository    repositório (formatos 1 e 2: pedaços por conteúdo 
 crates/panda-restore       restauração verificada em pasta nova
 crates/panda-engine        backup de pasta (completo e incremental), restauração, sincronização, versões, linha do tempo e índice de pedaços
 crates/panda-monitor       monitoramento contínuo: vigia, fila persistente, ciclos, lacunas
-apps/panda-cli             pandabackup-cli: paths, catalog, repo, snapshot, restore, monitor, history
+crates/panda-storage       destinos (Fase 9): contrato StorageProvider, pasta local/removível/rede, suíte de conformidade
+apps/panda-cli             pandabackup-cli: paths, catalog, repo, snapshot, restore, monitor, history, destino
 apps/desktop               Tauri 2 + React + TypeScript (tela de diagnóstico)
 tools/cdc-poc              prova de conceito da Fase 6 (medição dos tamanhos de pedaço; fora do app)
 .github/workflows/ci.yml   CI (Windows + cargo-deny)
@@ -89,6 +90,11 @@ cargo run -p panda-cli -- history timeline D:\teste\repo C:\alguma\pasta --desde
 cargo run -p panda-cli -- history deleted D:\teste\repo
 cargo run -p panda-cli -- history compare D:\teste\repo C:\alguma\pasta\arquivo.docx 1 3
 cargo run -p panda-cli -- restore D:\teste\repo --file C:\alguma\pasta\arquivo.docx --versao 2 --to D:\teste\versao2
+cargo run -p panda-cli -- destino adicionar D:\teste\repo --pasta E:\PandaCopia   # cópia em outro disco ou \\servidor\pasta (nada enviado ainda)
+cargo run -p panda-cli -- destino enviar E:\PandaCopia          # envia o que falta (retoma envio interrompido)
+cargo run -p panda-cli -- destino listar
+cargo run -p panda-cli -- destino verificar E:\PandaCopia --completo
+cargo run -p panda-cli -- restore D:\teste\repo <snapshot> --to D:\teste\r --copia E:\PandaCopia   # restaura da cópia
 powershell -ExecutionPolicy Bypass -File scripts\ci-local.ps1   # tudo que o CI roda
 ```
 

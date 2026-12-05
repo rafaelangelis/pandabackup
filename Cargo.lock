@@ -2588,9 +2588,11 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "panda-catalog",
+ "panda-engine",
  "panda-fs-windows",
  "panda-repository",
  "panda-restore",
+ "panda-storage",
  "serde",
  "serde_json",
  "tempfile",
@@ -2679,6 +2681,20 @@ dependencies = [
  "panda-repository",
  "panda-restore",
  "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "panda-storage"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "panda-fs-windows",
+ "panda-storage",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

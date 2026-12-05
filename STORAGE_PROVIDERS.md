@@ -70,3 +70,31 @@ credenciais em URL ou configuração exportada.
 Todos os providers passam por testes comuns: objeto truncado, rede
 interrompida, retry, duplicidade, checksum inválido, destino somente
 leitura, falta de espaço e remoção durante job.
+
+## 9. Implementação atual (Fase 9: pasta)
+
+- Crate `panda-storage`: trait `StorageProvider` (ADR-019) e
+  `FolderProvider` (disco local, removível e pasta de rede pelo caminho
+  `\\servidor\compartilhamento\...` ou letra mapeada).
+- Não há `delete_object` no contrato: a cópia só cresce até a coleta de
+  lixo (Fase 10). Só os temporários `*.panda-envio.tmp` do próprio envio
+  são apagados.
+- Consistência: `put_new` grava em temporário, faz flush, relê e compara,
+  e renomeia **sem substituir**; o nome final só aparece com o conteúdo
+  conferido. Não presume rename atômico substituindo arquivo (§7): o
+  único caso de substituição são as fatias de chave, regravadas inteiras
+  e conferidas antes.
+- Tipo de mídia (`GetDriveTypeW`; caminho UNC = rede) decide o
+  `FILE_FLAG_WRITE_THROUGH` e a recusa de repositório sem criptografia
+  em rede.
+- Erros: `destination.unavailable` (unidade/servidor fora: transitório,
+  o próximo envio continua), `destination.root_missing`,
+  `destination.conflict`, `destination.verify_failed`,
+  `destination.reparse_point`, `destination.busy` (outro envio no mesmo
+  destino), `destination.too_large`, `destination.file_missing`.
+- Suíte de conformidade (`panda_storage::conformance::run`) aprovada em
+  disco local e em pasta de rede real (`\\localhost\C$`).
+- Credenciais: SMB usa o login do Windows; nenhuma senha é guardada.
+  SFTP (9b) e S3 (9c) vão guardar credenciais protegidas pelo Windows.
+- Pendente (fase do agente): fila de envio, retentativas com espera,
+  limite de banda, envio automático depois do backup.

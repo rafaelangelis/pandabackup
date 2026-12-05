@@ -115,7 +115,7 @@ O SQL acima é ilustrativo, não esquema final. Definir tratamento de
 `INTEGER` para tamanhos grandes, criptografia de campos, normalização e
 índices antes de congelar o esquema.
 
-## 8. Implementação atual (Fases 1–6)
+## 8. Implementação atual (Fases 1–9)
 
 Fundação (Fase 1), repositórios/snapshots (Fase 2, migração 0002) e
 origem dos snapshots (Fase 3, migração 0003).
@@ -350,3 +350,27 @@ a partir dos manifests do repositório (o teste
   a primeira abertura de cada repositório preenche o índice. O índice de
   versões (0005) fica como está. Checksum congelado no teste
   `published_migration_checksums_are_frozen`.
+
+### 8.11 Esquema v7 (`0007_destinations.sql`, Fase 9)
+
+- `destinations` (`STRICT`, FK → `repositories`): um destino (cópia) por
+  linha — `kind` (`folder` nesta fase), `location` (caminho absoluto,
+  `UNIQUE COLLATE NOCASE`: um local serve um único destino), `medium`
+  (`fixed`/`removable`/`network`/`other`, detectado no cadastro),
+  `created_at`; resultado do **último envio**: `last_attempt_at`,
+  `last_result` (`ok`/`partial`/`failed`), `last_code`, `last_detail`
+  (≤ 1024 caracteres; mensagens não contêm segredos);
+  `last_success_at` e `snapshots_on_copy` só mudam quando o envio termina
+  completo.
+- Índice `destinations_by_repository`.
+- **Não é derivado do repositório**: o cadastro é a configuração (e o
+  consentimento) do usuário. Perder o catálogo perde os cadastros; as
+  cópias continuam inteiras e podem ser cadastradas de novo (a pasta com
+  a cópia do mesmo repositório é aceita).
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v6-pre-v7-….db`); tabela nova vazia. Teste
+  `v6_catalog_migrates_to_v7_keeping_data_and_without_destinations`;
+  checksum congelado em `published_migration_checksums_are_frozen`.
+- Auditoria: `destination.added`, `destination.removed`,
+  `destination.send` (resultado e contagens, sem caminhos de arquivos
+  nem segredos), `destination.verified`.

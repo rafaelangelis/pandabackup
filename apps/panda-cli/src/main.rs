@@ -9,6 +9,7 @@
 //! apagados.
 #![allow(clippy::print_stdout)]
 
+mod dest_cmds;
 mod history_cmds;
 mod monitor_cmds;
 mod repo_cmds;
@@ -95,6 +96,10 @@ enum Command {
     /// Versões por arquivo, linha do tempo de pastas e arquivos excluídos.
     #[command(subcommand)]
     History(history_cmds::HistoryCmd),
+    /// Cópias do repositório em outro lugar (disco local, removível ou
+    /// pasta de rede).
+    #[command(subcommand)]
+    Destino(dest_cmds::DestCmd),
 }
 
 #[derive(Subcommand, Debug)]
@@ -189,6 +194,7 @@ fn run(cli: &Cli, dirs: &AppDirs) -> CmdResult {
         Command::Restore(args) => repo_cmds::run_restore(cli.json, dirs, args),
         Command::Monitor(cmd) => monitor_cmds::run(cli.json, dirs, cmd),
         Command::History(cmd) => history_cmds::run(cli.json, dirs, cmd),
+        Command::Destino(cmd) => dest_cmds::run(cli.json, dirs, cmd),
         Command::Catalog(CatalogCmd::Sync { repo }) => repo_cmds::run_sync(cli.json, dirs, repo),
         Command::Paths => {
             #[derive(Serialize)]

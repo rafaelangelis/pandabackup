@@ -806,3 +806,132 @@ o binário da Fase 6 (`main`, da4ebf3), compilado num worktree separado:
   (catálogo, configuração, logs) depois das medições e do rollback:
   nenhuma ocorrência.
 
+
+## 13. Cópias do repositório (Fase 9)
+
+Uma **cópia** (destino) é o mesmo repositório, byte a byte, em outro
+lugar: disco local, removível ou pasta de rede (SMB). **Nenhum formato
+novo**: a cópia é aberta pelo mesmo código que abre o original e passa
+pela mesma verificação completa. Formatos 1, 2 e 3 podem ser copiados;
+formatos 1 e 2 (sem criptografia) são recusados em pasta de rede
+(`destination.unencrypted_network`).
+
+### 13.1 O que vai e o que não vai
+
+| Vai (nesta ordem) | Não vai |
+| --- | --- |
+| 1. `PANDA-REPOSITORY` (cabeçalho) | `journal\` (estado local de gravação; a pasta é criada vazia) |
+| 2. chaves: `INDEX-KEY` (formato 2), `keys\keyset`, `keys\password`, `keys\recovery` | `tmp\` do original (a pasta é criada vazia) |
+| 3. `objects\xx\…` e `manifests\…` | `repo.lock` do original |
+| 4. `commits\…` — **por último, e só se nada antes deu problema** | itens fora do padrão (avisados como "estranhos") |
+
+O inventário (`panda-repository::inventory`) lista os registros de commit
+**antes** de objetos e manifests. Como um commit só é publicado no
+original depois de tudo de que depende, e nada é apagado do repositório
+antes da Fase 10, todo commit listado tem as dependências na listagem
+feita depois dele — dá para enviar com um backup rodando ao mesmo tempo,
+sem lock no original. Commits publicados depois da listagem ficam para o
+próximo envio (teste
+`a_backup_during_the_listing_never_leaves_a_commit_without_its_data`).
+
+Itens fora do padrão do repositório **dentro** de `objects\`,
+`manifests\` ou `commits\` não são enviados e **retêm os commits**
+(`destination.local_foreign`): se um arquivo do repositório foi renomeado
+(ex.: maiúsculas), um commit pode depender dele. Fora dessas pastas, só
+aviso.
+
+### 13.2 Gravação de cada arquivo na cópia
+
+1. Antes de enviar, o arquivo local é lido de novo e conferido **sem
+   chave** (estrutura e BLAKE3 do envelope; nome = hash para manifests e
+   objetos do formato 1). Corrompido → não vai (`destination.local_corrupt`),
+   e os commits do envio ficam retidos.
+2. Grava em `tmp\<uuid>.panda-envio.tmp` na própria cópia; em pasta de
+   rede com `FILE_FLAG_WRITE_THROUGH`; `FlushFileBuffers`.
+3. Relê o temporário e compara com o que devia estar lá. Diferente →
+   temporário apagado, nada publicado (`destination.verify_failed`).
+4. Renomeia para o nome final **sem substituir** (`MoveFileExW` sem
+   `REPLACE_EXISTING`). Se o nome já existe: conteúdo igual → "já
+   estava lá"; diferente → `destination.conflict` e **nada é
+   sobrescrito**.
+5. Fatias de chave (`keys\keyset`, `keys\password`, `keys\recovery`) são
+   os únicos arquivos substituídos no lugar (mesma sequência, com
+   `REPLACE_EXISTING` no fim): depois de uma troca de senha, a cópia
+   passa a abrir só com a senha nova. Qualquer falha nessa substituição
+   **interrompe o envio** (o próximo grava de novo); falha antes de
+   renomear deixa a fatia anterior intacta.
+6. O **cabeçalho** que não chega íntegro interrompe o envio antes de
+   qualquer outra gravação (`destination.header_failed`): sem ele, a pasta
+   não seria reconhecida como cópia no envio seguinte.
+
+Retomada: arquivo que já está na cópia com o mesmo tamanho não é enviado
+de novo (só chega ao nome final depois de relido e conferido no passo 3);
+os temporários `*.panda-envio.tmp` de um envio interrompido são apagados
+no começo do próximo. **Só esses** arquivos (e as marcas de identidade,
+§13.3) são apagados na cópia: nada mais (decisão 6 da Fase 9).
+
+O envio **não relê** o que já está na cópia: um arquivo que se corrompeu
+lá depois de gravado, com o mesmo tamanho, não é percebido pelo envio
+(R59). Quem percebe é `destino verificar`: **sem senha**, relê cada
+arquivo da cópia e confere estrutura e BLAKE3 do envelope (e nome ×
+conteúdo dos manifests), compara as fatias de chave byte a byte e lista o
+que falta; **com `--completo`**, abre a cópia com a senha e decifra tudo
+o que os snapshots usam (a releitura sem senha não é repetida; objetos
+que nenhum snapshot usa só são relidos sem a senha).
+
+### 13.3 Proteções da pasta da cópia
+
+- `repo.lock` **da cópia** (criado exclusivo; trava dois envios ao mesmo
+  tempo no mesmo destino).
+- Cabeçalho da cópia tem de ser igual byte a byte ao do original; outro
+  repositório no mesmo caminho (ex.: outro disco na mesma letra) →
+  `destination.other_repository`, nada alterado.
+- Pasta sem cabeçalho só é usada se estiver vazia (ou com as pastas
+  vazias que o próprio envio cria, e só temporários do envio em `tmp\`;
+  `System Volume Information` e `$RECYCLE.BIN` são ignoradas na raiz de
+  um disco); senão `destination.not_empty`. Links e junções na raiz
+  contam como conteúdo.
+- Pasta da cópia sumiu → `destination.root_missing` (não é recriada no
+  envio); unidade/servidor fora do ar → `destination.unavailable`.
+- Pontos de junção/links na raiz ou nas pastas da cópia são recusados
+  (`destination.reparse_point`): uma junção plantada desviaria gravações
+  para fora.
+- A cópia nunca fica dentro do repositório nem o contém
+  (`destination.overlaps_repository`).
+- **Mesma pasta por outro nome.** Comparar caminhos não basta:
+  `\\servidor\c$\x` e `C:\x`, IP e nome do servidor, letra mapeada e
+  compartilhamento são o mesmo lugar. A identidade física é conferida com
+  uma **marca**: um arquivo `tmp\<uuid>.panda-identidade` criado de um lado
+  e procurado do outro, apagado em seguida. Usada para:
+  - recusar destino que é o repositório ou fica dentro dele (cadastro,
+    procurando nas pastas acima do destino) e enviar/conferir "para ele
+    mesmo" (`destination.is_the_repository`);
+  - recusar a mesma cópia cadastrada duas vezes
+    (`destination.already_registered`);
+  - a trava de §13.4, quando o caminho aberto não é o registrado.
+- O repositório tem de ser informado pelo caminho registrado no catálogo
+  (`destination.repository_location_mismatch`): uma cópia tem o mesmo
+  cabeçalho, e argumentos trocados (cópia como repositório, repositório
+  como destino) inverteriam os papéis.
+- A detecção de rede resolve links acima da pasta: `C:\atalho\copia`,
+  com `C:\atalho` apontando para um compartilhamento, é rede.
+
+### 13.4 Restaurar da cópia
+
+`restore … --copia <destino>` abre a cópia com a senha e restaura dela,
+**sem** mudar no catálogo o local do repositório. Abrir a cópia como se
+fosse o repositório (`snapshot list <pasta-da-cópia>` etc.) é recusado
+(`engine.repository_is_a_copy`), por qualquer nome de caminho, enquanto
+o destino estiver cadastrado. Pelo caminho registrado do repositório nada
+nos destinos é acessado (eles podem estar fora do ar); por outro nome, a
+marca de §13.3 confere. Sem essa trava, o catálogo passaria a apontar
+para a cópia e os próximos backups iriam para ela. Removido o cadastro (ex.: o original se perdeu de vez), a
+cópia vira um repositório normal.
+
+### 13.5 Rollback
+
+A Fase 9 não muda o formato do repositório: o binário da Fase 8 abre o
+original e as cópias normalmente. O catálogo vai para o esquema v7 (ver
+`DATABASE.md` §8.11); o binário anterior recusa o catálogo v7 e o
+procedimento de §8.4 do `DATABASE.md` se aplica (a cópia prévia
+`catalog-v6-pre-v7-….db` é feita automaticamente).

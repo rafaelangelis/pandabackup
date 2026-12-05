@@ -82,7 +82,11 @@ fases próprias; VSS só com o processo elevado até existir o auxiliar.
 compatível; adaptadores de provedores comerciais depois. **Aceite:**
 upload/download retomável, verificação remota, falhas de rede,
 autenticação segura e commit de manifest. **Regra:** cada provedor passa
-pela mesma suíte de conformidade.
+pela mesma suíte de conformidade. **Divisão aprovada (ADR-019):**
+**9** = pasta (disco local, removível, SMB/NAS): o destino é uma cópia
+do repositório, enviada depois do backup; **9b** = SFTP; **9c** = S3
+compatível. Cada parte com aprovação própria. Envio automático depois do
+backup fica para a fase do agente.
 
 ## Fase 10 --- Retenção e coleta de lixo
 

@@ -54,7 +54,11 @@ exige instalador, ACLs e modelo de permissões mais rigorosos.
 -   `Catalog`: transações e consultas de metadados.
 -   `Restore`: reconstrói em destino seguro e valida hash.
 -   `StorageProvider`: put/get/head/delete/list com semântica
-    documentada.
+    documentada. **Implementado na Fase 9 sem `delete`** (ADR-019,
+    crate `panda-storage`): `put_new` nunca sobrescreve, `put_replace`
+    só para fatias de chave, `clean_temp` só os temporários próprios. O
+    destino recebe uma **cópia** do repositório depois do backup
+    (`panda-engine::destination`); o backup nunca grava no destino.
 
 ## 5. Concorrência e filas
 

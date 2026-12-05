@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–8)
+## 10. Cobertura atual (Fases 1–9)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -133,6 +133,10 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Motor com VSS (Fase 8) | `Never` é o padrão do motor e não registra nada; `auto`: com administrador, arquivo travado copiado; sem administrador, backup normal com `inUse` e motivo `vss.not_elevated`, registrado na auditoria; `Always` sem administrador → erro, nenhum snapshot no catálogo nem no repositório. Com administrador: repositório dentro da origem reconhecido dentro da cópia; restauração igual ao instante da cópia; verificação completa OK; incremental pela cópia aproveita os arquivos iguais e "nada mudou" não grava; junção da listagem da cópia com a da pasta original (item fora da cópia entra marcado; mesmo nome sem maiúsculas não duplica); com administrador, pasta de teste em `%windir%\SoftwareDistribution` (regra WUA de `FilesNotToSnapshot`): arquivo solto lido do original, arquivo travado registrado como `inUse` "fora da cópia de sombra" e restaurado o que foi lido; `sempre` em `\\localhost\C$` → `vss.unsupported_volume`, nada gravado, e `auto` segue sem cópia |
 | Monitor com VSS (Fase 8) | modo `auto`: o primeiro ciclo não cria cópia; a nova tentativa de item em uso pede a cópia; com administrador, o snapshot seguinte tem o arquivo travado (restaurado igual); sem administrador, aviso com o motivo |
 | CLI com VSS (Fase 8) | `--vss` global, padrão `auto`; sem administrador: `--vss sempre` falha com `vss.not_elevated` (JSON no stderr) e nada é gravado; `auto` explica que o VSS copiaria o item em uso; `--json` traz `vss.used`/`notUsedCode`; `nunca` não fala de VSS. Com administrador: `sempre` copia o arquivo travado e a restauração confere. Os demais testes da CLI usam `--vss nunca` (no CI, que roda como administrador, o modo automático mudaria o que eles conferem); com administrador, `monitor run` com cópia de sombra e sem console → `monitor.elevated_confirmation`, lista de pastas mostrada, nada gravado |
+| Destinos: contrato (Fase 9) | suíte de conformidade (`panda_storage::conformance::run`) em disco local e em pasta de rede real (`\\localhost\C$`, com administrador): chaves inválidas (`..`, absolutas, profundidade), gravar/conferir/listar, **nunca sobrescreve** (mesmo tamanho com conteúdo diferente = conflito), substituição só de fatia de chave, limite de leitura, limpeza só dos temporários próprios, reserva exclusiva; queda no meio deixa só temporário (limpo depois); conteúdo que volta diferente nunca recebe o nome final (nem na substituição); arquivo truncado depois de publicado é acusado; pasta sumida × unidade ausente; junção plantada nas pastas, na raiz e no lugar de `tmp` recusada (a limpeza não sai da cópia) |
+| Destinos: motor (Fase 9) | envio completo e restauração da cópia igual à do original, sem mudar o local no catálogo; reenvio sem nada novo; conferência sem senha (relê o BLAKE3 de cada arquivo, compara chaves) e completa; queda da conexão no meio (parcial, retomada limpa o temporário e manda só o que falta, nenhum commit antes dos dados); **processo morto depois de cada gravação** (todo commit presente na cópia tem tudo de que precisa; retomada completa); conteúdo que volta diferente retém os commits; arquivo local corrompido, item estranho e manifest renomeado não vão e retêm os commits; arquivo alterado na cópia nunca sobrescrito (conflito); troca de senha chega à cópia (a antiga deixa de abrir); falha ao substituir a fatia de chave interrompe e a anterior fica íntegra; cabeçalho que falha interrompe antes de tudo; outro repositório no mesmo caminho e pasta sumida não alteram nada; snapshots só da cópia mantidos; reserva ocupada por outro envio; backup publicando um commit **entre** as duas fases da listagem; destino sobreposto ao repositório, pasta com arquivos (também em `tmp`), repositório desconhecido, repositório sem criptografia em rede; repositório informado por outro caminho (cópia no lugar dele); barra final; abrir a cópia como repositório recusado. Com administrador: tudo por `\\localhost\C$` (cópia, conferência, restauração), a mesma pasta pelo disco local = destino já cadastrado, abrir por esse outro nome recusado, o repositório e uma pasta dentro dele pela rede recusados como destino, destino cadastrado direto no catálogo apontando para o repositório pela rede recusado no envio e na conferência, link simbólico acima da pasta apontando para a rede = rede |
+| CLI destinos (Fase 9) | `destino adicionar/listar/enviar/verificar/remover` e `restore --copia` ponta a ponta (texto e JSON; envio sem senha, pelo começo do identificador e pela pasta; cópia aberta como repositório → `engine.repository_is_a_copy`; restauração da cópia com o original sumido; remover não apaga a cópia); destino desconectado (`destination.root_missing` no stderr e em `listar`) e envio seguinte completo; destino desconhecido; BOM do PowerShell na senha por `--senha-stdin` ignorado |
+| Catálogo v7 (Fase 9) | migração v6 → v7 com dados preservados e sem destinos; destinos ida e volta; um local serve um único destino; resultado do envio só atualiza "último sucesso" quando completo |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
@@ -300,3 +304,65 @@ DECISIONS.md, ADR-017 (Fase 7) e ADR-018 (Fase 8). Dois testes que dependiam do 
 pedaços (cada repositório divide em pontos diferentes) falhavam às vezes
 e foram corrigidos para medir no próprio arquivo.
 
+Testes de mutação da Fase 9 (script que aplica cada mutação, roda os
+testes de destino e restaura o arquivo; o grupo "admin" roda num
+processo elevado com `PANDA_REQUIRE_ADMIN_TESTS=1`): **40 de 40
+detectadas** (36 sem administrador, 4 com). Contrato: conteúdo diferente
+contado como igual, sobrescrever, sem releitura, limpeza de qualquer
+arquivo, junção aceita, reserva não exclusiva, nome final sem conferir o
+tamanho, limpeza seguindo junção, raiz sem os links, UNC não é rede.
+Inventário: manifest renomeado aceito, commits listados depois dos
+dados. Motor: arquivo local não conferido, commits com problemas, commits
+antes dos dados, tamanho diferente como "já estava lá", sem criptografia
+na rede, pasta com arquivos aceita, outro repositório no envio, pasta
+sumida recriada, trava de cópia desligada, fatia de chave não
+substituída, problemas como "completo", queda como problema de arquivo,
+temporários não limpos, envio sem reserva, marca de identidade nunca
+encontrada, repositório por outro caminho, cabeçalho que falha seguindo,
+item estranho só avisado, falha da fatia de chave seguindo, conferência
+sem reler, conferência sem comparar chaves, `tmp` com arquivos do usuário
+aceito; catálogo: falha contada como sucesso; CLI: `restore --copia`
+lendo o original. Com administrador: trava sem a conferência física,
+rede sem resolver links, envio para o próprio repositório por outro
+nome, destino dentro do repositório pela rede. **Na primeira rodada**
+(antes das correções da revisão): 2 sobreviveram — nome final sem
+conferir o tamanho (teste novo com o servidor "truncando" depois de
+publicar) e manifest renomeado aceito (teste novo).
+
+Medições da Fase 9 (esta máquina, Windows 10; repositório no NVMe do
+sistema; origem de 1,02 GiB aleatória: 8 × 128 MiB + 2000 × 10 KiB;
+binário release):
+
+| Medição | Resultado |
+|---|---|
+| Backup inicial (referência) | 27,6 s |
+| 1º envio para outro disco (F:, HDD SATA), 2845 arquivos, 1044 MiB | 108,2 s (9,6 MiB/s) |
+| Mesma pasta copiada pelo `robocopy` para o mesmo HDD (referência, sem flush por arquivo) | 25,0 s (≈ 47 MiB/s) |
+| Envio sem nada novo | 0,33 s |
+| Conferência sem senha / completa (logo depois do envio: lida do cache do Windows, não do disco) | 1,2 s / 5,0 s |
+| Backup incremental (128 MiB trocados + 100 arquivos novos) e envio dele (196 arquivos, 129 MiB) | 8,0 s e 8,4 s |
+| Restauração da cópia no HDD para o NVMe (1,04 GiB) | 22,5 s; SHA-256 dos 2108 arquivos igual à origem |
+| 1º envio pela rede (`\\localhost\F$`, SMB com gravação direta), 3041 arquivos, 1173 MiB | 169,6 s (6,9 MiB/s) |
+| Envio sem nada novo pela rede | 1,9 s |
+| Conferência pela rede: sem senha / completa | 32,9 s / 179,5 s (a completa ainda relia tudo sem senha antes; corrigido, não medido de novo) |
+
+O envio grava, faz flush e relê **cada arquivo** antes de dar o nome
+final: no HDD, isso custa ~5× a cópia simples. Otimizar (flush em lote)
+fica para depois e está na lista de decisões da fase.
+
+Revisão independente (agente que não participou da implementação, só
+leitura do commit): 1 problema alto (mesma pasta por outro nome: `\\localhost\C$\x`
+× `C:\x`; repositório podia virar destino dele mesmo e a cópia podia ser
+aberta como repositório por outro nome), 4 médios (arquivo da cópia
+confiado só pelo tamanho, cabeçalho que falha sem interromper, fatia de
+chave substituída sem interromper em caso de falha, trava acessando a
+rede a cada abertura), 5 baixos (rede atrás de link, itens estranhos,
+limpeza seguindo junção em `tmp`, conferência sem comparar chaves,
+`tmp` com arquivos aceito, barra final) e lacunas de teste. Todos
+corrigidos com teste, exceto: o envio continua confiando no tamanho do
+que já está na cópia (R59, decisão da fase; a conferência sem senha
+relê); a reserva com acesso negado ainda aparece como "ocupado" (baixo).
+Durante as medições apareceu um defeito anterior (Fase 7): o PowerShell
+5.1 põe um BOM UTF-8 antes do texto do pipe, e `--senha-stdin` o lia como
+parte da senha (`repo init` nunca conferia as duas senhas; abrir dava
+senha errada). Corrigido com teste.

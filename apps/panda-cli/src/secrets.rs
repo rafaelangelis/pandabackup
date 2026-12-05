@@ -58,6 +58,12 @@ pub(crate) fn read_secret(prompt: &str) -> Result<Zeroizing<String>, Err> {
         while line.ends_with('\n') || line.ends_with('\r') {
             line.pop();
         }
+        // O PowerShell 5.1 põe um BOM UTF-8 no começo do que manda pelo
+        // pipe (`"senha" | pandabackup-cli --senha-stdin ...`): ele não faz
+        // parte da senha.
+        if line.starts_with('\u{feff}') {
+            line.drain(..'\u{feff}'.len_utf8());
+        }
         return Ok(line);
     }
     eprint!("{prompt}");

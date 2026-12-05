@@ -16,6 +16,7 @@
 
 mod backup;
 pub mod chunks;
+pub mod destination;
 pub mod history;
 
 pub use backup::{
@@ -86,6 +87,12 @@ pub enum EngineError {
     /// impossível agora. Nada foi gravado.
     #[error("{0}; nada foi gravado")]
     Vss(panda_fs_windows::vss::VssError),
+    /// Erro do destino (cópia): desconectado, conflito, ocupado...
+    #[error("destino: {0}")]
+    Storage(#[from] panda_storage::StorageError),
+    /// Recusa ou erro próprio dos destinos (código estável, mensagem).
+    #[error("{1}")]
+    Destination(&'static str, String),
 }
 
 impl EngineError {
@@ -101,6 +108,8 @@ impl EngineError {
             Self::Cancelled => "engine.cancelled",
             Self::Downgraded { .. } => "engine.repository_downgraded",
             Self::Vss(e) => e.code(),
+            Self::Storage(e) => e.code(),
+            Self::Destination(code, _) => code,
         }
     }
 }
@@ -246,9 +255,21 @@ pub fn open_repository_with(
     creds: &Credentials,
 ) -> Result<OpenedRepository, EngineError> {
     let location = location_of(path)?;
+    let probe = Repository::probe(path)?;
+    // Uma cópia (destino) aberta como repositório mudaria o local registrado
+    // do repositório para ela: backups seguintes iriam para a cópia.
+    if let Some(d) = destination::registered_copy_at(catalog, path, &probe.repository_id)? {
+        return Err(EngineError::Destination(
+            "engine.repository_is_a_copy",
+            format!(
+                "esta pasta é a cópia (destino {}) de um repositório; para restaurar dela use `restore --copia`. Para usá-la como repositório principal (ex.: o original se perdeu), remova antes o cadastro do destino",
+                d.id
+            ),
+        ));
+    }
     // Antes de abrir (a abertura pode recuperar e gravar) e de novo com o
     // cabeçalho que de fato foi aberto, sob o lock.
-    refuse_downgrade(catalog, &location, &Repository::probe(path)?)?;
+    refuse_downgrade(catalog, &location, &probe)?;
     let (repo, recovery) = Repository::open_with(path, creds)?;
     let h = repo.header();
     refuse_downgrade(catalog, &location, h)?;

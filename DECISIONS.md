@@ -704,6 +704,64 @@ apagar cópias mais novas, o Windows pode apagar as mais antigas do volume
 
 **Testes.** Ver TESTING.md (Fase 8).
 
+## ADR-019 --- Destinos: cópias do repositório em pasta (Fase 9, proposto)
+
+**Contexto.** A Fase 9 pede provedores de armazenamento (local,
+removível, SMB/NAS, SFTP, S3) com envio retomável, verificação remota,
+falhas de rede e commit por último. Um único backup num disco não protege
+contra a perda desse disco.
+
+**Opções.** (a) O backup gravar direto no destino (o repositório "mora"
+na rede); (b) o backup grava no repositório local e o repositório é
+**copiado** depois para cada destino; (c) formato próprio de envio
+(pacotes). (a) deixaria o backup dependente da rede e exigiria rename
+atômico e `fsync` confiáveis no SMB, o que não se pode presumir
+(STORAGE_PROVIDERS §7); (c) exigiria formato novo e código de abertura
+novo.
+
+**Escolha** (plano aprovado pelo usuário em 2026-12-05, 9 decisões):
+1. Fase 9 dividida: **9** = pasta (disco local, removível, SMB); **9b** =
+   SFTP; **9c** = S3 compatível. Cada uma com aprovação própria.
+2. **(b)**: um destino é uma **cópia** byte a byte do repositório, sem
+   formato novo (REPOSITORY_FORMAT §13); o backup nunca grava no destino.
+3. Repositórios sem criptografia (formatos 1/2) recusados em pasta de
+   rede; em disco removível são aceitos com o aviso de sem criptografia.
+4. Cadastrar o destino é o consentimento para usar a rede; o envio só
+   acontece por comando (`destino enviar`). Envio automático depois do
+   backup fica para a fase do agente.
+5. SMB usa o login do Windows; nenhuma senha de compartilhamento é
+   guardada.
+6. Na cópia, só os temporários do próprio envio (`tmp\*.panda-envio.tmp`)
+   podem ser apagados. Nada mais é apagado nem sobrescrito (exceto as
+   fatias de chave, que são substituídas).
+7. Snapshots que só existem na cópia são mantidos; o envio só acrescenta
+   e avisa.
+8. Nenhuma dependência nova (`windows-sys`, `blake3`, `uuid` já existiam).
+9. SMB testado de verdade via `\\localhost\C$` (exige administrador: CI;
+   localmente pelo UAC).
+
+**Contrato** (`panda-storage::StorageProvider`): `check`, `create_root`,
+`lock`, `list`, `list_root`, `list_dirs`, `ensure_dir`, `head`, `get`
+(com limite), `put_new` (nunca sobrescreve: `Created`/`AlreadyIdentical`/
+`Conflict`), `put_replace` (só fatias de chave), `clean_temp` (só o
+sufixo próprio). **Sem apagar** no contrato (a coleta de lixo é da
+Fase 10). Suíte de conformidade comum (`panda_storage::conformance::run`)
+que SFTP e S3 terão de passar.
+
+**Consequências.**
+- O original e a cópia ocupam o mesmo espaço; a cópia só fica em dia
+  quando alguém roda o envio (até o agente).
+- O envio não precisa da senha (os arquivos vão como estão, cifrados);
+  a conferência completa e a restauração da cópia precisam.
+- O catálogo guarda o destino e o resultado do último envio (esquema v7);
+  abrir a cópia como repositório é recusado enquanto ela estiver
+  cadastrada (o catálogo mudaria o local do repositório).
+- Leitura de volta pode vir do cache do cliente SMB, não do disco do
+  servidor (R54); a conferência completa relê pela rede, mas o mesmo
+  vale para ela.
+
+**Testes.** Ver TESTING.md (Fase 9).
+
 ## ADRs pendentes
 
 -   Limites de concorrência.

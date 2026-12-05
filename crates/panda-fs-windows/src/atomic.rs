@@ -67,6 +67,26 @@ pub fn rename_no_replace(src: &Path, dest: &Path) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Renomeia `src` para `dest` **substituindo** `dest` se existir, com
+/// write-through (atômico em NTFS local; em rede, conforme o servidor).
+pub fn rename_replace(src: &Path, dest: &Path) -> Result<(), FsError> {
+    let src_w = wide::path_to_wide(src)?;
+    let dst_w = wide::path_to_wide(dest)?;
+    // SAFETY: strings UTF-16 terminadas em NUL vivas durante a chamada.
+    #[allow(unsafe_code)]
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING,
+        )
+    };
+    if ok == 0 {
+        return Err(FsError::last_win32("MoveFileExW"));
+    }
+    Ok(())
+}
+
 fn write_impl(dest: &Path, data: &[u8], replace: bool) -> Result<(), FsError> {
     let dir = dest
         .parent()

@@ -34,6 +34,7 @@ mod codec;
 pub mod envelope;
 pub mod fault;
 pub mod format;
+pub mod inventory;
 mod verify;
 mod writer;
 
