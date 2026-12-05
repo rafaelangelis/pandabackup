@@ -592,7 +592,7 @@ profissional (R45).
 
 **Testes.** Ver TESTING.md (Fase 7).
 
-## ADR-018 --- Cópia de sombra (VSS) para arquivos em uso (Fase 8, aguardando aprovação)
+## ADR-018 --- Cópia de sombra (VSS) para arquivos em uso (Fase 8, aceito)
 
 **Contexto.** Arquivos abertos para escrita por outros programas (bancos
 de dados, PST do Outlook, logs) ficavam fora do backup (`inUse`, R22) ou
