@@ -136,11 +136,18 @@ fn lost_events_are_flagged_and_reconciled() {
             )
         })
     });
-    // A reconciliação encontra tudo, mesmo sem os avisos perdidos.
-    run.wait("snapshot com os 1500 arquivos", |n| {
-        n.iter()
-            .any(|x| matches!(x, Notice::Committed { files: 1500, .. }))
-    });
+    // A reconciliação encontra tudo, mesmo sem os avisos perdidos. Um
+    // ciclo pode acontecer no meio da gravação (runner lento): vale o
+    // snapshot que tem os 1500 (novos + reaproveitados).
+    run.wait_up_to(
+        "snapshot com os 1500 arquivos",
+        Duration::from_secs(120),
+        |n| {
+            n.iter().any(|x| {
+            matches!(x, Notice::Committed { files, unchanged, .. } if files + unchanged == 1500)
+        })
+        },
+    );
     let snap = last_committed(&run.notices).unwrap();
     run.stop();
     assert_eq!(
@@ -179,9 +186,11 @@ fn full_queue_is_flagged_and_nothing_is_lost() {
             )
         })
     });
+    // Novos + reaproveitados (um ciclo pode cair no meio da gravação).
     run.wait("snapshot com os 50", |n| {
-        n.iter()
-            .any(|x| matches!(x, Notice::Committed { files: 50, .. }))
+        n.iter().any(
+            |x| matches!(x, Notice::Committed { files, unchanged, .. } if files + unchanged == 50),
+        )
     });
     let s = run.stop();
     assert!(s.events_rejected > 0);

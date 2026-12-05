@@ -104,8 +104,14 @@ impl Running {
 
     /// Espera até `cond` (sobre os avisos) ou falha depois de 30 s.
     pub fn wait(&self, what: &str, cond: impl Fn(&[Notice]) -> bool) {
+        self.wait_up_to(what, Duration::from_secs(30), cond);
+    }
+
+    /// Como `wait`, com prazo próprio (testes que gravam muitos arquivos:
+    /// cada objeto é gravado com flush, e o runner do CI é mais lento).
+    pub fn wait_up_to(&self, what: &str, limit: Duration, cond: impl Fn(&[Notice]) -> bool) {
         let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(30) {
+        while t.elapsed() < limit {
             if cond(&self.notices.lock().unwrap()) {
                 return;
             }
