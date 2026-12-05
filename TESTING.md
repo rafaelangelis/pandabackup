@@ -366,3 +366,11 @@ Durante as medições apareceu um defeito anterior (Fase 7): o PowerShell
 5.1 põe um BOM UTF-8 antes do texto do pipe, e `--senha-stdin` o lia como
 parte da senha (`repo init` nunca conferia as duas senhas; abrir dava
 senha errada). Corrigido com teste.
+
+CI remoto do commit da aprovação da Fase 8 (1f2f2d3, só documentação)
+falhou em `lost_events_are_flagged_and_reconciled` (Fase 4): o snapshot
+com os 1500 arquivos chegou, mas o teste esperava `files + unchanged ==
+1500`, e `files` já é o total do snapshot (os reaproveitados estão
+nele). Só aparece quando um ciclo cai no meio da gravação (runner
+lento). Erro do teste, introduzido em 6897cc9; corrigido aqui e no teste
+da fila cheia, que tinha a mesma condição.
