@@ -90,7 +90,10 @@ expostos a provedores. Não usar nome de arquivo como object key.
 -   ACLs restritas em diretórios, serviço e IPC.
 -   Não executar todo o aplicativo como administrador.
 -   VSS pode exigir privilégios específicos; elevar apenas operação
-    necessária.
+    necessária. Fase 8: o VSS exige o processo inteiro elevado (o
+    usuário abre o terminal como administrador); o auxiliar com
+    operações fechadas fica para a fase do agente (ADR-018, R47). Sem
+    administrador o app não tenta o VSS.
 -   Validar caminhos e evitar symlink/reparse point escape.
 -   Proteger contra DLL search-order hijacking e atualização não
     autenticada.

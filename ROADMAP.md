@@ -72,7 +72,9 @@ antes de armazenar dados reais importantes.
 **Entregas:** integração VSS quando suportada, tratamento de
 privilégios, snapshots consistentes e documentação de limites.
 **Aceite:** cenários de arquivo aberto documentados e testados; fallback
-seguro quando VSS indisponível.
+seguro quando VSS indisponível. **Escopo aprovado (ADR-018):** só VSS e
+arquivos em uso; ACLs/streams/hard links (R24) e USN Journal (R31) em
+fases próprias; VSS só com o processo elevado até existir o auxiliar.
 
 ## Fase 9 --- Provedores de armazenamento
 

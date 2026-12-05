@@ -304,7 +304,7 @@ conteúdo.
    repositório gravado pela Fase 2).
 2. Metadados preservados: datas de criação/modificação e atributos
    somente leitura/oculto/sistema. ACLs, dono, streams alternativos e
-   hard links: Fase 8.
+   hard links: Fase 8 (depois adiados para fase própria (adiados na Fase 8, ADR-018)).
 3. Restauração de um item (`--path`) incluída: custo baixo, mesma
    segurança da restauração completa.
 4. Arquivo que muda durante a leitura é registrado como não copiado
@@ -353,7 +353,8 @@ NTFS. ADR-006/009 previam um agente em segundo plano com named pipe.
 **Escolha** (aprovada pelo usuário em 2026-12-04):
 1. `ReadDirectoryChangesW` + reconciliação por varredura. Leitura do USN
    Journal (exige administrador) adiada para a Fase 8, junto com o VSS e
-   o auxiliar privilegiado.
+   o auxiliar privilegiado (depois adiada de novo, com o auxiliar, para
+   fase própria: ADR-018).
 2. Monitor em primeiro plano pela CLI (`monitor run`, Ctrl+C para em
    ordem). O agente em segundo plano, o início com o Windows (só com
    confirmação do usuário), o named pipe e a bandeja ficam para quando
@@ -506,7 +507,7 @@ pedaços em uso; teste de colisão/índice.
 
 **Testes.** Ver TESTING.md §10 (Fase 6).
 
-## ADR-017 --- Repositório cifrado: formato 3 (Fase 7, aguardando aprovação)
+## ADR-017 --- Repositório cifrado: formato 3 (Fase 7, aceito)
 
 **Contexto.** A Fase 7 pede criptografia do conteúdo e dos metadados do
 repositório, senha com KDF forte, chave de recuperação, envelopamento de
@@ -590,6 +591,118 @@ vazamentos por tamanho/deduplicação (R43). Não substitui a revisão
 profissional (R45).
 
 **Testes.** Ver TESTING.md (Fase 7).
+
+## ADR-018 --- Cópia de sombra (VSS) para arquivos em uso (Fase 8, aguardando aprovação)
+
+**Contexto.** Arquivos abertos para escrita por outros programas (bancos
+de dados, PST do Outlook, logs) ficavam fora do backup (`inUse`, R22) ou
+com a versão anterior para sempre (R30). A Fase 8 pede integração VSS
+quando suportada, tratamento de privilégios, snapshots consistentes e
+fallback seguro.
+
+**Escolha** (plano aprovado pelo usuário em 2026-12-05):
+1. **Escopo só VSS e arquivos em uso.** Preservação de ACLs, streams
+   alternativos e hard links (R24) e leitura do USN Journal (R31) ficam
+   para fases próprias: cada um muda formato ou exige administrador por
+   outro motivo.
+2. **`IVssBackupComponents` declarada à mão** em
+   `panda-fs-windows::vss`, chamando a `vssapi.dll` do Windows
+   (`raw-dylib`, sem dependência nova). A interface não está nos
+   metadados do Windows (é uma classe C++ abstrata em `vsbackup.h`), por
+   isso a crate `windows` 0.62 não a oferece; PowerShell/WMI por fora
+   daria menos controle e dependeria de outro programa. A tabela de
+   métodos segue a ordem do `vsbackup.h` do Windows SDK 10.0.26100.0; só
+   os métodos usados têm tipo. `unsafe` fica isolado nesse módulo.
+3. **Privilégio:** o VSS só é usado quando o processo já roda como
+   administrador (terminal elevado). Sem administrador nada é tentado.
+   Um serviço com privilégio permanente (ADR-006) fica para a fase do
+   agente em segundo plano (R47).
+4. **`VSS_BT_COPY` com writers:** não mexe no histórico de backup de
+   outros programas nem trunca logs; os writers (SQL Server, Exchange,
+   registro...) congelam e gravam os dados num ponto consistente. Writer
+   com falha não impede a cópia: vira aviso com o nome do programa no
+   resultado, no monitor e na auditoria (R48).
+5. **Cópia não persistente** (`VSS_CTX_BACKUP`): o Windows a apaga ao
+   liberar o objeto, inclusive se o processo morrer; o `Drop` ainda pede
+   a exclusão (`AbortBackup` + `DeleteSnapshots`).
+6. **Formato do repositório não muda** (nem o esquema do catálogo): o
+   "veio de cópia de sombra" fica no resultado e na auditoria do catálogo
+   (`snapshot.vss`). Assim as versões anteriores continuam lendo os
+   repositórios e o catálogo.
+7. **Modos** (`--vss`, opção global da CLI): `auto` (padrão da CLI) usa
+   quando possível e, sem VSS, faz o backup normal e diz por quê;
+   `sempre` recusa sem gravar nada (`vss.not_elevated`,
+   `vss.unsupported_volume`, `vss.busy`, `vss.no_space`, `vss.failed`);
+   `nunca` não usa. A API do motor usa `Never` por padrão (quem chama
+   escolhe).
+8. **Monitor:** no modo `auto`, a cópia de sombra só é criada na nova
+   tentativa de uma pasta que ficou com itens em uso ou que mudaram
+   durante a leitura. Criar a cópia a cada ciclo congelaria os
+   programas com writers a cada poucos segundos. Com `sempre`, todo
+   ciclo usa a cópia (sem ela, o ciclo é erro da pasta). A nova tentativa
+   só pede a cópia se ela ajudaria (itens em uso ou que mudaram durante a
+   leitura; não acesso negado, erro de leitura nem arquivos excluídos das
+   cópias pelo Windows).
+9. **Monitor elevado com cópia de sombra pede confirmação** das pastas no
+   console (adicionado depois da revisão): as pastas vêm do catálogo, que
+   um programa sem privilégio do mesmo usuário consegue alterar. Sem
+   console, recusa (`monitor.elevated_confirmation`); com `--vss nunca`,
+   só mostra a lista e avisa (R51).
+
+**Leitura pela cópia.** A pasta é listada e lida do caminho dela dentro
+da cópia (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\...`);
+os caminhos gravados são os da pasta original. A pasta da cópia precisa
+ter o mesmo ID de arquivo que a pasta conferida (senão:
+`engine.source_replaced`, nada gravado). O repositório dentro da origem
+é reconhecido também dentro da cópia (comparação do caminho mapeado, sem
+maiúsculas). A conferência de identidade antes e depois continua na
+pasta original.
+
+**Arquivos que o Windows tira da cópia.** O Windows apaga das cópias de
+sombra os arquivos de `FilesNotToSnapshot` (registro; ex.: `.ost`/`.oab`
+do Outlook, caches do Office, Windows Update) e os que os writers
+excluem. Cada pasta listada na cópia é comparada com a pasta original:
+o que só existe na original é lido de lá; se estiver em uso, fica como
+`inUse` com o detalhe "fora da cópia de sombra (o Windows exclui este
+arquivo das cópias)". Nada some sem registro.
+
+**Cópia apagada no meio.** O Windows apaga cópias de sombra quando falta
+espaço para as diferenças. Antes de gravar o snapshot, o motor confere
+que a cópia ainda existe; se não, nada é gravado (`vss.lost`).
+
+**Consequências.** Arquivos em uso entram no backup e tudo vem do mesmo
+instante (`changedDuringRead` deixa de acontecer). Exige administrador
+(R47); usa o espaço de cópias de sombra do volume e congela writers por
+alguns segundos (R50). Se o processo morre segurando a cópia, o Windows
+só a apaga quando a coleta de clientes mortos do COM percebe (medido no
+teste: ver TESTING.md).
+
+**Revisão interna (agente independente, 2026-12-05).** A tabela de
+métodos confere com o `vsbackup.h` (40 métodos, assinaturas, `bool` x
+`BOOL`, layout de `VSS_SNAPSHOT_PROP`); tempo de vida COM sem liberação
+dupla. Corrigidos: (alta) arquivos de `FilesNotToSnapshot` sumiam do
+backup sem registro → listagem conferida com a pasta original; (alta)
+cópia apagada pelo Windows no meio da leitura gravaria itens como
+"sumidos" → conferência antes de gravar (`vss.lost`); (média) monitor
+elevado lendo pastas de um catálogo alterável sem privilégio →
+confirmação no console; (baixa) acesso negado depois da elevação virava
+"rode como administrador" → falha com o código; status de writer ilegível
+era descartado → aviso; `Cancel` só em tempo esgotado → em qualquer final
+não concluído; `S_OK` final aceito; tempo esgotado de flush/hold →
+`vss.busy`; `path_for` atravessava volume montado em pasta → recusa;
+identidade da pasta ou caminho do repositório ilegíveis desligavam
+conferências → erro; monitor criava cópia para acesso negado → só quando
+ajuda; processo auxiliar do teste podia ficar órfão → morto sempre.
+Documentados sem mudança: espera de até 10 min por etapa sem atender ao
+Ctrl+C; `CoInitializeSecurity` vale para o processo inteiro (relevante
+quando o app desktop usar VSS); a troca da pasta entre a conferência e a
+cópia (ID diferente) não tem teste (exigiria interromper a criação da
+cópia); a conferência da cópia antes de gravar é testada direto, não com
+a cópia sumindo no meio de um backup. Visto nos testes de mutação: ao
+apagar cópias mais novas, o Windows pode apagar as mais antigas do volume
+(R53).
+
+**Testes.** Ver TESTING.md (Fase 8).
 
 ## ADRs pendentes
 

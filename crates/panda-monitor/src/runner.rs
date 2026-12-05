@@ -4,7 +4,7 @@
 use crate::MonitorError;
 use panda_catalog::{Catalog, GapReason, MonitorState, MonitoredFolder};
 use panda_engine::{
-    EngineError, FolderBackup, FolderBackupResult, backup_folder, open_repository_with,
+    EngineError, FolderBackup, FolderBackupResult, VssMode, backup_folder, open_repository_with,
 };
 use panda_fs_windows::identity::{FileIdentity, identity_of};
 use panda_fs_windows::watch::{DEFAULT_BUFFER_BYTES, DirWatcher, WatchMessage};
@@ -74,6 +74,13 @@ pub struct MonitorOptions {
     /// (formatos 1 e 2); repositório cifrado sem credencial vira erro da
     /// pasta, sem gravar nada.
     pub credentials: HashMap<PathBuf, panda_repository::Credentials>,
+    /// Cópia de sombra (VSS). `Auto`: só na nova tentativa de itens em uso
+    /// ou que mudaram durante a leitura, que a cópia leria (não para acesso
+    /// negado, erro de leitura nem arquivos que o Windows exclui das
+    /// cópias). Criar a cópia a cada ciclo
+    /// congelaria os programas com writers a cada poucos segundos).
+    /// `Always`: em todo ciclo; sem VSS, o ciclo é um erro da pasta.
+    pub vss: VssMode,
     #[cfg(feature = "fault-injection")]
     pub crash_at: Option<CrashPoint>,
     /// Atraso artificial ao entregar cada aviso do vigia (simula um
@@ -95,6 +102,7 @@ impl MonitorOptions {
             retry_min: Duration::from_secs(30),
             retry_max: Duration::from_secs(15 * 60),
             credentials: HashMap::new(),
+            vss: VssMode::Never,
             #[cfg(feature = "fault-injection")]
             crash_at: None,
             #[cfg(feature = "fault-injection")]
@@ -158,6 +166,13 @@ pub enum Notice {
         folder: String,
         after: Duration,
     },
+    /// Cópia de sombra pedida neste ciclo: usada (com eventuais writers com
+    /// falha) ou não (motivo).
+    Vss {
+        folder: String,
+        used: bool,
+        detail: Option<String>,
+    },
     Error {
         folder: String,
         code: &'static str,
@@ -192,6 +207,8 @@ struct Live {
     reconcile_due: bool,
     next_reconcile: Instant,
     retry_at: Option<Instant>,
+    /// A nova tentativa agendada é de itens que a cópia de sombra leria.
+    retry_vss: bool,
     retry_delay: Duration,
     hold_until: Option<Instant>,
     error_delay: Duration,
@@ -275,6 +292,7 @@ pub fn run(
             reconcile_due: true,
             next_reconcile: now,
             retry_at: None,
+            retry_vss: false,
             retry_delay: opts.retry_min,
             hold_until: None,
             error_delay: opts.retry_min,
@@ -689,6 +707,10 @@ impl Runner<'_> {
             },
             None => None,
         };
+        let vss = match self.opts.vss {
+            VssMode::Auto if !self.lives[i].retry_vss => VssMode::Never,
+            m => m,
+        };
         let req = FolderBackup {
             folder: &root,
             base: base.as_ref(),
@@ -696,6 +718,7 @@ impl Runner<'_> {
             expected_root: Some(identity),
             only_if_changed: base.is_some(),
             stop: Some(self.stop),
+            vss,
         };
         let result = backup_folder(self.catalog, &mut repo, &req, &self.opts.app_version);
         drop(repo);
@@ -722,6 +745,22 @@ impl Runner<'_> {
         self.catalog
             .finish_monitor_cycle(&id, snapshot.as_deref(), watermark)?;
         self.opts.crash_if(Point::CycleFinished);
+        if vss != VssMode::Never {
+            let report = match &outcome {
+                FolderBackupResult::Committed(o) => &o.vss,
+                FolderBackupResult::Unchanged { vss, .. } => vss,
+            };
+            let detail = if report.used {
+                (!report.writer_problems.is_empty()).then(|| report.writer_problems.join("; "))
+            } else {
+                report.not_used_reason.clone()
+            };
+            (self.notify)(Notice::Vss {
+                folder: folder.clone(),
+                used: report.used,
+                detail,
+            });
+        }
         match &outcome {
             FolderBackupResult::Committed(o) => {
                 self.summary.snapshots += 1;
@@ -747,6 +786,7 @@ impl Runner<'_> {
             .set_monitor_state(&id, MonitorState::Active, None)?;
         let now = Instant::now();
         let retry = outcome.retry_suggested();
+        let retry_vss = retry && outcome.vss_would_help();
         let l = &mut self.lives[i];
         if let Some(s) = snapshot {
             l.rec.last_snapshot_id = Some(s);
@@ -757,6 +797,7 @@ impl Runner<'_> {
         l.hold_until = None;
         l.error_delay = self.opts.retry_min;
         l.first_pending = still_pending.then_some(now);
+        l.retry_vss = retry_vss;
         if retry {
             l.retry_at = Some(now + l.retry_delay);
             let after = l.retry_delay;

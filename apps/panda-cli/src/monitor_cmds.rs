@@ -115,6 +115,52 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &MonitorCmd) -> CmdResult {
     }
 }
 
+/// Monitor rodando como administrador com cópia de sombra: as pastas vêm
+/// do catálogo, que qualquer programa do usuário sem privilégio consegue
+/// alterar. Sem confirmação no console, uma pasta cadastrada por um
+/// programa malicioso (ex.: `C:\Windows\System32\config`) seria lida com
+/// privilégio pela cópia de sombra. Com `--vss nunca`, só um aviso.
+fn confirm_elevated(
+    cat: &panda_catalog::Catalog,
+    vss: panda_engine::VssMode,
+) -> Result<(), (&'static str, String)> {
+    let folders = cat.monitored_folders().map_err(cat_err)?;
+    eprintln!(
+        "ATENÇÃO: o monitor está rodando como ADMINISTRADOR. Estas pastas serão lidas com privilégio:"
+    );
+    for f in &folders {
+        eprintln!("  {}", f.source_path);
+    }
+    if vss == panda_engine::VssMode::Never {
+        eprintln!(
+            "Confira se todas foram cadastradas por você. Rodar o monitor como administrador sem a cópia de sombra não traz vantagem."
+        );
+        return Ok(());
+    }
+    eprint!("Todas foram cadastradas por você? Digite SIM para continuar: ");
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    let answer = panda_fs_windows::console::read_line_on_console()
+        .map_err(|e| ("cli.console", e.to_string()))?;
+    let ok = answer
+        .as_deref()
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("sim"));
+    let detail = format!("{} pasta(s)", folders.len());
+    if let Err(e) = cat.record_audit("monitor.elevated_confirmation", ok, Some(&detail)) {
+        tracing::warn!(code = e.code(), "confirmação não registrada na auditoria");
+    }
+    match (answer, ok) {
+        (_, true) => Ok(()),
+        (None, _) => Err((
+            "monitor.elevated_confirmation",
+            "rodando como administrador com cópia de sombra, as pastas precisam ser confirmadas no console; abra um terminal interativo ou use --vss nunca".to_owned(),
+        )),
+        (Some(_), false) => Err((
+            "monitor.elevated_confirmation",
+            "pastas não confirmadas; nada foi feito".to_owned(),
+        )),
+    }
+}
+
 fn run_monitor(json: bool, dirs: &AppDirs) -> CmdResult {
     let cat = open_catalog(dirs)?;
     // Um monitor por vez (dois gravariam snapshots em dobro).
@@ -131,6 +177,10 @@ fn run_monitor(json: bool, dirs: &AppDirs) -> CmdResult {
     // Repositórios cifrados: chave lembrada ou senha pedida uma vez aqui;
     // a chave mestra fica só na memória enquanto o monitor roda.
     let mut opts = MonitorOptions::new(APP_VERSION);
+    opts.vss = crate::vss_mode();
+    if panda_fs_windows::vss::is_elevated() {
+        confirm_elevated(&cat, opts.vss)?;
+    }
     let mut weakest = u16::MAX;
     let repos = cat.repositories().map_err(cat_err)?;
     let used: std::collections::HashSet<String> = cat
@@ -214,6 +264,11 @@ enum NoticeOut<'a> {
         folder: &'a str,
         after_ms: u128,
     },
+    Vss {
+        folder: &'a str,
+        used: bool,
+        detail: Option<&'a str>,
+    },
     Error {
         folder: &'a str,
         code: &'a str,
@@ -259,6 +314,15 @@ fn print_notice(json: bool, n: &Notice) {
             Notice::RetryScheduled { folder, after } => NoticeOut::RetryScheduled {
                 folder,
                 after_ms: after.as_millis(),
+            },
+            Notice::Vss {
+                folder,
+                used,
+                detail,
+            } => NoticeOut::Vss {
+                folder,
+                used: *used,
+                detail: detail.as_deref(),
             },
             Notice::Error {
                 folder,
@@ -320,6 +384,26 @@ fn print_notice(json: bool, n: &Notice) {
         Notice::RetryScheduled { folder, after } => format!(
             "Nova tentativa em {folder} daqui a {} s (arquivos em uso ou erro).",
             after.as_secs().max(1)
+        ),
+        Notice::Vss {
+            folder,
+            used: true,
+            detail: None,
+        } => format!("{folder} lida de uma cópia de sombra (VSS)."),
+        Notice::Vss {
+            folder,
+            used: true,
+            detail: Some(d),
+        } => format!(
+            "{folder} lida de uma cópia de sombra (VSS), mas writer(s) relataram falha: {d}. Os arquivos desses programas podem não estar num ponto consistente."
+        ),
+        Notice::Vss {
+            folder,
+            used: false,
+            detail,
+        } => format!(
+            "Cópia de sombra (VSS) não usada em {folder}: {}. Arquivos em uso ficam com a versão anterior.",
+            detail.as_deref().unwrap_or("motivo desconhecido")
         ),
         Notice::Error {
             folder,

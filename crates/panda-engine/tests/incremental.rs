@@ -55,6 +55,7 @@ fn incremental<'a>(
         expected_root: Some(identity_of(folder).unwrap()),
         only_if_changed: true,
         stop: None,
+        vss: VssMode::Never,
     }
 }
 

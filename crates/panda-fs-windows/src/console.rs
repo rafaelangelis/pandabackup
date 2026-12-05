@@ -33,6 +33,29 @@ pub fn stop_on_ctrl_c(flag: &'static AtomicBool) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Lê uma linha digitada no console, com eco (confirmações). `Ok(None)` se
+/// a entrada padrão não é um console (ex.: redirecionada): uma confirmação
+/// nunca é lida de um arquivo ou de outro programa.
+pub fn read_line_on_console() -> std::io::Result<Option<String>> {
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+    // SAFETY: consulta do modo do console no handle padrão do processo;
+    // `mode` é uma variável local válida durante a chamada.
+    #[allow(unsafe_code)]
+    let is_console = unsafe {
+        let mut mode = 0u32;
+        GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut mode) != 0
+    };
+    if !is_console {
+        return Ok(None);
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(Some(line))
+}
+
 /// Lê uma linha digitada no console **sem eco** (senhas). `Ok(None)` se a
 /// entrada padrão não é um console (ex.: redirecionada). O eco volta ao
 /// estado anterior mesmo se a leitura falhar.

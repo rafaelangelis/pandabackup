@@ -52,11 +52,40 @@ reconciliação. Não alegar que o journal recupera histórico ilimitado.
 
 ## 6. VSS
 
-Usar VSS quando a captura de arquivo em uso exigir consistência. Definir
-writers, volumes, permissões, timeout e cleanup. Não criar snapshot VSS
-para cada evento. Agrupar captura quando adequado. Testar espaço de
-shadow storage e falhas. VSS fornece snapshot de volume; consistência de
-aplicação depende de VSS writers ou integração específica.
+Implementado na Fase 8 (ADR-018, `panda-fs-windows::vss`).
+
+- **Quando:** `--vss auto` (padrão da CLI) usa a cópia de sombra no
+  backup de pasta se o processo for administrador; no monitor, só na
+  nova tentativa de itens em uso (nunca a cada evento). `--vss sempre`
+  exige; `--vss nunca` não usa.
+- **Permissão:** só com o processo elevado; sem isso nada é tentado
+  (`vss.not_elevated`) e o backup segue como antes, dizendo que o VSS
+  copiaria os itens em uso.
+- **Volume:** o do caminho real da pasta (`GetVolumePathNameW` →
+  `\\?\Volume{...}\`). Rede, FAT e removíveis sem suporte:
+  `vss.unsupported_volume`.
+- **Writers:** participam (`VSS_BT_COPY`, sem seleção de componentes);
+  falha de writer vira aviso com o nome dele.
+- **Tempo:** cada etapa assíncrona espera no máximo 10 minutos e é
+  cancelada depois (os writers têm os próprios limites do Windows).
+- **Limpeza:** cópia não persistente; apagada ao terminar, num erro
+  (`AbortBackup` + `DeleteSnapshots`) e pelo próprio Windows se o
+  processo morrer (testado matando o processo).
+- **Espaço:** usa o espaço de cópias de sombra do volume (R50); sem
+  espaço, `vss.no_space`.
+- **Concorrência:** o Windows cria uma cópia de cada vez; outra em
+  andamento → `vss.busy` (auto segue sem VSS).
+- **Consistência:** de volume (tudo do mesmo instante) e, para programas
+  com writer, de aplicação. Programas sem writer ficam como numa queda
+  de energia naquele instante.
+- **Excluídos das cópias pelo Windows** (`FilesNotToSnapshot` e listas
+  dos writers): cada pasta da cópia é conferida com a pasta original; o
+  que falta é lido do original (em uso: `inUse` com o detalhe "fora da
+  cópia de sombra").
+- **Cópia apagada no meio** (falta de espaço): conferida antes de gravar;
+  `vss.lost`, nada gravado.
+- **Monitor elevado:** com cópia de sombra, as pastas do catálogo são
+  mostradas e precisam de "SIM" no console (R51).
 
 ## 7. Caminhos e objetos especiais
 
@@ -84,7 +113,7 @@ para os ciclos do monitor (§10). O que não é copiado vai para a lista
 | Symlink, junction, ponto de montagem (tag "substituta de nome") | não seguido; `link` |
 | Arquivo/pasta só na nuvem (`RECALL_ON_DATA_ACCESS`, `RECALL_ON_OPEN`, `OFFLINE`) | não lido (ler baixaria pela rede); `cloudOnly` |
 | Nuvem já baixada, compactação do Windows (WOF), deduplicação | lido normalmente |
-| Arquivo aberto para escrita ou bloqueado por outro programa | `inUse` (VSS: Fase 8) |
+| Arquivo aberto para escrita ou bloqueado por outro programa | sem VSS: `inUse`; com VSS: lido da cópia de sombra (§6) |
 | Arquivo que muda durante a leitura | conteúdo descartado; `changedDuringRead` |
 | Nome inválido / repetido só em maiúsculas (pasta com diferenciação de maiúsculas) | `invalidName` / `nameCollision` |
 | A pasta do próprio repositório dentro da origem | `repository` |

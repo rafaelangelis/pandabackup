@@ -158,7 +158,9 @@ desconhecidos → erro `repo.unsupported_format`, nada é alterado.
 - **Política de preservação:** manifest v1 = só conteúdo; manifest v2 =
   conteúdo, datas de criação/modificação e atributos somente leitura,
   oculto e sistema (§10.8). ACLs, dono, streams alternativos e hard links
-  ficam para a Fase 8; a entrada `preservation` registra a política.
+  ficam para uma fase própria (adiados na Fase 8, ADR-018); a entrada `preservation` registra a política.
+  A Fase 8 (VSS) não muda o formato: o snapshot lido de uma cópia de
+  sombra é igual a qualquer outro (o uso fica na auditoria do catálogo).
 - **Limites de leitura:** cabeçalho, commit e journal 64 KiB; manifest
   256 MiB; objeto = tamanho do pedaço + 48.
 

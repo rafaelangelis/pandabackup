@@ -662,13 +662,21 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                 println!("{}", warning_for(opened.repo.format_version()));
             }
             if let Some(dir) = dir {
-                let out = panda_engine::create_snapshot_from_folder(
-                    &cat,
-                    &mut opened.repo,
-                    dir,
-                    APP_VERSION,
-                )
-                .map_err(eng_err)?;
+                let empty = std::collections::HashSet::new();
+                let req = panda_engine::FolderBackup {
+                    vss: crate::vss_mode(),
+                    ..panda_engine::FolderBackup::full(dir, &empty)
+                };
+                let out =
+                    match panda_engine::backup_folder(&cat, &mut opened.repo, &req, APP_VERSION)
+                        .map_err(eng_err)?
+                    {
+                        panda_engine::FolderBackupResult::Committed(o) => *o,
+                        // Backup completo sempre grava.
+                        panda_engine::FolderBackupResult::Unchanged { .. } => {
+                            return Err(("engine.source_file", "nada foi gravado".to_owned()));
+                        }
+                    };
                 if json {
                     print_json(&out);
                 } else {
@@ -990,6 +998,7 @@ fn print_folder_outcome(out: &panda_engine::FolderSnapshotOutcome) {
         out.files, out.directories, out.logical_bytes
     );
     print_measures(&out.commit);
+    print_vss(out);
     if out.skipped.is_empty() {
         println!("Todos os itens da pasta foram copiados.");
     } else {
@@ -1000,6 +1009,32 @@ fn print_folder_outcome(out: &panda_engine::FolderSnapshotOutcome) {
                 .map(|s| (s.path.clone(), s.reason_text, s.detail.as_deref())),
             "Itens NÃO copiados",
         );
+    }
+}
+
+/// Linha sobre a cópia de sombra. Sem VSS, só aparece se ela teria feito
+/// diferença (itens em uso ou que mudaram durante a leitura).
+fn print_vss(out: &panda_engine::FolderSnapshotOutcome) {
+    let v = &out.vss;
+    if v.used {
+        println!("Lido de uma cópia de sombra (VSS): todos os arquivos do mesmo instante.");
+        if !v.writer_problems.is_empty() {
+            println!(
+                "ATENÇÃO: writer(s) do VSS relataram falha; os arquivos desses programas foram copiados, mas podem não estar num ponto consistente:"
+            );
+            for w in &v.writer_problems {
+                println!("  {w}");
+            }
+        }
+        return;
+    }
+    let would_help = out
+        .skipped
+        .iter()
+        .any(panda_engine::SkippedItem::vss_would_help);
+    if let (true, Some(reason)) = (would_help, &v.not_used_reason) {
+        println!("Cópia de sombra (VSS) não usada: {reason}.");
+        println!("Com ela, os itens em uso abaixo seriam copiados.");
     }
 }
 

@@ -45,8 +45,32 @@ struct Cli {
     /// Abre o repositório com a chave de recuperação em vez da senha.
     #[arg(long, global = true)]
     chave_recuperacao: bool,
+    /// Cópia de sombra (VSS) no backup de pasta e no monitor: lê arquivos
+    /// em uso e tudo do mesmo instante. Exige terminal aberto como
+    /// administrador. auto: usa quando possível (no monitor, só na nova
+    /// tentativa de arquivos em uso); sempre: sem VSS, nada é gravado;
+    /// nunca: não usa.
+    #[arg(long, global = true, value_enum, default_value_t = VssArg::Auto)]
+    vss: VssArg,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum VssArg {
+    Auto,
+    Sempre,
+    Nunca,
+}
+
+static VSS_MODE: std::sync::OnceLock<panda_engine::VssMode> = std::sync::OnceLock::new();
+
+/// Modo de cópia de sombra pedido na linha de comando.
+pub(crate) fn vss_mode() -> panda_engine::VssMode {
+    VSS_MODE
+        .get()
+        .copied()
+        .unwrap_or(panda_engine::VssMode::Auto)
 }
 
 #[derive(Subcommand, Debug)]
@@ -108,6 +132,11 @@ fn main() -> ExitCode {
         },
     };
     let _log = init_logging(&dirs);
+    let _ = VSS_MODE.set(match cli.vss {
+        VssArg::Auto => panda_engine::VssMode::Auto,
+        VssArg::Sempre => panda_engine::VssMode::Always,
+        VssArg::Nunca => panda_engine::VssMode::Never,
+    });
     secrets::configure(secrets::SecretOpts {
         stdin: cli.senha_stdin,
         recovery: cli.chave_recuperacao,

@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–7)
+## 10. Cobertura atual (Fases 1–8)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -129,6 +129,10 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Motor e monitor (Fase 7) | backup de pasta, incremental, índice de versões e de pedaços refeitos num catálogo novo a partir do repositório cifrado; repositório que o catálogo conhece como formato 3 e aparece como formato 2 → `engine.repository_downgraded`, nada alterado; cabeçalho de outro id no mesmo local → recusado pelo catálogo (local) e, num catálogo novo, pela pasta; repositório trocado debaixo do monitor → `monitor.repository_replaced`, nada gravado; monitor sem credencial: erro, nenhum snapshot; com a chave mestra em memória: snapshot cifrado verificado e restaurado igual à pasta |
 | Quedas reais (Fase 7) | os 11 pontos do protocolo de commit em formato 2 **e** formato 3; depois de cada queda no formato 3: verificação completa OK e nenhum nonce repetido |
 | CLI (Fase 7) | ponta a ponta com `--senha-stdin`: senhas diferentes ou curtas não criam nada; chave de recuperação mostrada uma vez (69 caracteres); sem console e sem `--senha-stdin` → `cli.no_console`; senha errada; backup, `verify --full` (nonces conferidos, bytes no disco < conteúdo por causa da compressão), restauração byte a byte; nada em claro no repositório; senha e chave de recuperação ausentes de catálogo, logs e configuração; `repo senha trocar` (antiga deixa de abrir), `--chave-recuperacao` (minúsculas aceitas), `repo senha redefinir` (chave errada recusada), `lembrar` (abre sem pedir), `esquecer` (volta a pedir); `--json` no `init` devolve a chave de recuperação e `--lembrar` funciona |
+| VSS (Fase 8) | `panda-fs-windows::vss`: códigos do Windows → motivos; sem administrador nada é tentado (`vss.not_elevated`); volume de pasta local encontrado. Com administrador: arquivo travado (sem compartilhamento) lido pela cópia com o conteúdo do instante da cópia (escrita posterior não aparece); pasta listada pela cópia; cópia some ao concluir, ao descartar sem concluir e quando o processo que a segurava é morto; cópia apagada "pelo Windows" (`DeleteSnapshots` no meio) é percebida; tempo esgotado de flush/hold → `vss.busy`; acesso negado depois da elevação não vira "rode como administrador" |
+| Motor com VSS (Fase 8) | `Never` é o padrão do motor e não registra nada; `auto`: com administrador, arquivo travado copiado; sem administrador, backup normal com `inUse` e motivo `vss.not_elevated`, registrado na auditoria; `Always` sem administrador → erro, nenhum snapshot no catálogo nem no repositório. Com administrador: repositório dentro da origem reconhecido dentro da cópia; restauração igual ao instante da cópia; verificação completa OK; incremental pela cópia aproveita os arquivos iguais e "nada mudou" não grava; junção da listagem da cópia com a da pasta original (item fora da cópia entra marcado; mesmo nome sem maiúsculas não duplica); com administrador, pasta de teste em `%windir%\SoftwareDistribution` (regra WUA de `FilesNotToSnapshot`): arquivo solto lido do original, arquivo travado registrado como `inUse` "fora da cópia de sombra" e restaurado o que foi lido; `sempre` em `\\localhost\C$` → `vss.unsupported_volume`, nada gravado, e `auto` segue sem cópia |
+| Monitor com VSS (Fase 8) | modo `auto`: o primeiro ciclo não cria cópia; a nova tentativa de item em uso pede a cópia; com administrador, o snapshot seguinte tem o arquivo travado (restaurado igual); sem administrador, aviso com o motivo |
+| CLI com VSS (Fase 8) | `--vss` global, padrão `auto`; sem administrador: `--vss sempre` falha com `vss.not_elevated` (JSON no stderr) e nada é gravado; `auto` explica que o VSS copiaria o item em uso; `--json` traz `vss.used`/`notUsedCode`; `nunca` não fala de VSS. Com administrador: `sempre` copia o arquivo travado e a restauração confere. Os demais testes da CLI usam `--vss nunca` (no CI, que roda como administrador, o modo automático mudaria o que eles conferem); com administrador, `monitor run` com cópia de sombra e sem console → `monitor.elevated_confirmation`, lista de pastas mostrada, nada gravado |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
@@ -246,8 +250,53 @@ de descompressão afrouxado → era mutação equivalente (há uma segunda
 conferência depois de descomprimir); refeita sem as duas conferências e
 com teste "logo acima do limite".
 
+Testes de mutação da Fase 8 (mesmo script; as do grupo "admin" rodam
+num processo elevado com `PANDA_REQUIRE_ADMIN_TESTS=1`): **19 de 19
+detectadas por teste que falhou** (10 sem administrador, 9 com). `sempre`
+sem cópia caindo no backup normal, VSS automático como padrão do motor,
+uso do VSS fora da auditoria, acesso negado depois da elevação virando
+"rode como administrador", CLI sem explicar que a cópia leria os itens em
+uso, CLI com `nunca` por padrão, monitor criando cópia em todo ciclo ou
+nunca, arquivo excluído das cópias contado como "a cópia ajudaria",
+junção da listagem sem ignorar maiúsculas → testes sem administrador;
+ordem da tabela de métodos COM trocada, caminho na cópia sem a parte
+relativa, cópia persistente sem exclusão no fim, repositório dentro da
+origem não reconhecido na cópia, leitura da pasta original em vez da
+cópia, cópia apagada pelo Windows não percebida (camada VSS e motor),
+monitor elevado sem confirmação, itens fora da cópia não buscados na
+pasta original → testes com administrador. **Na primeira rodada**: três
+sobreviveram (arquivo excluído contado como "ajudaria" e junção sem
+maiúsculas → testes de unidade novos; motor sem conferir a cópia → teste
+da conferência com a cópia apagada de verdade), três não rodaram porque
+os trechos tinham mudado com as correções da revisão (refeitas), e a do
+monitor elevado travou o teste em vez de falhar (agora o teste encerra o
+monitor depois de 2 minutos). A mutação "cópia persistente" deixou 12
+cópias persistentes no C: (o script não as apagava; agora apaga só as
+que ela criou). **Ao apagá-las, o Windows apagou também cópias mais
+antigas** (evento `volsnap` 95: "a cópia de sombra mais antiga do volume
+foi excluída para permitir que cópias criadas posteriormente e marcadas
+para exclusão sejam excluídas"); havia só cópias de teste (0 antes da
+rodada), mas o efeito está em R53. Lacuna conhecida: a conferência da
+cópia antes de gravar é testada direto (cópia apagada de verdade), não
+com a cópia sumindo no meio de um backup (exigiria um gancho no motor).
+
+Medições da Fase 8 (esta máquina, Windows 10, NVMe):
+
+| Medição | Resultado |
+|---|---|
+| 1 GiB, primeiro backup sem VSS | 10,2 s |
+| 1 GiB, releitura sem VSS (nada mudou) | 4,0 s |
+| 1 GiB, releitura com VSS (duas vezes) | 8,5 s e 8,4 s (≈ 4,4 s para criar e apagar a cópia) |
+| Cópia de sombra de processo morto apagada pelo Windows | 361 s depois de o processo morrer (coleta de clientes COM mortos) |
+| Suíte inteira com administrador | 316 testes, 0 falhas, 516 s |
+| Cópias de sombra no sistema antes e depois da suíte | 0 e 0 |
+
+Repositório gravado por um processo elevado (com VSS) aberto depois sem
+administrador: listagem, `verify --full`, restauração igual byte a byte
+(`diff -r`) e novo snapshot funcionaram.
+
 Revisão independente (agente, sem participar da implementação): ver
-DECISIONS.md, ADR-017. Dois testes que dependiam do tamanho aleatório dos
+DECISIONS.md, ADR-017 (Fase 7) e ADR-018 (Fase 8). Dois testes que dependiam do tamanho aleatório dos
 pedaços (cada repositório divide em pontos diferentes) falhavam às vezes
 e foram corrigidos para medir no próprio arquivo.
 

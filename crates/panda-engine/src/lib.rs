@@ -19,8 +19,8 @@ pub mod chunks;
 pub mod history;
 
 pub use backup::{
-    FolderBackup, FolderBackupResult, FolderSnapshotOutcome, KEPT_PREVIOUS, SkippedItem,
-    backup_folder, create_snapshot_from_folder, is_transient,
+    FolderBackup, FolderBackupResult, FolderSnapshotOutcome, KEPT_PREVIOUS, SkippedItem, VssMode,
+    VssReport, backup_folder, create_snapshot_from_folder, is_transient,
 };
 
 pub use chunks::{ChunkIndexReport, index_chunks};
@@ -82,6 +82,10 @@ pub enum EngineError {
         "o repositório foi registrado como formato {stored} (cifrado) e agora se apresenta como formato {found}; o cabeçalho pode ter sido trocado. Nada foi lido nem gravado"
     )]
     Downgraded { stored: u32, found: u16 },
+    /// Cópia de sombra pedida como obrigatória (`VssMode::Always`) e
+    /// impossível agora. Nada foi gravado.
+    #[error("{0}; nada foi gravado")]
+    Vss(panda_fs_windows::vss::VssError),
 }
 
 impl EngineError {
@@ -96,6 +100,7 @@ impl EngineError {
             Self::SourceReplaced => "engine.source_replaced",
             Self::Cancelled => "engine.cancelled",
             Self::Downgraded { .. } => "engine.repository_downgraded",
+            Self::Vss(e) => e.code(),
         }
     }
 }

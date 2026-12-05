@@ -13,6 +13,10 @@ fn cli(base: &Path, args: &[&str], input: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pandabackup-cli"))
         .arg("--data-dir")
         .arg(base)
+        // Sem cópia de sombra: com administrador (CI), o modo automático
+        // leria arquivos em uso e mudaria o que estes testes conferem. O
+        // VSS tem testes próprios (tests/vss.rs).
+        .args(["--vss", "nunca"])
         .args(args)
         .env_remove("PANDA_LOG")
         .stdin(Stdio::piped())

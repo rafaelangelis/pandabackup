@@ -8,6 +8,10 @@ fn cli(base: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pandabackup-cli"))
         .arg("--data-dir")
         .arg(base)
+        // Sem cópia de sombra: com administrador (CI), o modo automático
+        // leria arquivos em uso e mudaria o que estes testes conferem. O
+        // VSS tem testes próprios (tests/vss.rs).
+        .args(["--vss", "nunca"])
         .args(args)
         .env_remove("PANDA_LOG")
         .output()
@@ -521,6 +525,10 @@ fn spawn_monitor(base: &Path) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_pandabackup-cli"))
         .arg("--data-dir")
         .arg(base)
+        // Sem cópia de sombra: com administrador (CI), o modo automático
+        // leria arquivos em uso e mudaria o que estes testes conferem. O
+        // VSS tem testes próprios (tests/vss.rs).
+        .args(["--vss", "nunca"])
         .args(["monitor", "run"])
         .env_remove("PANDA_LOG")
         .stdout(std::process::Stdio::piped())

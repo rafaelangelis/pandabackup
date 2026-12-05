@@ -77,6 +77,7 @@ cargo run -p panda-cli -- catalog status
 cargo run -p panda-cli -- repo init D:\teste\repo         # EXPERIMENTAL, cifrado: pede a senha e mostra a chave de recuperação UMA vez
 cargo run -p panda-cli -- repo senha trocar D:\teste\repo  # também: redefinir, nova-recuperacao, lembrar, esquecer
 cargo run -p panda-cli -- snapshot create D:\teste\repo --dir C:\alguma\pasta
+cargo run -p panda-cli -- --vss sempre snapshot create D:\teste\repo --dir C:\alguma\pasta   # terminal como administrador: arquivos em uso pela cópia de sombra (padrão: --vss auto)
 cargo run -p panda-cli -- snapshot list D:\teste\repo
 cargo run -p panda-cli -- repo verify D:\teste\repo --full
 cargo run -p panda-cli -- restore D:\teste\repo <snapshot> --to D:\teste\restaurado

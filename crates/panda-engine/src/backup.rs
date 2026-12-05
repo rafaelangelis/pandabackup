@@ -10,7 +10,7 @@
 //! | symlink, junction, ponto de montagem | não seguido; `link` |
 //! | nuvem não baixada (OneDrive etc.) | não lido (seria rede); `cloudOnly` |
 //! | nuvem baixada, compactação do Windows, deduplicação | lido normalmente |
-//! | bloqueado por outro programa | `inUse` (VSS: Fase 8) |
+//! | bloqueado por outro programa | `inUse` sem VSS; lido pela cópia de sombra com VSS |
 //! | mudou durante a leitura | conteúdo descartado; `changedDuringRead` |
 //! | nome inválido / repetido sem maiúsculas | `invalidName` / `nameCollision` |
 //! | a pasta do próprio repositório | `repository` |
@@ -26,11 +26,20 @@
 //! durante a leitura) fica com a versão anterior, e o manifest registra o
 //! motivo com "versão anterior mantida". O mesmo vale para uma pasta que
 //! não pôde ser listada (o conteúdo anterior dela é mantido).
+//!
+//! **Cópia de sombra (VSS, Fase 8).** Com [`VssMode::Auto`] ou
+//! [`VssMode::Always`], a pasta é listada e lida de uma cópia de sombra do
+//! volume: tudo do mesmo instante, inclusive arquivos abertos para escrita
+//! por outros programas. Os caminhos gravados são os da pasta original.
+//! `Auto` sem VSS possível (sem administrador, disco sem suporte, outra
+//! cópia em andamento) faz o backup normal e registra o motivo em
+//! [`VssReport`]; `Always` recusa sem gravar nada.
 
 use crate::{EngineError, finish_snapshot, source_err};
 use panda_catalog::Catalog;
 use panda_fs_windows::identity::{FileIdentity, identity_of, identity_of_file};
 use panda_fs_windows::reparse::{FILE_ATTRIBUTE_REPARSE_POINT, is_name_surrogate, reparse_tag};
+use panda_fs_windows::vss::{ShadowCopy, VssError};
 use panda_repository::format::{self, ATTRIBUTE_MASK, Entry, Manifest};
 use panda_repository::{
     AddedEntry, CommitOutcome, Name, RepoError, Repository, SkipReason, SnapshotWriter, Times,
@@ -78,6 +87,35 @@ pub struct FolderSnapshotOutcome {
     /// Arquivos/pastas com a versão anterior mantida (não puderam ser lidos).
     pub kept_previous: u64,
     pub commit: CommitOutcome,
+    pub vss: VssReport,
+}
+
+/// Uso da cópia de sombra (VSS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VssMode {
+    /// Usa quando possível; senão, backup normal com o motivo registrado.
+    Auto,
+    /// Exige: sem cópia de sombra, nada é gravado.
+    Always,
+    /// Não usa (padrão da API do motor; a CLI usa `Auto`).
+    #[default]
+    Never,
+}
+
+/// O que aconteceu com a cópia de sombra neste backup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VssReport {
+    /// A pasta foi lida de uma cópia de sombra.
+    pub used: bool,
+    /// Código estável do motivo de não ter usado (`vss.not_elevated`...).
+    /// `None` se usou ou se não foi pedida (`Never`).
+    pub not_used_code: Option<&'static str>,
+    pub not_used_reason: Option<String>,
+    /// Writers (programas que participam do VSS) que relataram falha: os
+    /// arquivos deles foram copiados, mas podem não estar num ponto
+    /// consistente para aquele programa.
+    pub writer_problems: Vec<String>,
 }
 
 /// Pedido de backup de pasta.
@@ -96,10 +134,12 @@ pub struct FolderBackup<'a> {
     pub only_if_changed: bool,
     /// Pedido de parada (Ctrl+C): o snapshot em andamento é abandonado.
     pub stop: Option<&'a AtomicBool>,
+    /// Cópia de sombra (VSS).
+    pub vss: VssMode,
 }
 
 impl<'a> FolderBackup<'a> {
-    /// Backup completo, sempre gravado (Fase 3).
+    /// Backup completo, sempre gravado (Fase 3), sem cópia de sombra.
     pub fn full(folder: &'a Path, empty: &'a HashSet<Vec<Vec<u16>>>) -> Self {
         Self {
             folder,
@@ -108,6 +148,7 @@ impl<'a> FolderBackup<'a> {
             expected_root: None,
             only_if_changed: false,
             stop: None,
+            vss: VssMode::Never,
         }
     }
 }
@@ -121,6 +162,7 @@ pub enum FolderBackupResult {
         files: u64,
         skipped: Vec<SkippedItem>,
         kept_previous: u64,
+        vss: VssReport,
     },
 }
 
@@ -132,6 +174,29 @@ impl FolderBackupResult {
             Self::Unchanged { skipped, .. } => skipped,
         };
         skipped.iter().any(|s| is_transient(s.reason))
+    }
+
+    /// Algum item não copiado seria lido por uma cópia de sombra?
+    pub fn vss_would_help(&self) -> bool {
+        let skipped = match self {
+            Self::Committed(o) => &o.skipped,
+            Self::Unchanged { skipped, .. } => skipped,
+        };
+        skipped.iter().any(SkippedItem::vss_would_help)
+    }
+}
+
+impl SkippedItem {
+    /// Em uso ou mudou durante a leitura, e não é um arquivo que o Windows
+    /// exclui das cópias de sombra.
+    pub fn vss_would_help(&self) -> bool {
+        matches!(
+            self.reason,
+            SkipReason::InUse | SkipReason::ChangedDuringRead
+        ) && !self
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains(EXCLUDED_FROM_SHADOW))
     }
 }
 
@@ -185,11 +250,59 @@ pub fn backup_folder(
     app_version: &str,
 ) -> Result<FolderBackupResult, EngineError> {
     let folder = req.folder;
-    let root_children = check_root(repo, folder)?;
+    check_root(repo, folder)?;
     if let Some(expected) = req.expected_root {
         check_identity(folder, expected)?;
     }
-    let repo_real = std::fs::canonicalize(&repo.paths().root).ok();
+    let live_identity = match req.expected_root {
+        Some(id) => Some(id),
+        None => identity_of(folder).ok(),
+    };
+    let repo_real = std::fs::canonicalize(&repo.paths().root)
+        .map_err(|e| source_err(&repo.paths().root, e.to_string()))?;
+    let (shadow, mut vss) = open_shadow(folder, req.vss)?;
+    let (read_root, repo_match, live_root) = match &shadow {
+        Some(sc) => {
+            let root = sc.path_for(folder).ok_or_else(|| {
+                source_err(folder, "a pasta não foi encontrada na cópia de sombra")
+            })?;
+            // A pasta na cópia é a mesma que foi conferida (não foi trocada
+            // entre a conferência e a cópia)? O ID do arquivo se mantém na
+            // cópia de sombra. Sem a identidade, não há como conferir: erro.
+            let live = live_identity.ok_or_else(|| {
+                source_err(
+                    folder,
+                    "identidade da pasta ilegível; a cópia de sombra não pode ser conferida",
+                )
+            })?;
+            match identity_of(&root) {
+                Ok(id) if id.file_id == live.file_id => {}
+                Ok(_) => return Err(EngineError::SourceReplaced),
+                Err(e) => return Err(source_err(folder, e.to_string())),
+            }
+            let repo_match = RepoMatch {
+                live: Some(repo_real.clone()),
+                // `None` = repositório em outro volume (não aparece na cópia).
+                shadow: sc.path_for(&repo_real),
+            };
+            (root, repo_match, Some(folder.to_path_buf()))
+        }
+        None => (
+            folder.to_path_buf(),
+            RepoMatch {
+                live: Some(repo_real.clone()),
+                shadow: None,
+            },
+            None,
+        ),
+    };
+    let lister = Lister {
+        read_root: read_root.clone(),
+        live_root,
+    };
+    let root_children = lister
+        .list(&read_root, false)
+        .map_err(|e| source_err(folder, e.to_string()))?;
     let snapshot_id = uuid::Uuid::new_v4().to_string();
     let repo_id = repo.id().to_owned();
     let started_at = panda_repository::now_utc();
@@ -204,10 +317,7 @@ pub fn backup_folder(
     let base = req.base.map(BaseIndex::new);
     // Manifest v3: identidade da pasta (liga os snapshots dela na linha do
     // tempo mesmo se o caminho mudar). Sem ela, o snapshot vale igual.
-    let source_identity = match req.expected_root {
-        Some(id) => Some(id.to_text()),
-        None => identity_of(folder).ok().map(FileIdentity::to_text),
-    };
+    let source_identity = live_identity.map(FileIdentity::to_text);
 
     enum Written {
         Committed(Box<CommitOutcome>, Walked),
@@ -217,7 +327,9 @@ pub fn backup_folder(
         let mut writer = repo.begin_snapshot(&snapshot_id, app_version)?;
         let mut walk = Walk {
             writer: &mut writer,
-            repo_real,
+            repo_match,
+            lister,
+            from_live: false,
             base: base.as_ref(),
             dirty: req.dirty,
             stop: req.stop,
@@ -238,6 +350,7 @@ pub fn backup_folder(
             .and_then(|()| walk.writer.set_source_identity(source_identity))
             .map_err(EngineError::from)
             .and_then(|()| walk.run(root_children))
+            .and_then(|()| shadow_still_valid(shadow.as_ref()))
             .and_then(|()| match req.expected_root {
                 // A pasta lida até o fim é a mesma do começo?
                 Some(expected) => check_identity(folder, expected),
@@ -274,6 +387,14 @@ pub fn backup_folder(
             }
         }
     })();
+    // Leitura terminada: avisa os writers e apaga a cópia de sombra. Num
+    // erro, a cópia é descartada do mesmo jeito (Drop).
+    if let Some(sc) = shadow {
+        vss.writer_problems = sc.finish().iter().map(ToString::to_string).collect();
+        for w in &vss.writer_problems {
+            tracing::warn!(writer = %w, "writer do VSS relatou falha");
+        }
+    }
 
     let written = match written {
         Ok(Written::Unchanged(out)) => {
@@ -285,6 +406,7 @@ pub fn backup_folder(
                 files: out.files,
                 skipped: out.skipped,
                 kept_previous: out.kept_previous,
+                vss,
             });
         }
         Ok(Written::Committed(c, out)) => Ok((*c, out)),
@@ -294,6 +416,7 @@ pub fn backup_folder(
         (&w.0, Some(w.1.skipped.len() as u64))
     })?;
     crate::history::index_after_commit(catalog, repo);
+    record_vss(catalog, &snapshot_id, req.vss, &vss);
     tracing::info!(
         snapshot = %snapshot_id,
         files = out.files,
@@ -314,8 +437,165 @@ pub fn backup_folder(
             unchanged_files: out.unchanged,
             kept_previous: out.kept_previous,
             commit,
+            vss,
         },
     )))
+}
+
+/// Cria a cópia de sombra conforme o modo. `Auto` sem VSS possível segue
+/// sem ela (motivo no relatório); `Always` recusa.
+fn open_shadow(
+    folder: &Path,
+    mode: VssMode,
+) -> Result<(Option<ShadowCopy>, VssReport), EngineError> {
+    if mode == VssMode::Never {
+        return Ok((None, VssReport::default()));
+    }
+    match ShadowCopy::create(folder) {
+        Ok(sc) => {
+            tracing::info!("pasta lida de uma cópia de sombra (VSS)");
+            Ok((
+                Some(sc),
+                VssReport {
+                    used: true,
+                    ..VssReport::default()
+                },
+            ))
+        }
+        Err(e) if mode == VssMode::Always => Err(EngineError::Vss(e)),
+        Err(e) => {
+            tracing::warn!(code = e.code(), "cópia de sombra (VSS) não usada: {e}");
+            Ok((
+                None,
+                VssReport {
+                    used: false,
+                    not_used_code: Some(e.code()),
+                    not_used_reason: Some(e.to_string()),
+                    writer_problems: Vec::new(),
+                },
+            ))
+        }
+    }
+}
+
+/// Registra na auditoria do catálogo (sem mudar o esquema nem o formato do
+/// repositório) se o snapshot veio de uma cópia de sombra.
+fn record_vss(catalog: &Catalog, snapshot_id: &str, mode: VssMode, vss: &VssReport) {
+    if mode == VssMode::Never {
+        return;
+    }
+    let mut detail = format!("snapshot={snapshot_id}; ");
+    if vss.used {
+        detail.push_str("lido de cópia de sombra");
+        if !vss.writer_problems.is_empty() {
+            detail.push_str("; writers com falha: ");
+            detail.push_str(&vss.writer_problems.join(" | "));
+        }
+    } else {
+        detail.push_str("sem cópia de sombra: ");
+        detail.push_str(vss.not_used_code.unwrap_or("?"));
+    }
+    let detail: String = detail.chars().take(1000).collect();
+    if let Err(e) = catalog.record_audit("snapshot.vss", vss.used, Some(&detail)) {
+        tracing::warn!(code = e.code(), "uso do VSS não registrado na auditoria");
+    }
+}
+
+/// Como reconhecer a pasta do próprio repositório dentro da origem.
+struct RepoMatch {
+    /// Caminho real do repositório (itens lidos da pasta original).
+    live: Option<PathBuf>,
+    /// O repositório dentro da cópia de sombra (`None` sem cópia ou se ele
+    /// fica em outro volume e não pode aparecer lá).
+    shadow: Option<PathBuf>,
+}
+
+impl RepoMatch {
+    fn matches(&self, dir: &Path) -> bool {
+        // Os caminhos da cópia não têm nome de unidade (a resolução
+        // canônica falha); os dois saem da mesma raiz com a grafia real do
+        // disco. Comparação sem maiúsculas, como o NTFS.
+        if let Some(inside) = &self.shadow
+            && dir.as_os_str().to_string_lossy().to_lowercase()
+                == inside.as_os_str().to_string_lossy().to_lowercase()
+        {
+            return true;
+        }
+        self.live
+            .as_ref()
+            .is_some_and(|real| std::fs::canonicalize(dir).ok().as_ref() == Some(real))
+    }
+}
+
+/// A cópia ainda existe? Se o Windows a apagou no meio (falta de espaço),
+/// o que foi lido depois disso não vale (itens "sumidos"): nada é gravado.
+fn shadow_still_valid(shadow: Option<&ShadowCopy>) -> Result<(), EngineError> {
+    match shadow {
+        Some(sc) if !sc.still_exists() => Err(EngineError::Vss(VssError::Lost)),
+        _ => Ok(()),
+    }
+}
+
+/// Detalhe de um item que o Windows tirou da cópia de sombra.
+const EXCLUDED_FROM_SHADOW: &str =
+    "fora da cópia de sombra (o Windows exclui este arquivo das cópias); lido da pasta original";
+
+/// Lista pastas para o backup. Com cópia de sombra, junta à listagem da
+/// cópia os itens que só existem na pasta original: o Windows apaga da
+/// cópia os arquivos de `FilesNotToSnapshot` (ex.: `.ost` do Outlook) e os
+/// que os writers excluem. Sem isso eles sumiriam do backup sem registro.
+/// Esses itens são lidos da pasta original (se estiverem em uso, ficam
+/// como `inUse`, com o motivo).
+struct Lister {
+    read_root: PathBuf,
+    /// Pasta original, quando a leitura é pela cópia.
+    live_root: Option<PathBuf>,
+}
+
+impl Lister {
+    fn list(&self, dir: &Path, from_live: bool) -> std::io::Result<Vec<Child>> {
+        let mut children = list_dir(dir)?;
+        if from_live {
+            for c in &mut children {
+                c.from_live = true;
+            }
+            return Ok(children);
+        }
+        let Some(live_root) = &self.live_root else {
+            return Ok(children);
+        };
+        let Ok(rel) = dir.strip_prefix(&self.read_root) else {
+            return Ok(children);
+        };
+        let live_dir = if rel.as_os_str().is_empty() {
+            live_root.clone()
+        } else {
+            live_root.join(rel)
+        };
+        match list_dir(&live_dir) {
+            Ok(live) => Ok(merge_live(children, live)),
+            // A pasta original sumiu ou mudou depois da cópia: a listagem
+            // da cópia vale pelo instante dela.
+            Err(e) => {
+                tracing::info!(error = %e, "pasta original não listada para conferir a cópia de sombra");
+                Ok(children)
+            }
+        }
+    }
+}
+
+/// Itens da pasta original que não estão na cópia entram, marcados.
+fn merge_live(mut shadow: Vec<Child>, live: Vec<Child>) -> Vec<Child> {
+    let have: HashSet<Vec<u16>> = shadow.iter().map(|c| c.name.collision_key()).collect();
+    for mut c in live {
+        if !have.contains(&c.name.collision_key()) {
+            tracing::info!("item fora da cópia de sombra; lido da pasta original");
+            c.from_live = true;
+            shadow.push(c);
+        }
+    }
+    shadow.sort_by_key(|c| c.name.units());
+    shadow
 }
 
 fn check_identity(folder: &Path, expected: FileIdentity) -> Result<(), EngineError> {
@@ -327,8 +607,8 @@ fn check_identity(folder: &Path, expected: FileIdentity) -> Result<(), EngineErr
 }
 
 /// A pasta escolhida: existe, é pasta, não é link e não fica dentro do
-/// repositório. Devolve o conteúdo dela já listado.
-fn check_root(repo: &Repository, folder: &Path) -> Result<Vec<Child>, EngineError> {
+/// repositório.
+fn check_root(repo: &Repository, folder: &Path) -> Result<(), EngineError> {
     let meta = std::fs::symlink_metadata(folder).map_err(|e| source_err(folder, e.to_string()))?;
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         let tag = reparse_tag(folder).map_err(|e| source_err(folder, e.to_string()))?;
@@ -351,13 +631,15 @@ fn check_root(repo: &Repository, folder: &Path) -> Result<Vec<Child>, EngineErro
             "a pasta escolhida fica dentro do repositório de backup",
         ));
     }
-    list_dir(folder).map_err(|e| source_err(folder, e.to_string()))
+    Ok(())
 }
 
 struct Child {
     path: PathBuf,
     name: Name,
     meta: std::io::Result<Metadata>,
+    /// Lido da pasta original apesar da cópia de sombra (fora dela).
+    from_live: bool,
 }
 
 /// Lista uma pasta, ordenada por nome. Erro em qualquer item = erro da
@@ -371,6 +653,7 @@ fn list_dir(dir: &Path) -> std::io::Result<Vec<Child>> {
             name: Name::from_os(&e.file_name()),
             // Sem seguir links: dados da própria listagem.
             meta: e.metadata(),
+            from_live: false,
         });
     }
     out.sort_by_key(|c| c.name.units());
@@ -439,7 +722,10 @@ struct Frame {
 
 struct Walk<'w, 'r, 'm> {
     writer: &'w mut SnapshotWriter<'r>,
-    repo_real: Option<PathBuf>,
+    repo_match: RepoMatch,
+    lister: Lister,
+    /// O item em tratamento veio da pasta original (fora da cópia).
+    from_live: bool,
     base: Option<&'m BaseIndex<'m>>,
     dirty: &'m HashSet<Vec<Vec<u16>>>,
     stop: Option<&'m AtomicBool>,
@@ -568,6 +854,7 @@ impl Walk<'_, '_, '_> {
         rel: Vec<Name>,
         seen: &mut HashSet<Vec<u16>>,
     ) -> Result<Option<Frame>, EngineError> {
+        self.from_live = child.from_live;
         if let Err(r) = child.name.validate() {
             self.skip(rel, SkipReason::InvalidName, Some(r));
             return Ok(None);
@@ -630,12 +917,11 @@ impl Walk<'_, '_, '_> {
                 self.skip(rel, SkipReason::CloudOnly, None);
                 return Ok(None);
             }
-            if self.repo_real.is_some() && std::fs::canonicalize(&child.path).ok() == self.repo_real
-            {
+            if self.repo_match.matches(&child.path) {
                 self.skip(rel, SkipReason::Repository, None);
                 return Ok(None);
             }
-            let children = match list_dir(&child.path) {
+            let children = match self.lister.list(&child.path, child.from_live) {
                 Ok(c) => c,
                 Err(e) => {
                     let reason = reason_for(&e);
@@ -728,6 +1014,15 @@ impl Walk<'_, '_, '_> {
         reason: SkipReason,
         detail: String,
     ) -> Result<Option<Frame>, EngineError> {
+        let detail = if self.from_live {
+            if detail.is_empty() {
+                EXCLUDED_FROM_SHADOW.to_owned()
+            } else {
+                format!("{EXCLUDED_FROM_SHADOW}: {detail}")
+            }
+        } else {
+            detail
+        };
         if is_transient(reason)
             && let Some(b) = self.base_entry(key).cloned()
         {
@@ -840,6 +1135,76 @@ pub(crate) fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn child(name: &str, dir: &str) -> Child {
+        Child {
+            path: Path::new(dir).join(name),
+            name: Name::from_os(std::ffi::OsStr::new(name)),
+            meta: Err(std::io::Error::other("teste")),
+            from_live: false,
+        }
+    }
+
+    #[test]
+    fn items_missing_from_the_shadow_are_taken_from_the_original_folder() {
+        let shadow = vec![child("a.txt", "S"), child("Pasta", "S")];
+        let live = vec![
+            child("A.TXT", "L"), // mesmo item (sem maiúsculas): fica o da cópia
+            child("c.ost", "L"), // fora da cópia: entra, marcado
+            child("pasta", "L"),
+            child("b.txt", "L"),
+        ];
+        let merged = merge_live(shadow, live);
+        let got: Vec<(String, bool)> = merged
+            .iter()
+            .map(|c| (c.path.display().to_string(), c.from_live))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (r"S\Pasta".to_owned(), false),
+                (r"S\a.txt".to_owned(), false),
+                (r"L\b.txt".to_owned(), true),
+                (r"L\c.ost".to_owned(), true),
+            ]
+        );
+    }
+
+    /// O teste de ponta a ponta exigiria apagar a cópia no meio da leitura
+    /// (sem gancho no motor); aqui a conferência feita antes de gravar.
+    #[test]
+    fn a_shadow_copy_deleted_by_windows_invalidates_the_reading() {
+        use panda_fs_windows::vss::test_support::{admin_or_skip, delete_now, serial};
+        if !admin_or_skip("a_shadow_copy_deleted_by_windows_invalidates_the_reading") {
+            return;
+        }
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let sc = ShadowCopy::create(dir.path()).unwrap();
+        assert!(shadow_still_valid(None).is_ok());
+        assert!(shadow_still_valid(Some(&sc)).is_ok());
+        delete_now(&sc);
+        let err = shadow_still_valid(Some(&sc)).unwrap_err();
+        assert_eq!(err.code(), "vss.lost", "{err}");
+        assert!(err.to_string().contains("nada foi gravado"), "{err}");
+    }
+
+    #[test]
+    fn shadow_copy_helps_only_items_in_use_that_are_in_the_copy() {
+        let item = |reason, detail: Option<&str>| SkippedItem {
+            path: "x".into(),
+            key: Vec::new(),
+            reason,
+            reason_text: "",
+            detail: detail.map(str::to_owned),
+        };
+        assert!(item(SkipReason::InUse, None).vss_would_help());
+        assert!(item(SkipReason::ChangedDuringRead, Some("x")).vss_would_help());
+        assert!(!item(SkipReason::AccessDenied, None).vss_would_help());
+        assert!(!item(SkipReason::ReadError, None).vss_would_help());
+        let excluded = format!("{EXCLUDED_FROM_SHADOW}: em uso");
+        assert!(!item(SkipReason::InUse, Some(&excluded)).vss_would_help());
+    }
 
     #[test]
     fn change_detection_compares_size_time_and_bytes_read() {

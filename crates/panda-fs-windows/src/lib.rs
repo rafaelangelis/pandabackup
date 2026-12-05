@@ -8,6 +8,7 @@
 //! - [`identity`]: identidade de volume/pasta (detecta disco trocado).
 //! - [`watch`]: vigia de pasta (`ReadDirectoryChangesW`).
 //! - [`console`]: Ctrl+C vira pedido de parada ordenada.
+//! - [`vss`]: cópia de sombra do volume (arquivos em uso; exige administrador).
 
 #[cfg(not(windows))]
 compile_error!("PANDA BACKUP suporta somente Windows (ver CLAUDE.md, seção 3).");
@@ -21,6 +22,7 @@ pub mod identity;
 pub mod localtime;
 pub mod lock;
 pub mod reparse;
+pub mod vss;
 pub mod watch;
 mod wide;
 

@@ -51,6 +51,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Testes Rust
+        # O runner do GitHub roda como administrador: os testes de cópia de
+        # sombra (VSS, Fase 8) rodam de verdade e falham se não puderem.
+        env:
+          PANDA_REQUIRE_ADMIN_TESTS: "1"
         run: cargo test --workspace --locked
 
       - name: Tipos TypeScript gerados estão atualizados

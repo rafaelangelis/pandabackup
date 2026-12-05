@@ -70,7 +70,7 @@ commit.
   interface (Fase 12).
 - Metadados aplicados: datas de criação/modificação e atributos somente
   leitura, oculto e sistema. ACLs, dono, streams alternativos e hard
-  links: Fase 8.
+  links: fase própria (adiados na Fase 8, ADR-018).
 - O relatório lista os itens que não estavam no backup (com o motivo) e
   qualquer metadado que não pôde ser aplicado. A auditoria registra
   `restore.completed` / `restore.failed` com contagens, sem caminhos.
