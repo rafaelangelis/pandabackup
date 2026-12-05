@@ -3,8 +3,12 @@
 //! - **Rápida:** commit, manifest (hash + validação) e existência/tamanho de
 //!   cada objeto referenciado.
 //! - **Completa:** além disso, relê cada objeto, confere o hash do envelope
-//!   e recalcula o hash do conteúdo de cada arquivo a partir dos pedaços —
-//!   uma restauração completa sem gravar o resultado.
+//!   e o identificador (formato 2: recalcula o HMAC do pedaço) e recalcula
+//!   o hash do conteúdo de cada arquivo a partir dos pedaços — uma
+//!   restauração completa sem gravar o resultado.
+//!
+//! Também aqui a coleta de lixo **simulada** (Fase 6): só lista o que
+//! nenhum snapshot usa; nada é apagado (a coleta real é da Fase 10).
 
 use crate::envelope::{self, Id, Kind};
 use crate::format::{CommitRecord, Manifest};
@@ -66,7 +70,17 @@ pub struct SnapshotCheck {
 pub struct VerifyReport {
     pub level: VerifyLevel,
     pub repository_id: String,
+    /// Formato do repositório (1 ou 2).
+    pub format_version: u16,
     pub snapshots: Vec<SnapshotCheck>,
+    /// Soma do tamanho dos arquivos de todos os snapshots concluídos (cada
+    /// snapshot conta inteiro, mesmo repetindo o anterior).
+    pub logical_bytes: u64,
+    /// Objetos usados por algum snapshot e o tamanho do conteúdo deles
+    /// (sem o envelope).
+    pub referenced_objects: u64,
+    pub referenced_object_bytes: u64,
+    /// Todos os arquivos de objeto e o tamanho deles no disco (com envelope).
     pub stored_objects: u64,
     pub stored_object_bytes: u64,
     /// Objetos que nenhum snapshot referencia (de snapshots interrompidos).
@@ -222,7 +236,8 @@ impl Repository {
                         };
                         match envelope::open(Kind::Object, &bytes) {
                             Ok((payload, got))
-                                if got == id && payload.len() == seg.len as usize =>
+                                if payload.len() == seg.len as usize
+                                    && self.chunk_id(payload, got) == id =>
                             {
                                 hasher.update(payload);
                                 size += payload.len() as u64;
@@ -281,7 +296,11 @@ impl Repository {
         let mut report = VerifyReport {
             level,
             repository_id: self.id().to_owned(),
+            format_version: self.format_version(),
             snapshots: Vec::new(),
+            logical_bytes: 0,
+            referenced_objects: 0,
+            referenced_object_bytes: 0,
             stored_objects: 0,
             stored_object_bytes: 0,
             orphan_objects: 0,
@@ -308,47 +327,37 @@ impl Repository {
                 .problems
                 .push(Problem::new("header.unreadable", e.to_string())),
         }
+        if let Some(Err(e)) = self.recheck_key() {
+            report
+                .problems
+                .push(Problem::new("key.invalid", e.to_string()));
+        }
 
         let (names, unexpected) = self.commit_names()?;
         report.unexpected_files.extend(unexpected);
         let mut refs = HashSet::new();
         let mut mrefs = HashSet::new();
         for n in &names {
-            report
-                .snapshots
-                .push(self.check_snapshot(n, level, &mut refs, &mut mrefs));
+            let check = self.check_snapshot(n, level, &mut refs, &mut mrefs);
+            if check.state == SnapshotState::Committed
+                && let Some(c) = &check.commit
+            {
+                report.logical_bytes += c.logical_bytes;
+            }
+            report.snapshots.push(check);
         }
 
-        for dir in read_dir(&self.paths.objects)? {
-            let dname = dir.file_name().to_string_lossy().into_owned();
-            let is_dir = dir.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            let valid_dir = is_dir
-                && dname.len() == 2
-                && dname
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            if !valid_dir {
-                report
-                    .unexpected_files
-                    .push(format!("{OBJECTS_DIR}\\{dname}"));
-                continue;
-            }
-            for f in read_dir(&dir.path())? {
-                let fname = f.file_name().to_string_lossy().into_owned();
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                match Id::parse(&fname) {
-                    Some(id) if fname.starts_with(&dname) => {
-                        report.stored_objects += 1;
-                        report.stored_object_bytes += len;
-                        if !refs.contains(&id) {
-                            report.orphan_objects += 1;
-                            report.orphan_object_bytes += len;
-                        }
-                    }
-                    _ => report
-                        .unexpected_files
-                        .push(format!("{OBJECTS_DIR}\\{dname}\\{fname}")),
-                }
+        let scan = self.scan_objects()?;
+        report.unexpected_files.extend(scan.unexpected);
+        for (id, len) in scan.objects {
+            report.stored_objects += 1;
+            report.stored_object_bytes += len;
+            if refs.contains(&id) {
+                report.referenced_objects += 1;
+                report.referenced_object_bytes += len.saturating_sub(envelope::OVERHEAD);
+            } else {
+                report.orphan_objects += 1;
+                report.orphan_object_bytes += len;
             }
         }
         for n in list_names(&self.paths.manifests)? {
@@ -375,4 +384,133 @@ impl Repository {
         }
         Ok(report)
     }
+
+    /// Todos os arquivos de objeto (id, tamanho no disco) e nomes inesperados.
+    fn scan_objects(&self) -> Result<ObjectScan, RepoError> {
+        let mut scan = ObjectScan::default();
+        for dir in read_dir(&self.paths.objects)? {
+            let dname = dir.file_name().to_string_lossy().into_owned();
+            let is_dir = dir.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let valid_dir = is_dir
+                && dname.len() == 2
+                && dname
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if !valid_dir {
+                scan.unexpected.push(format!("{OBJECTS_DIR}\\{dname}"));
+                continue;
+            }
+            for f in read_dir(&dir.path())? {
+                let fname = f.file_name().to_string_lossy().into_owned();
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                match Id::parse(&fname) {
+                    Some(id) if fname.starts_with(&dname) => scan.objects.push((id, len)),
+                    _ => scan
+                        .unexpected
+                        .push(format!("{OBJECTS_DIR}\\{dname}\\{fname}")),
+                }
+            }
+        }
+        Ok(scan)
+    }
+
+    /// Coleta de lixo **simulada**: calcula o que os snapshots usam e lista
+    /// os objetos e manifests que nenhum usa. **Nada é apagado.** Se algum
+    /// snapshot não pôde ser lido por inteiro (commit ou manifest), ou se há
+    /// operação interrompida sem resolução, não se sabe o que ele usa: a
+    /// lista não é feita e o motivo vai em `blocked`.
+    pub fn gc_simulate(&self) -> Result<GcPlan, RepoError> {
+        let mut plan = GcPlan::default();
+        let (names, unexpected) = self.commit_names()?;
+        for u in unexpected {
+            plan.blocked.push(format!("arquivo inesperado em {u}"));
+        }
+        let mut refs = HashSet::new();
+        let mut mrefs = HashSet::new();
+        for n in &names {
+            let check = self.check_snapshot(n, VerifyLevel::Quick, &mut refs, &mut mrefs);
+            plan.snapshots += 1;
+            let unreadable = check
+                .problems
+                .iter()
+                .any(|p| p.code.starts_with("commit.") || p.code.starts_with("manifest."));
+            if unreadable {
+                plan.blocked.push(format!(
+                    "snapshot {n} não pôde ser lido por inteiro; não se sabe o que ele usa"
+                ));
+            }
+        }
+        let journals = list_names(&self.paths.journal)?;
+        if !journals.is_empty() {
+            plan.blocked.push(format!(
+                "{} operação(ões) interrompida(s) sem resolução",
+                journals.len()
+            ));
+        }
+        let scan = self.scan_objects()?;
+        plan.unexpected_files = scan.unexpected;
+        let manifests: Vec<Id> = list_names(&self.paths.manifests)?
+            .iter()
+            .filter_map(|n| Id::parse(n))
+            .collect();
+        if !plan.blocked.is_empty() {
+            return Ok(plan);
+        }
+        for (id, len) in scan.objects {
+            if refs.contains(&id) {
+                plan.referenced_objects += 1;
+                plan.referenced_object_bytes += len;
+            } else {
+                plan.orphan_object_bytes += len;
+                plan.orphan_objects.push(GcItem {
+                    id: id.to_hex(),
+                    bytes: len,
+                });
+            }
+        }
+        for id in manifests {
+            if !mrefs.contains(&id) {
+                let bytes = std::fs::metadata(self.paths.manifest(id)).map_or(0, |m| m.len());
+                plan.orphan_manifests.push(GcItem {
+                    id: id.to_hex(),
+                    bytes,
+                });
+            }
+        }
+        plan.orphan_objects.sort_by(|a, b| a.id.cmp(&b.id));
+        plan.orphan_manifests.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(plan)
+    }
+}
+
+#[derive(Debug, Default)]
+struct ObjectScan {
+    objects: Vec<(Id, u64)>,
+    unexpected: Vec<String>,
+}
+
+/// Um arquivo que a coleta de lixo removeria (tamanho no disco).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GcItem {
+    pub id: String,
+    pub bytes: u64,
+}
+
+/// Resultado da coleta de lixo simulada. Nada foi apagado.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GcPlan {
+    /// Snapshots (registros de commit) considerados.
+    pub snapshots: u64,
+    /// Motivos para não listar nada (lista vazia = cálculo completo).
+    pub blocked: Vec<String>,
+    pub referenced_objects: u64,
+    pub referenced_object_bytes: u64,
+    /// Objetos e manifests sem uso, com o tamanho no disco.
+    pub orphan_objects: Vec<GcItem>,
+    pub orphan_object_bytes: u64,
+    pub orphan_manifests: Vec<GcItem>,
+    /// Arquivos com nome inesperado: nunca seriam removidos pela coleta.
+    pub unexpected_files: Vec<String>,
 }

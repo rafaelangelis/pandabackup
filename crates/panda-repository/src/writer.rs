@@ -6,7 +6,7 @@ use crate::format::{
     self, CommitRecord, Entry, EntryKind, JournalRecord, Manifest, Name, Segment, SkipReason,
     Skipped, Times,
 };
-use crate::{Published, RepoError, Repository, StagePoints, now_utc, read_file, to_json};
+use crate::{Chunker, Published, RepoError, Repository, StagePoints, now_utc, read_file, to_json};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -49,11 +49,38 @@ pub struct SnapshotWriter<'r> {
     /// Objetos gravados ou conferidos por este snapshot (inclusive de
     /// arquivos descartados depois da leitura).
     objects: HashSet<Id>,
-    new_objects: u64,
-    reused_objects: u64,
-    /// Arquivos trazidos de um snapshot anterior sem reler a origem.
-    carried_entries: u64,
+    tally: Tally,
+    started: std::time::Instant,
+    /// Formato 2: divisor de pedaços (cópia do do repositório).
+    chunker: Option<Chunker>,
     buf: Vec<u8>,
+}
+
+/// Contagens medidas durante a gravação (nunca estimadas).
+#[derive(Debug, Default, Clone, Copy)]
+struct Tally {
+    bytes_read: u64,
+    new_objects: u64,
+    new_object_bytes: u64,
+    reused_objects: u64,
+    reused_object_bytes: u64,
+    carried_entries: u64,
+}
+
+impl Tally {
+    /// Conta um pedaço uma vez por snapshot (repetido no mesmo snapshot não
+    /// soma de novo).
+    fn chunk(&mut self, objects: &mut HashSet<Id>, id: Id, is_new: bool, len: u32) {
+        if objects.insert(id) {
+            if is_new {
+                self.new_objects += 1;
+                self.new_object_bytes += u64::from(len);
+            } else {
+                self.reused_objects += 1;
+                self.reused_object_bytes += u64::from(len);
+            }
+        }
+    }
 }
 
 /// Conteúdo de um arquivo já gravado no repositório, ainda **fora** do
@@ -80,14 +107,22 @@ pub struct AddedEntry {
 #[serde(rename_all = "camelCase")]
 pub struct CommitOutcome {
     pub commit: CommitRecord,
-    /// Objetos gravados agora.
+    /// Bytes lidos da origem neste snapshot (inclusive de arquivos
+    /// descartados depois da leitura; arquivos trazidos sem reler não contam).
+    pub bytes_read: u64,
+    /// Objetos gravados agora e o tamanho do conteúdo deles.
     pub new_objects: u64,
-    /// Objetos que já existiam com o mesmo conteúdo (verificados antes de
-    /// serem reaproveitados).
+    pub new_object_bytes: u64,
+    /// Objetos que já existiam e foram usados por este snapshot: relidos e
+    /// comparados byte a byte, ou (arquivos trazidos) conferidos por
+    /// existência. Cada objeto conta uma vez por snapshot.
     pub reused_objects: u64,
+    pub reused_object_bytes: u64,
     /// Arquivos trazidos de um snapshot anterior (sem reler a origem;
     /// objetos conferidos por existência).
     pub carried_entries: u64,
+    /// Do início do snapshot até o commit concluído (milissegundos).
+    pub duration_ms: u64,
     /// `false` se o journal não pôde ser removido (o snapshot está
     /// concluído; a próxima abertura limpa o journal).
     pub journal_cleared: bool,
@@ -115,6 +150,7 @@ impl Repository {
             return Err(RepoError::SnapshotExists(snapshot_id.into()));
         }
         let started_at = now_utc();
+        let chunker = self.chunker().cloned();
         let journal = JournalRecord {
             format_version: envelope::FORMAT_VERSION,
             repository_id: self.id().to_owned(),
@@ -138,18 +174,20 @@ impl Repository {
             source_label: None,
             source_identity: None,
             objects: HashSet::new(),
-            new_objects: 0,
-            reused_objects: 0,
-            carried_entries: 0,
+            tally: Tally::default(),
+            started: std::time::Instant::now(),
+            chunker,
             buf: Vec::new(),
         })
     }
 
     /// Grava um pedaço como objeto imutável e devolve seu identificador e
-    /// se ele é novo. Objeto já existente é verificado antes de ser
-    /// reaproveitado; corrompido → erro, nunca sobrescrito.
+    /// se ele é novo. Objeto já existente só é reaproveitado depois de
+    /// relido e comparado byte a byte com o pedaço; diferente ou corrompido
+    /// → erro, nunca sobrescrito.
     fn put_object(&mut self, payload: &[u8]) -> Result<(Id, bool), RepoError> {
-        let (bytes, id) = envelope::seal(Kind::Object, payload);
+        let (bytes, envelope_id) = envelope::seal(Kind::Object, payload);
+        let id = self.chunk_id(payload, envelope_id);
         let dest = self.paths.object(id);
         if let Some(dir) = dest.parent() {
             match std::fs::create_dir(dir) {
@@ -161,7 +199,7 @@ impl Repository {
         }
         let limit = bytes.len() as u64;
         if dest.exists() {
-            check_object(&dest, id, limit)?;
+            check_object(&dest, id, payload, limit)?;
             return Ok((id, false));
         }
         match self.publish_new(&dest, &bytes, OBJECT_POINTS)? {
@@ -170,22 +208,30 @@ impl Repository {
                 // que foi gravado antes de qualquer referência a ele.
                 let back = read_file(&dest, limit, "objeto")?;
                 match envelope::open(Kind::Object, &back) {
-                    Ok((_, got)) if got == id => Ok((id, true)),
+                    Ok((got, _)) if got == payload => Ok((id, true)),
                     _ => Err(RepoError::VerifyAfterWrite("objeto")),
                 }
             }
             Published::AlreadyExisted => {
-                check_object(&dest, id, limit)?;
+                check_object(&dest, id, payload, limit)?;
                 Ok((id, false))
             }
         }
     }
 }
 
-fn check_object(path: &std::path::Path, id: Id, limit: u64) -> Result<(), RepoError> {
+/// Objeto existente com o mesmo nome: precisa ter envelope íntegro e
+/// exatamente o mesmo conteúdo (isso também cobre colisão de
+/// identificador, por menos provável que seja).
+fn check_object(
+    path: &std::path::Path,
+    id: Id,
+    payload: &[u8],
+    limit: u64,
+) -> Result<(), RepoError> {
     let existing = read_file(path, limit, "objeto")?;
     match envelope::open(Kind::Object, &existing) {
-        Ok((_, got)) if got == id => Ok(()),
+        Ok((got, _)) if got == payload => Ok(()),
         _ => Err(RepoError::ObjectCorrupt(id.to_hex())),
     }
 }
@@ -313,8 +359,11 @@ impl SnapshotWriter<'_> {
         reader: &mut dyn Read,
     ) -> Result<Result<CapturedFile, std::io::Error>, RepoError> {
         self.check_new_path(&path)?;
+        if self.chunker.is_some() {
+            return self.capture_cdc(path, reader);
+        }
         let display = format::display_path(&path);
-        let seg_size = self.repo.segment_size() as usize;
+        let seg_size = self.repo.segment_rule().max() as usize;
         if self.buf.len() != seg_size {
             self.buf = vec![0u8; seg_size];
         }
@@ -332,22 +381,63 @@ impl SnapshotWriter<'_> {
             let chunk = &self.buf[..n];
             hasher.update(chunk);
             size += n as u64;
+            self.tally.bytes_read += n as u64;
+            let len = u32::try_from(n).map_err(|_| RepoError::InvalidEntryPath(display.clone()))?;
             let (id, is_new) = self.repo.put_object(chunk)?;
-            if self.objects.insert(id) {
-                if is_new {
-                    self.new_objects += 1;
-                } else {
-                    self.reused_objects += 1;
-                }
-            }
+            self.tally.chunk(&mut self.objects, id, is_new, len);
             segments.push(Segment {
                 object_id: id.to_hex(),
-                len: u32::try_from(n).map_err(|_| RepoError::InvalidEntryPath(display.clone()))?,
+                len,
             });
             if n < seg_size {
                 break;
             }
         }
+        Ok(Ok(CapturedFile {
+            path,
+            size,
+            content_hash: hasher.finalize().to_hex().to_string(),
+            segments,
+        }))
+    }
+
+    /// Formato 2: pedaços definidos pelo conteúdo (FastCDC), um por vez na
+    /// memória (buffer do tamanho máximo do pedaço).
+    fn capture_cdc(
+        &mut self,
+        path: Vec<Name>,
+        reader: &mut dyn Read,
+    ) -> Result<Result<CapturedFile, std::io::Error>, RepoError> {
+        let Self {
+            repo,
+            objects,
+            tally,
+            chunker,
+            buf,
+            ..
+        } = self;
+        let Some(chunker) = chunker.as_ref() else {
+            return Err(RepoError::InvalidEntryPath("divisor ausente".into()));
+        };
+        let mut hasher = blake3::Hasher::new();
+        let mut segments = Vec::new();
+        let read = chunker.split::<RepoError>(reader, buf, |chunk| {
+            hasher.update(chunk);
+            tally.bytes_read += chunk.len() as u64;
+            let len = u32::try_from(chunk.len())
+                .map_err(|_| RepoError::InvalidEntryPath("pedaço grande demais".into()))?;
+            let (id, is_new) = repo.put_object(chunk)?;
+            tally.chunk(objects, id, is_new, len);
+            segments.push(Segment {
+                object_id: id.to_hex(),
+                len,
+            });
+            Ok(())
+        })?;
+        let size = match read {
+            Ok(n) => n,
+            Err(e) => return Ok(Err(e)),
+        };
         Ok(Ok(CapturedFile {
             path,
             size,
@@ -415,14 +505,12 @@ impl SnapshotWriter<'_> {
             if !self.repo.paths.object(id).is_file() {
                 return Err(RepoError::ObjectMissing(id.to_hex()));
             }
-            ids.push(id);
+            ids.push((id, s.len));
         }
-        for id in ids {
-            if self.objects.insert(id) {
-                self.reused_objects += 1;
-            }
+        for (id, len) in ids {
+            self.tally.chunk(&mut self.objects, id, false, len);
         }
-        self.carried_entries += 1;
+        self.tally.carried_entries += 1;
         let added = AddedEntry {
             path: entry.display_path(),
             size: entry.size,
@@ -473,7 +561,7 @@ impl SnapshotWriter<'_> {
             entries: self.entries,
             skipped: self.skipped,
         };
-        manifest.validate(repo.id(), &self.snapshot_id, repo.segment_size())?;
+        manifest.validate(repo.id(), &self.snapshot_id, repo.segment_rule())?;
         let json = to_json(&manifest, "manifest")?;
         if json.len() as u64 + envelope::OVERHEAD > format::MAX_MANIFEST_BYTES {
             return Err(RepoError::ManifestTooLarge);
@@ -532,18 +620,26 @@ impl SnapshotWriter<'_> {
             }
         };
         repo.faults.hit(FaultPoint::JournalCleared)?;
+        let t = self.tally;
         tracing::info!(
             snapshot = %commit.snapshot_id,
             entries = commit.entry_count,
-            new_objects = self.new_objects,
-            reused_objects = self.reused_objects,
+            bytes_read = t.bytes_read,
+            new_objects = t.new_objects,
+            new_object_bytes = t.new_object_bytes,
+            reused_objects = t.reused_objects,
+            reused_object_bytes = t.reused_object_bytes,
             "snapshot concluído"
         );
         Ok(CommitOutcome {
             commit,
-            new_objects: self.new_objects,
-            reused_objects: self.reused_objects,
-            carried_entries: self.carried_entries,
+            bytes_read: t.bytes_read,
+            new_objects: t.new_objects,
+            new_object_bytes: t.new_object_bytes,
+            reused_objects: t.reused_objects,
+            reused_object_bytes: t.reused_object_bytes,
+            carried_entries: t.carried_entries,
+            duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             journal_cleared,
         })
     }

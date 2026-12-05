@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 5;
-const NEXT: u32 = 6;
+const LATEST: u32 = 6;
+const NEXT: u32 = 7;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -493,6 +493,10 @@ fn published_migration_checksums_are_frozen() {
             5,
             "05e235ea51c8078cbc0238d4d86d078ca6641c720ae120507c04e5085831e06e",
         ),
+        (
+            6,
+            "d183eae7442501b6a58277858d8f492ee67f70789cb1b2384a5349853923531d",
+        ),
     ];
     for (version, expected) in frozen {
         let m = MIGRATIONS.iter().find(|m| m.version == *version).unwrap();
@@ -544,11 +548,11 @@ fn v1_catalog_migrates_to_latest_with_backup_and_keeps_data() {
     let id = cat.info().catalog_id.clone();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![2, 3, 4, 5]);
+    assert_eq!(rep.migrations_applied, vec![2, 3, 4, 5, 6]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v1-pre-v5-")
+            .starts_with("catalog-v1-pre-v6-")
     );
     assert_eq!(cat.info().catalog_id, id);
     assert!(audit_kinds(&cat).contains(&"teste.antes".to_owned()));
@@ -574,11 +578,11 @@ fn v2_catalog_migrates_to_latest_keeping_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![3, 4, 5]);
+    assert_eq!(rep.migrations_applied, vec![3, 4, 5, 6]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v2-pre-v5-")
+            .starts_with("catalog-v2-pre-v6-")
     );
     let got = cat.snapshot(a).unwrap().unwrap();
     assert_eq!(got.status, SnapshotStatus::Committed);
@@ -705,11 +709,11 @@ fn v3_catalog_migrates_to_latest_keeping_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![4, 5]);
+    assert_eq!(rep.migrations_applied, vec![4, 5, 6]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v3-pre-v5-")
+            .starts_with("catalog-v3-pre-v6-")
     );
     assert_eq!(
         cat.snapshot(a).unwrap().unwrap(),
@@ -871,7 +875,7 @@ fn cycle_records_base_snapshot_gaps_and_removal() {
 }
 
 #[test]
-fn v4_catalog_migrates_to_v5_with_an_empty_history() {
+fn v4_catalog_migrates_to_latest_with_an_empty_history() {
     let (_d, paths) = fresh();
     let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..4]).unwrap();
     cat.upsert_repository(REPO, "x", 1, "t").unwrap();
@@ -880,11 +884,11 @@ fn v4_catalog_migrates_to_v5_with_an_empty_history() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![5]);
+    assert_eq!(rep.migrations_applied, vec![5, 6]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v4-pre-v5-")
+            .starts_with("catalog-v4-pre-v6-")
     );
     assert_eq!(
         cat.snapshot(a).unwrap().unwrap(),
@@ -1101,4 +1105,103 @@ fn history_rows_are_checked_by_the_schema() {
             .is_empty()
     );
     assert_eq!(cat.history_snapshots(REPO).unwrap()[0].state, None);
+}
+
+#[test]
+fn v5_catalog_migrates_to_v6_keeping_history_and_empty_chunk_index() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..5]).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let a = "22222222-2222-4222-8222-222222222222";
+    cat.put_snapshots(&[snap(a, SnapshotStatus::Committed)])
+        .unwrap();
+    cat.record_snapshot_history(
+        &HistoryRecord {
+            snapshot_id: a,
+            line: "linha",
+            previous: None,
+            source_identity: None,
+            source_label: Some("pasta"),
+        },
+        &[change("a.txt", ChangeKind::Added)],
+    )
+    .unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![6]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v5-pre-v6-")
+    );
+    // O índice de versões fica; o de pedaços começa vazio, por indexar.
+    assert_eq!(cat.history_lines(REPO).unwrap().len(), 1);
+    let s = cat.chunk_summary(REPO).unwrap();
+    assert_eq!(
+        (s.chunks, s.pending_snapshots, s.indexed_snapshots),
+        (0, 1, 0)
+    );
+    assert_eq!(cat.snapshot_metrics(a).unwrap(), None);
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn chunk_index_and_metrics_roundtrip() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 2, "t").unwrap();
+    let a = "22222222-2222-4222-8222-222222222222";
+    let b = "33333333-3333-4333-8333-333333333333";
+    cat.put_snapshots(&[
+        snap(a, SnapshotStatus::Committed),
+        snap(b, SnapshotStatus::Degraded),
+    ])
+    .unwrap();
+    let id = |c: char| c.to_string().repeat(64);
+    cat.record_snapshot_chunks(REPO, a, &[(id('a'), 10), (id('b'), 20)])
+        .unwrap();
+    // Pedaço já conhecido não muda de "primeiro snapshot".
+    cat.record_snapshot_chunks(REPO, b, &[(id('b'), 20), (id('c'), 5)])
+        .unwrap();
+    let rows = cat.chunk_rows(REPO).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].first_snapshot_id, a);
+    assert_eq!(rows[2].first_snapshot_id, b);
+    let s = cat.chunk_summary(REPO).unwrap();
+    assert_eq!((s.chunks, s.chunk_bytes, s.indexed_snapshots), (3, 35, 2));
+    // Identificador com tamanho errado e tamanho zero são recusados.
+    assert!(
+        cat.record_snapshot_chunks(REPO, a, &[("x".into(), 1)])
+            .is_err()
+    );
+    assert!(
+        cat.record_snapshot_chunks(REPO, a, &[(id('d'), 0)])
+            .is_err()
+    );
+    assert_eq!(cat.chunk_rows(REPO).unwrap().len(), 3, "transação desfeita");
+
+    cat.mark_chunks_unreadable(b).unwrap();
+    assert_eq!(cat.chunk_summary(REPO).unwrap().unreadable_snapshots, 1);
+    cat.clear_chunk_index(REPO).unwrap();
+    let s = cat.chunk_summary(REPO).unwrap();
+    assert_eq!((s.chunks, s.pending_snapshots), (0, 2));
+
+    let m = SnapshotMetrics {
+        bytes_read: 100,
+        new_objects: 2,
+        new_object_bytes: 60,
+        reused_objects: 1,
+        reused_object_bytes: 40,
+        carried_entries: 3,
+        duration_ms: 7,
+    };
+    cat.record_snapshot_metrics(a, &m).unwrap();
+    assert_eq!(cat.snapshot_metrics(a).unwrap(), Some(m));
+    assert!(cat.record_snapshot_metrics(a, &m).is_err(), "uma vez só");
+    assert!(
+        cat.record_snapshot_metrics("44444444-4444-4444-8444-444444444444", &m)
+            .is_err(),
+        "snapshot precisa existir"
+    );
+    assert!(cat.verify().unwrap().is_ok());
 }

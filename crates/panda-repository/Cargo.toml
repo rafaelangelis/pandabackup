@@ -15,13 +15,18 @@ fault-injection = []
 
 [dependencies]
 blake3.workspace = true
+fastcdc.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
 panda-fs-windows.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -115,7 +115,7 @@ O SQL acima é ilustrativo, não esquema final. Definir tratamento de
 `INTEGER` para tamanhos grandes, criptografia de campos, normalização e
 índices antes de congelar o esquema.
 
-## 8. Implementação atual (Fases 1–5)
+## 8. Implementação atual (Fases 1–6)
 
 Fundação (Fase 1), repositórios/snapshots (Fase 2, migração 0002) e
 origem dos snapshots (Fase 3, migração 0003).
@@ -313,3 +313,40 @@ a partir dos manifests do repositório (o teste
   (`catalog-v4-pre-v5-….db`); colunas novas nulas e `file_changes` vazia;
   a primeira abertura de cada repositório preenche o índice. Checksum
   congelado no teste `published_migration_checksums_are_frozen`.
+
+### 8.10 Esquema v6 (`0006_chunks.sql`, Fase 6)
+
+- `snapshot_metrics` (`STRICT`, uma linha por snapshot, FK → snapshot):
+  medidas **reais** da gravação, feitas no momento do backup —
+  `bytes_read` (lidos da origem; arquivos trazidos sem reler não contam),
+  `new_objects`/`new_object_bytes` (objetos gravados agora e o tamanho do
+  conteúdo deles), `reused_objects`/`reused_object_bytes` (objetos que
+  já existiam e foram usados; cada objeto conta uma vez por snapshot),
+  `carried_entries`, `duration_ms` (do início do snapshot ao commit) e
+  `recorded_at`. Gravada junto com o snapshot `committed`; falha aqui é
+  `engine.catalog_after_commit` (o backup está seguro; o catálogo avisa).
+  **Não é refeita** a partir do repositório: snapshots descobertos
+  depois (catálogo refeito) aparecem como "não medido". Nenhuma
+  porcentagem de economia é calculada ou guardada.
+- `chunk_index` (`STRICT, WITHOUT ROWID`, chave `repository_id` +
+  `object_id`): pedaços (objetos) citados pelos manifests de cada
+  repositório, com `len` e `first_snapshot_id` (primeiro snapshot, em
+  ordem de commit, que citou o pedaço). **É derivado**: refeito a partir
+  dos manifests; o teste
+  `chunk_index_is_rebuilt_identically_and_measures_are_recorded` confere
+  que apagar e refazer, inclusive num catálogo novo, dá o mesmo
+  resultado. **Nunca** é usado para concluir que um objeto existe: quem
+  grava confere o repositório (teste
+  `a_stale_index_never_makes_a_missing_object_count_as_present`).
+- `snapshots.chunks_state`: nulo = ainda não indexado; `indexed`;
+  `unreadable` (manifest ilegível; fora do índice).
+- Quando indexa: logo depois de cada commit (falha só gera aviso) e ao
+  abrir o repositório (completa o que faltar; teste de queda real em
+  todos os pontos). Snapshot mais antigo que o último indexado → índice do
+  repositório refeito do zero, na ordem certa
+  (`a_snapshot_older_than_the_chunk_index_triggers_a_full_rebuild`).
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v5-pre-v6-….db`); tabelas novas vazias e `chunks_state` nulo;
+  a primeira abertura de cada repositório preenche o índice. O índice de
+  versões (0005) fica como está. Checksum congelado no teste
+  `published_migration_checksums_are_frozen`.

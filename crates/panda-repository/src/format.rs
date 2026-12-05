@@ -17,6 +17,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const FORMAT_NAME: &str = "panda-backup-repository";
+/// Formato 1 (Fases 2–5): pedaços fixos de 8 MiB, id = BLAKE3 do envelope.
+pub const REPO_FORMAT_V1: u16 = 1;
+/// Formato 2 (Fase 6): pedaços por conteúdo (FastCDC 2020), id =
+/// HMAC-SHA-256 do pedaço com a chave do repositório.
+pub const REPO_FORMAT_V2: u16 = 2;
+/// Formato gravado por `init` (repositórios novos).
+pub const REPO_FORMAT_LATEST: u16 = REPO_FORMAT_V2;
+/// Parâmetros padrão do formato 2 (escolhidos pela prova de conceito da
+/// Fase 6; REPOSITORY_FORMAT.md §11).
+pub const DEFAULT_CHUNK_MIN: u32 = 256 * 1024;
+pub const DEFAULT_CHUNK_AVG: u32 = 1024 * 1024;
+pub const DEFAULT_CHUNK_MAX: u32 = 4 * 1024 * 1024;
+const CDC_ALGORITHM: &str = "fastcdc-2020";
+const CDC_SEED: &str = "hmac-sha256-of-index-key";
+const OBJECT_ID_V2: &str = "hmac-sha256-of-chunk";
+const KEY_PROTECTION_NONE: &str = "none";
 pub const STABILITY_EXPERIMENTAL: &str = "experimental-unencrypted";
 /// Tamanho dos pedaços de conteúdo (segmentação fixa, sem CDC).
 pub const SEGMENT_SIZE: u32 = 8 * 1024 * 1024;
@@ -96,6 +112,74 @@ pub struct Algorithms {
     pub segment_size: u32,
     pub codec: String,
     pub crypto: String,
+    /// Formato 2: divisão por conteúdo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunking: Option<Chunking>,
+    /// Formato 2: chave do identificador de pedaço.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_key: Option<IndexKeyInfo>,
+}
+
+/// Divisão por conteúdo (formato 2). Fixa por repositório.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Chunking {
+    /// `fastcdc-2020` (crate `fastcdc` 5.0.0, normalização nível 1).
+    pub algorithm: String,
+    pub normalization: u8,
+    pub min_size: u32,
+    pub avg_size: u32,
+    pub max_size: u32,
+    /// Origem da semente da tabela GEAR (`hmac-sha256-of-index-key`).
+    pub gear_seed: String,
+}
+
+/// Chave do identificador de pedaço (formato 2). A chave fica no arquivo
+/// [`crate::KEY_FILE`]; aqui só um valor de conferência.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct IndexKeyInfo {
+    /// HMAC-SHA-256(chave, domínio de conferência), 64 hex. Não revela a
+    /// chave; recusa um arquivo de chave de outro repositório.
+    pub check: String,
+    /// `none` na Fase 6 (chave em texto claro dentro do repositório); a
+    /// Fase 7 a protege com a senha.
+    pub protection: String,
+}
+
+/// Regra de tamanho dos pedaços de um arquivo, conforme o formato.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentRule {
+    /// Formato 1: todos com o tamanho fixo, menos o último (1..=tamanho).
+    Fixed(u32),
+    /// Formato 2: todos entre mínimo e máximo, menos o último (1..=máximo).
+    Cdc { min: u32, max: u32 },
+}
+
+impl SegmentRule {
+    /// Maior pedaço aceito.
+    pub fn max(self) -> u32 {
+        match self {
+            Self::Fixed(n) => n,
+            Self::Cdc { max, .. } => max,
+        }
+    }
+
+    fn check(self, i: usize, count: usize, len: u32) -> Result<(), String> {
+        if len == 0 || len > self.max() {
+            return Err("tamanho de pedaço inválido".into());
+        }
+        let last = i + 1 == count;
+        match self {
+            Self::Fixed(n) if !last && len != n => {
+                Err("pedaço intermediário menor que o tamanho fixo".into())
+            }
+            Self::Cdc { min, .. } if !last && len < min => {
+                Err("pedaço intermediário menor que o mínimo".into())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Algorithms {
@@ -108,7 +192,54 @@ impl Algorithms {
             segment_size: SEGMENT_SIZE,
             codec: "none".into(),
             crypto: "none".into(),
+            chunking: None,
+            index_key: None,
         }
+    }
+
+    /// Formato 2 com os tamanhos e o valor de conferência da chave dados.
+    pub fn v2(min: u32, avg: u32, max: u32, key_check: String) -> Self {
+        Self {
+            envelope_hash: "blake3-256".into(),
+            object_id: OBJECT_ID_V2.into(),
+            content_hash: "blake3-256".into(),
+            segmentation: CDC_ALGORITHM.into(),
+            segment_size: max,
+            codec: "none".into(),
+            crypto: "none".into(),
+            chunking: Some(Chunking {
+                algorithm: CDC_ALGORITHM.into(),
+                normalization: 1,
+                min_size: min,
+                avg_size: avg,
+                max_size: max,
+                gear_seed: CDC_SEED.into(),
+            }),
+            index_key: Some(IndexKeyInfo {
+                check: key_check,
+                protection: KEY_PROTECTION_NONE.into(),
+            }),
+        }
+    }
+
+    /// Regra dos pedaços (algoritmos já validados).
+    pub fn segment_rule(&self) -> SegmentRule {
+        match &self.chunking {
+            None => SegmentRule::Fixed(self.segment_size),
+            Some(c) => SegmentRule::Cdc {
+                min: c.min_size,
+                max: c.max_size,
+            },
+        }
+    }
+
+    /// Tamanhos da divisão por conteúdo (formato 2).
+    pub fn chunk_params(&self) -> Option<crate::chunker::ChunkParams> {
+        self.chunking.as_ref().map(|c| crate::chunker::ChunkParams {
+            min: c.min_size,
+            avg: c.avg_size,
+            max: c.max_size,
+        })
     }
 }
 
@@ -131,7 +262,7 @@ impl RepoHeader {
         if self.format != FORMAT_NAME {
             return Err(invalid(R, "não é um repositório do PANDA BACKUP"));
         }
-        if self.format_version != crate::envelope::FORMAT_VERSION {
+        if self.format_version != REPO_FORMAT_V1 && self.format_version != REPO_FORMAT_V2 {
             return Err(invalid(
                 R,
                 format!("versão de formato {} não suportada", self.format_version),
@@ -143,7 +274,22 @@ impl RepoHeader {
         if self.stability != STABILITY_EXPERIMENTAL {
             return Err(invalid(R, "estabilidade desconhecida"));
         }
-        if self.algorithms != Algorithms::v1() {
+        let a = &self.algorithms;
+        let ok = if self.format_version == REPO_FORMAT_V1 {
+            *a == Algorithms::v1()
+        } else {
+            match (&a.chunking, &a.index_key, a.chunk_params()) {
+                (Some(c), Some(k), Some(p)) => {
+                    p.validate()
+                        .map_err(|r| invalid(R, format!("divisão em pedaços: {r}")))?;
+                    *a == Algorithms::v2(p.min, p.avg, p.max, k.check.clone())
+                        && c.max_size == a.segment_size
+                        && is_lower_hex(&k.check, 64)
+                }
+                _ => false,
+            }
+        };
+        if !ok {
             return Err(invalid(R, "algoritmos não suportados por esta versão"));
         }
         Ok(())
@@ -454,7 +600,7 @@ impl Entry {
         self.segments.iter().map(|s| Id::parse(&s.object_id))
     }
 
-    fn validate(&self, segment_size: u32, version: u16) -> Result<(), String> {
+    fn validate(&self, rule: SegmentRule, version: u16) -> Result<(), String> {
         if self.path.is_empty() || self.path.len() > MAX_PATH_DEPTH {
             return Err("caminho vazio ou profundo demais".into());
         }
@@ -492,12 +638,7 @@ impl Entry {
             if Id::parse(&s.object_id).is_none() {
                 return Err("identificador de objeto inválido".into());
             }
-            if s.len == 0 || s.len > segment_size {
-                return Err("tamanho de pedaço inválido".into());
-            }
-            if i + 1 < count && s.len != segment_size {
-                return Err("pedaço intermediário menor que o tamanho fixo".into());
-            }
+            rule.check(i, count, s.len)?;
             total = total
                 .checked_add(u64::from(s.len))
                 .ok_or("soma dos pedaços estoura")?;
@@ -540,7 +681,7 @@ impl Manifest {
         &self,
         repository_id: &str,
         snapshot_id: &str,
-        segment_size: u32,
+        rule: SegmentRule,
     ) -> Result<(), InvalidRecord> {
         const R: &str = "manifest";
         let v = self.format_version;
@@ -583,7 +724,7 @@ impl Manifest {
         // Caminho (sem maiúsculas) → é pasta?
         let mut seen: HashMap<Vec<Vec<u16>>, bool> = HashMap::new();
         for (i, e) in self.entries.iter().enumerate() {
-            e.validate(segment_size, v)
+            e.validate(rule, v)
                 .map_err(|r| invalid(R, format!("entrada {i}: {r}")))?;
             let key = path_key(&e.path);
             if v >= MANIFEST_V2 && key.len() > 1 && seen.get(&key[..key.len() - 1]) != Some(&true) {
@@ -700,6 +841,8 @@ mod tests {
         );
     }
 
+    const FIXED10: SegmentRule = SegmentRule::Fixed(10);
+
     fn entry(size: u64, lens: &[u32]) -> Entry {
         Entry {
             path: vec![Name::Text("a".into())],
@@ -758,18 +901,47 @@ mod tests {
 
     #[test]
     fn entry_segment_rules() {
-        entry(0, &[]).validate(10, MANIFEST_V2).unwrap();
-        entry(25, &[10, 10, 5]).validate(10, MANIFEST_V2).unwrap();
-        assert!(entry(25, &[10, 5, 10]).validate(10, MANIFEST_V2).is_err());
-        assert!(entry(26, &[10, 10, 5]).validate(10, MANIFEST_V2).is_err());
-        assert!(entry(11, &[11]).validate(10, MANIFEST_V2).is_err());
-        assert!(entry(0, &[0]).validate(10, MANIFEST_V2).is_err());
+        entry(0, &[]).validate(FIXED10, MANIFEST_V2).unwrap();
+        entry(25, &[10, 10, 5])
+            .validate(FIXED10, MANIFEST_V2)
+            .unwrap();
+        assert!(
+            entry(25, &[10, 5, 10])
+                .validate(FIXED10, MANIFEST_V2)
+                .is_err()
+        );
+        assert!(
+            entry(26, &[10, 10, 5])
+                .validate(FIXED10, MANIFEST_V2)
+                .is_err()
+        );
+        assert!(entry(11, &[11]).validate(FIXED10, MANIFEST_V2).is_err());
+        assert!(entry(0, &[0]).validate(FIXED10, MANIFEST_V2).is_err());
         let mut no_hash = entry(0, &[]);
         no_hash.content_hash = None;
-        assert!(no_hash.validate(10, MANIFEST_V2).is_err());
+        assert!(no_hash.validate(FIXED10, MANIFEST_V2).is_err());
         let mut bad_attr = entry(0, &[]);
         bad_attr.attributes = Some(0x20);
-        assert!(bad_attr.validate(10, MANIFEST_V2).is_err());
+        assert!(bad_attr.validate(FIXED10, MANIFEST_V2).is_err());
+    }
+
+    #[test]
+    fn cdc_segment_rules() {
+        let cdc = SegmentRule::Cdc { min: 4, max: 10 };
+        entry(0, &[]).validate(cdc, MANIFEST_V3).unwrap();
+        entry(17, &[4, 10, 3]).validate(cdc, MANIFEST_V3).unwrap();
+        entry(3, &[3]).validate(cdc, MANIFEST_V3).unwrap();
+        // Intermediário abaixo do mínimo, acima do máximo, zero, soma errada.
+        assert!(entry(10, &[3, 7]).validate(cdc, MANIFEST_V3).is_err());
+        assert!(entry(15, &[4, 11]).validate(cdc, MANIFEST_V3).is_err());
+        assert!(entry(4, &[4, 0]).validate(cdc, MANIFEST_V3).is_err());
+        assert!(entry(9, &[4, 4]).validate(cdc, MANIFEST_V3).is_err());
+        // O mesmo manifest não passa como formato 1 (tamanho fixo).
+        assert!(
+            entry(17, &[4, 10, 3])
+                .validate(FIXED10, MANIFEST_V3)
+                .is_err()
+        );
     }
 
     #[test]
@@ -777,17 +949,17 @@ mod tests {
         let mut child = entry(0, &[]);
         child.path = vec![Name::Text("d".into()), Name::Text("f".into())];
         manifest(MANIFEST_V2, vec![dir(&["d"]), child.clone()])
-            .validate(REPO, SNAP, 10)
+            .validate(REPO, SNAP, FIXED10)
             .unwrap();
         // Filho antes da pasta, ou sem a pasta.
         assert!(
             manifest(MANIFEST_V2, vec![child.clone(), dir(&["d"])])
-                .validate(REPO, SNAP, 10)
+                .validate(REPO, SNAP, FIXED10)
                 .is_err()
         );
         assert!(
             manifest(MANIFEST_V2, vec![child.clone()])
-                .validate(REPO, SNAP, 10)
+                .validate(REPO, SNAP, FIXED10)
                 .is_err()
         );
         // Pai que é arquivo.
@@ -795,7 +967,7 @@ mod tests {
         file_d.path = vec![Name::Text("D".into())];
         assert!(
             manifest(MANIFEST_V2, vec![file_d, child])
-                .validate(REPO, SNAP, 10)
+                .validate(REPO, SNAP, FIXED10)
                 .is_err()
         );
         // Pasta com conteúdo.
@@ -803,13 +975,13 @@ mod tests {
         fat.size = 1;
         assert!(
             manifest(MANIFEST_V2, vec![fat])
-                .validate(REPO, SNAP, 10)
+                .validate(REPO, SNAP, FIXED10)
                 .is_err()
         );
         // Pasta e arquivo com o mesmo nome.
         assert!(
             manifest(MANIFEST_V2, vec![dir(&["a"]), entry(0, &[])])
-                .validate(REPO, SNAP, 10)
+                .validate(REPO, SNAP, FIXED10)
                 .is_err()
         );
     }
@@ -817,11 +989,11 @@ mod tests {
     #[test]
     fn version_1_rejects_version_2_fields() {
         manifest(MANIFEST_V1, vec![entry(0, &[])])
-            .validate(REPO, SNAP, 10)
+            .validate(REPO, SNAP, FIXED10)
             .unwrap();
         assert!(
             manifest(MANIFEST_V1, vec![dir(&["d"])])
-                .validate(REPO, SNAP, 10)
+                .validate(REPO, SNAP, FIXED10)
                 .is_err()
         );
         let mut m = manifest(MANIFEST_V1, vec![]);
@@ -830,12 +1002,12 @@ mod tests {
             reason: SkipReason::InUse,
             detail: None,
         });
-        assert!(m.validate(REPO, SNAP, 10).is_err());
+        assert!(m.validate(REPO, SNAP, FIXED10).is_err());
         let mut m = manifest(MANIFEST_V1, vec![]);
         m.preservation = PRESERVATION_V2.into();
-        assert!(m.validate(REPO, SNAP, 10).is_err());
+        assert!(m.validate(REPO, SNAP, FIXED10).is_err());
         for v in [0, 4] {
-            assert!(manifest(v, vec![]).validate(REPO, SNAP, 10).is_err());
+            assert!(manifest(v, vec![]).validate(REPO, SNAP, FIXED10).is_err());
         }
     }
 
@@ -847,7 +1019,7 @@ mod tests {
         d.file_id = Some(file_id_text(7));
         let mut m = manifest(MANIFEST_V3, vec![d.clone(), f.clone()]);
         m.source_identity = Some(format!("{:016x}:{}", 0xabcu64, file_id_text(9)));
-        m.validate(REPO, SNAP, 10).unwrap();
+        m.validate(REPO, SNAP, FIXED10).unwrap();
         // Formas inválidas.
         for bad in [
             "ABC",
@@ -857,24 +1029,24 @@ mod tests {
         ] {
             let mut x = m.clone();
             x.entries[1].file_id = Some(bad.into());
-            assert!(x.validate(REPO, SNAP, 10).is_err(), "{bad:?}");
+            assert!(x.validate(REPO, SNAP, FIXED10).is_err(), "{bad:?}");
         }
         for bad in ["x", "0000000000000000:00", &file_id_text(1)] {
             let mut x = m.clone();
             x.source_identity = Some(bad.into());
-            assert!(x.validate(REPO, SNAP, 10).is_err(), "{bad:?}");
+            assert!(x.validate(REPO, SNAP, FIXED10).is_err(), "{bad:?}");
         }
         // Campos v3 recusados em v1/v2.
         for v in [MANIFEST_V1, MANIFEST_V2] {
             let mut x = manifest(v, vec![f.clone()]);
-            assert!(x.validate(REPO, SNAP, 10).is_err());
+            assert!(x.validate(REPO, SNAP, FIXED10).is_err());
             x.entries[0].file_id = None;
             x.source_identity = m.source_identity.clone();
-            assert!(x.validate(REPO, SNAP, 10).is_err());
+            assert!(x.validate(REPO, SNAP, FIXED10).is_err());
         }
         // v3 sem IDs (não puderam ser lidos) continua válido.
         manifest(MANIFEST_V3, vec![entry(0, &[])])
-            .validate(REPO, SNAP, 10)
+            .validate(REPO, SNAP, FIXED10)
             .unwrap();
     }
 
@@ -886,16 +1058,16 @@ mod tests {
             reason: SkipReason::InvalidName,
             detail: Some("x".repeat(MAX_SKIP_DETAIL_CHARS)),
         });
-        m.validate(REPO, SNAP, 10).unwrap();
+        m.validate(REPO, SNAP, FIXED10).unwrap();
         m.skipped[0].detail = Some("x".repeat(MAX_SKIP_DETAIL_CHARS + 1));
-        assert!(m.validate(REPO, SNAP, 10).is_err());
+        assert!(m.validate(REPO, SNAP, FIXED10).is_err());
     }
 
     #[test]
     fn version_1_json_from_phase_2_still_parses() {
         let json = r#"{"formatVersion":1,"repositoryId":"11111111-1111-4111-8111-111111111111","snapshotId":"22222222-2222-4222-8222-222222222222","createdAt":"t","preservation":"content-only","entries":[{"path":["a"],"kind":"file","size":0,"contentHash":"0000000000000000000000000000000000000000000000000000000000000000","segments":[]}]}"#;
         let m: Manifest = serde_json::from_str(json).unwrap();
-        m.validate(REPO, SNAP, 10).unwrap();
+        m.validate(REPO, SNAP, FIXED10).unwrap();
         assert_eq!(m.entries[0].content_hash.as_deref(), Some(&*"0".repeat(64)));
     }
 

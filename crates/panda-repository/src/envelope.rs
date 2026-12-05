@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! offset  tamanho  campo
-//! 0       4        magic (identifica o tipo: PBRH, PBOB, PBMF, PBCR, PBJN)
+//! 0       4        magic (identifica o tipo: PBRH, PBOB, PBMF, PBCR, PBJN, PBIK)
 //! 4       2        versão do formato, u16 LE (= 1)
 //! 6       1        codec do payload (0 = nenhum)
 //! 7       1        criptografia do payload (0 = nenhuma)
@@ -34,6 +34,8 @@ pub enum Kind {
     Manifest,
     Commit,
     Journal,
+    /// Formato 2: chave do identificador de pedaço.
+    IndexKey,
 }
 
 impl Kind {
@@ -44,6 +46,7 @@ impl Kind {
             Self::Manifest => *b"PBMF",
             Self::Commit => *b"PBCR",
             Self::Journal => *b"PBJN",
+            Self::IndexKey => *b"PBIK",
         }
     }
 
@@ -54,6 +57,7 @@ impl Kind {
             Self::Manifest => "manifest",
             Self::Commit => "registro de commit",
             Self::Journal => "journal",
+            Self::IndexKey => "chave do repositório",
         }
     }
 }

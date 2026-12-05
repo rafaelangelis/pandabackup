@@ -90,8 +90,8 @@ verificação, commit marker final e leitura de confirmação.
 > nem autenticação com chave (Fases 6–7). O cabeçalho declara
 > `stability = "experimental-unencrypted"` e a CLI avisa em toda gravação.
 > Compatibilidade prometida: versões futuras continuarão **lendo** o v1
-> para verificar e restaurar; backups novos usarão o formato 2 (Fase 7),
-> por migração explícita.
+> para verificar e restaurar. Desde a Fase 6, repositórios novos nascem no
+> formato 2 (§11); um repositório v1 continua v1 (sem migração automática).
 
 ### 10.1 Layout
 
@@ -114,7 +114,7 @@ como raiz ou subpastas do repositório são recusados.
 
 | Offset | Tamanho | Campo |
 |---|---|---|
-| 0 | 4 | magic: `PBRH` cabeçalho, `PBOB` objeto, `PBMF` manifest, `PBCR` commit, `PBJN` journal |
+| 0 | 4 | magic: `PBRH` cabeçalho, `PBOB` objeto, `PBMF` manifest, `PBCR` commit, `PBJN` journal, `PBIK` chave (formato 2, §11.3) |
 | 4 | 2 | versão do formato, u16 LE = 1 |
 | 6 | 1 | codec: 0 = nenhum |
 | 7 | 1 | criptografia: 0 = nenhuma |
@@ -204,7 +204,8 @@ com `MOVEFILE_WRITE_THROUGH` e **sem** substituir → releitura e conferência.
 ### 10.7 Limites conhecidos do v1
 
 - Sem criptografia/autenticação (Fase 7); ids BLAKE3 sem chave revelam
-  igualdade de conteúdo a quem lê o repositório (Fase 6 troca por HMAC).
+  igualdade de conteúdo a quem lê o repositório (o formato 2, §11, usa
+  HMAC com chave por repositório).
 - O Windows não oferece flush de diretório sem privilégios; a durabilidade
   do rename depende de `MOVEFILE_WRITE_THROUGH` (NTFS local).
 - Um processo por vez: leitores (`list`, `verify`) também tomam o lock.
@@ -311,3 +312,227 @@ indexados na linha do tempo (`snapshots_from_earlier_phases_are_indexed`).
   catálogo novo e sincronizar o repositório.
 - Não há migração de dados no repositório: snapshots antigos continuam
   na versão em que foram gravados.
+
+## 11. Formato 2 (Fase 6) — pedaços por conteúdo e identificador HMAC
+
+> Continua **experimental e sem criptografia**
+> (`stability = "experimental-unencrypted"`): a Fase 7 traz a criptografia.
+> Repositórios novos (`repo init`) nascem no formato 2. Repositórios do
+> formato 1 continuam funcionando como antes (leitura, verificação,
+> restauração, histórico **e backups novos**, com pedaços fixos de 8 MiB e
+> ids BLAKE3); não há migração automática de formato 1 para 2.
+
+### 11.1 O que muda em relação ao formato 1
+
+Igual ao formato 1 (§10): envelope, manifest (continua na versão 3),
+registro de commit, journal, protocolo de commit, recuperação e layout de
+pastas. Diferente:
+
+| | Formato 1 | Formato 2 |
+|---|---|---|
+| `formatVersion` do cabeçalho | 1 | 2 |
+| Divisão do conteúdo | blocos fixos de 8 MiB | FastCDC 2020 (pedaços de tamanho variável) |
+| Nome do objeto (`objectId`) | BLAKE3 do envelope | HMAC-SHA-256(chave, domínio ‖ pedaço) |
+| Arquivo de chave | — | `index.key` |
+| Regra dos pedaços no manifest | todos = 8 MiB, menos o último | todos entre mínimo e máximo, menos o último (1..máximo) |
+
+### 11.2 Cabeçalho
+
+`algorithms` no formato 2:
+
+```json
+{
+  "envelopeHash": "blake3-256",
+  "objectId": "hmac-sha256-of-chunk",
+  "contentHash": "blake3-256",
+  "segmentation": "fastcdc-2020",
+  "segmentSize": 4194304,
+  "codec": "none",
+  "crypto": "none",
+  "chunking": {
+    "algorithm": "fastcdc-2020",
+    "normalization": 1,
+    "minSize": 262144,
+    "avgSize": 1048576,
+    "maxSize": 4194304,
+    "gearSeed": "hmac-sha256-of-index-key"
+  },
+  "indexKey": {
+    "check": "<64 hex>",
+    "protection": "none"
+  }
+}
+```
+
+- `segmentSize` = `maxSize` (maior pedaço aceito).
+- Tamanhos fixos **por repositório** (gravados uma vez). Padrão
+  256 KiB / 1 MiB / 4 MiB, escolhido pela prova de conceito (§11.6).
+  Limites aceitos: mínimo 64 B–1 MiB, médio 256 B–4 MiB, máximo
+  1 KiB–8 MiB (teto de 8 MiB para manter a memória limitada), todos
+  pares e `mínimo < médio < máximo`. Fora disso: `repo.invalid_chunk_params`.
+- `indexKey.check` = HMAC-SHA-256(chave, `"panda-backup/key-check/v1\0"`):
+  reconhece a chave certa sem revelá-la; uma chave de outro repositório
+  é recusada.
+- Campos desconhecidos continuam recusados; um aplicativo que não
+  conhece o formato 2 recusa o repositório sem alterar nada (§11.7).
+
+### 11.3 Chave (`index.key`)
+
+- 256 bits do gerador seguro do Windows (`getrandom` → `ProcessPrng`),
+  criada no `repo init`, num envelope com magic `PBIK` (32 bytes de
+  payload, BLAKE3 de integridade). Gravada **antes** do cabeçalho
+  (temporário → flush → rename sem sobrescrever) e relida; o cabeçalho,
+  gravado por último, continua sendo o que marca o repositório.
+- Criação interrompida entre a chave e o cabeçalho: um novo `repo init`
+  na mesma pasta **reaproveita** a chave já gravada (nunca a apaga nem a
+  troca); chave ilegível nessa situação → `repo.not_empty`.
+- **Nunca é recriada.** Ausente → `repo.key_missing`; corrompida,
+  truncada ou de outro repositório → `repo.key_invalid`. Em ambos os
+  casos nada é alterado. Sem a chave os pedaços não podem ser conferidos
+  pelo nome; o conteúdo ainda pode ser lido (o envelope tem BLAKE3), mas
+  o aplicativo recusa abrir o repositório.
+- **Sem proteção nesta fase** (`protection = "none"`): quem tem a pasta
+  do repositório tem a chave (RISKS R38). Não usa DPAPI de propósito:
+  isso impediria restaurar noutra máquina. A Fase 7 a coloca sob a senha.
+- Na memória, a chave fica em buffer apagado ao ser liberado
+  (`zeroize`); `Debug` nunca a mostra.
+
+### 11.4 Divisão por conteúdo
+
+- Função de corte e máscaras do crate `fastcdc` 5.0.0 (`v2020::cut_gear`,
+  `select_masks`, normalização nível 1), versão **fixada exata**; a
+  leitura do arquivo é nossa, com buffer do tamanho máximo do pedaço
+  (memória limitada: 1 pedaço por vez).
+- A tabela GEAR é embaralhada com uma semente de 64 bits =
+  primeiros 8 bytes (little-endian) de
+  HMAC-SHA-256(chave, `"panda-backup/cdc-seed/v1\0"`) (nunca 0, que
+  seria a tabela pública). Assim as fronteiras dependem da chave e, com
+  a criptografia da Fase 7, os tamanhos dos pedaços não identificam
+  conteúdo conhecido.
+- As fronteiras não dependem de como a origem é lida (teste com leituras
+  de 1000 bytes). Fronteiras, semente, valor de conferência e primeiro
+  identificador são fixados por teste "golden"
+  (`golden_boundaries_and_ids`; semente e conferência conferidas também
+  com o `hmac` do Python): mudar qualquer um exige formato novo.
+
+### 11.5 Identificador do pedaço e reaproveitamento
+
+- `objectId = HMAC-SHA-256(chave, "panda-backup/chunk-id/v1\0" ‖ pedaço)`,
+  64 hex minúsculos, **sem truncamento**. Não é o hash público do
+  conteúdo; mesmo conteúdo em repositórios diferentes tem ids diferentes.
+- Um pedaço que já existe no repositório só é reaproveitado depois de
+  **relido e comparado byte a byte** com o pedaço novo (envelope íntegro
+  e conteúdo idêntico). Diferente ou corrompido → `repo.object_corrupt`;
+  o objeto existente nunca é sobrescrito. A comparação byte a byte cobre
+  também uma colisão de identificador, por improvável que seja.
+- Quem grava sempre confere o próprio repositório; o índice de pedaços
+  do catálogo (DATABASE.md §8.10) nunca decide que um objeto existe.
+- Arquivos sem mudança trazidos do snapshot anterior pelo monitor
+  (Fase 4) continuam conferidos por existência, como no formato 1.
+- Verificação completa: relê cada objeto, confere o envelope, **recalcula
+  o HMAC** e compara com o nome, e recalcula o BLAKE3 de cada arquivo.
+  A leitura de objeto (restauração) faz a mesma conferência. A
+  verificação também relê `index.key` (`key.invalid` se mudou).
+- Arquivos pequenos (menores que o mínimo) continuam um objeto cada, sem
+  agrupamento (packs ficam para a Fase 9; RISKS R39).
+
+### 11.6 Prova de conceito (escolha dos tamanhos)
+
+Ferramenta fora do aplicativo: `tools/cdc-poc` (`cdc-poc gerar <pasta>`,
+`cdc-poc medir <pasta>`, `cdc-poc par <antigo> <novo>`), com a mesma
+divisão e o mesmo identificador do repositório, sobre dados **gerados**
+(nenhum arquivo do usuário). Medido em 2026-12-04 (build release, arquivo
+já no cache do Windows, i.e. só divisão + HMAC; "reaproveitado" = bytes
+da versão nova cujos pedaços já existiam na antiga):
+
+| Caso (versão antiga → nova) | Tamanhos | Pedaços | Médio real | Reaproveitado | Novos |
+|---|---|---|---|---|---|
+| Binário 256 MiB + inserção de 100 B no meio | A 64K/256K/1M | 827 | 317 KiB | 99,83% | 454 KiB |
+| | **B 256K/1M/4M** | 210 | 1,22 MiB | 99,57% | 1,09 MiB |
+| | C 512K/2M/8M | 105 | 2,44 MiB | 98,76% | 3,16 MiB |
+| Mesmo binário, 3 trechos de 4 KiB sobrescritos | A | 827 | | 99,37% | 1,60 MiB |
+| | **B** | 210 | | 98,45% | 3,98 MiB |
+| | C | 105 | | 96,64% | 8,60 MiB |
+| Log 64 MiB + 1 MiB acrescentado | A | 150 | 444 KiB | 98,05% | 1,27 MiB |
+| | **B** | 37 | 1,76 MiB | 98,05% | 1,27 MiB |
+| | C | 19 | 3,42 MiB | 94,79% | 3,38 MiB |
+| Mídia 64 MiB (aleatória) com cabeçalho de 64 KiB trocado | A | 214 | | 99,51% | 324 KiB |
+| | **B** | 56 | | 97,69% | 1,48 MiB |
+| | C | 27 | | 97,22% | 1,78 MiB |
+| SQLite real 74 MiB (300 mil linhas) + 1000 alterações espalhadas + 1000 linhas novas | A | 230 | | 3,61% | 71,0 MiB |
+| | **B** | 63 | | 0% | 73,6 MiB |
+| | C | 30 | | 0% | 73,6 MiB |
+| .zip do Windows (444 MiB, `Compress-Archive`) com 1 linha a mais num dos arquivos | A | 1585 | | 99,77% | 1,00 MiB |
+| | **B** | 405 | | 99,38% | 2,75 MiB |
+| | C | 165 | | 98,80% | 5,31 MiB |
+| 5000 arquivos de 1–20 KiB | todos | 5000 (1 por arquivo) | | — | — |
+
+Velocidade de divisão + HMAC: 720–960 MB/s nos arquivos grandes (as três
+combinações empatam: o custo é o HMAC-SHA-256 de todos os bytes);
+69–104 MB/s nos arquivos pequenos (dominado por abrir arquivos).
+
+**Escolha: B (256 KiB / 1 MiB / 4 MiB).** A reaproveita um pouco mais
+(diferenças de 1–3 MiB por edição nos casos acima), mas gera ~4× mais
+objetos — cada objeto é um arquivo com flush e rename (§10.4) — e o
+índice e os manifests crescem na mesma proporção. C perde
+reaproveitamento visivelmente (log, inserção, 3 trechos). O banco SQLite
+com alterações **espalhadas** quase não se beneficia com nenhuma das três
+(cada alteração toca uma página de 4 KiB em pontos diferentes do
+arquivo): é a limitação conhecida de CDC com pedaços grandes, registrada
+em RISKS R40.
+
+Custo de reler para reaproveitar: ver §11.8.
+
+### 11.7 Compatibilidade e rollback
+
+- Esta versão lê e grava os formatos 1 e 2. Testes:
+  `repositories_of_earlier_phases_keep_working_in_format_1` (fixture da
+  Fase 3: backup novo com pedaços de 8 MiB e ids BLAKE3, restauração dos
+  snapshots antigos e do novo, cabeçalho intacto, nenhuma chave criada),
+  `version_1_repositories_keep_fixed_segments_and_blake3_ids`, e os
+  testes das fixtures das Fases 2 e 3 continuam passando sem mudança.
+- Aplicativo antigo diante de um repositório formato 2: ver o resultado
+  do teste de rollback em §11.9.
+
+### 11.8 Medições com o aplicativo (custo de reler para reaproveitar)
+
+Build release, NTFS local no disco D:, 2026-12-04, repositório formato 2
+padrão. Os arquivos estavam no cache do Windows (acabados de gravar):
+os tempos medem o aplicativo, não o disco frio.
+
+| Operação | Medido |
+|---|---|
+| 1 GiB aleatório, 1º backup (tudo novo) | 830 objetos (médio 1,23 MiB), 1 073 741 824 bytes gravados, 7,0 s |
+| Mesmo 1 GiB de novo (`snapshot create --dir`: relê a origem e **relê e compara** cada um dos 830 pedaços no repositório) | 0 novos, 830 reaproveitados, 3,5 s |
+| Verificação completa (recalcula HMAC e BLAKE3) | 4,2 s |
+| Restauração de 1 GiB | 3,2 s; idêntico ao original (`cmp`) |
+| 5000 arquivos de 1–20 KiB (51 MiB), 1º backup | 5000 objetos, 17,6 s (≈ 3,5 ms por objeto: flush + rename de cada um; R39) |
+| Os mesmos 5000 de novo | 0 novos, 5000 reaproveitados, 3,3 s |
+| Coleta simulada | 4 snapshots, 5830 objetos em uso, 0 sem uso, nada apagado |
+
+Reaproveitar custa reler o pedaço do repositório (R41): no caso de
+1 GiB igual, 3,5 s contra 7,0 s de gravar tudo. O monitor (Fase 4) não
+relê arquivos sem mudança (traz do snapshot anterior, conferindo só a
+existência dos objetos).
+
+### 11.9 Rollback (conferido em 2026-12-04)
+
+Repositório formato 2 e catálogo v6 criados pela versão atual; depois,
+os binários das Fases 3 (694e664) e 5 (6897cc9):
+
+- Repositório: os dois recusam `snapshot list`, `repo verify --full` e
+  `restore` com `repo.invalid_record` ("cabeçalho com JSON inválido:
+  unknown field `chunking`" — o aplicativo antigo não conhece os campos
+  novos do cabeçalho e para antes de ler qualquer outra coisa); o destino
+  da restauração não é criado. **Nada muda**: SHA-256 de todos os
+  arquivos do repositório igual antes e depois. A mensagem do aplicativo
+  antigo fala em "JSON inválido" em vez de "formato mais novo": não há
+  como corrigir versões já publicadas; registrado aqui.
+- Catálogo: os dois recusam o catálogo v6 (`catalog.newer_than_app`)
+  sem alterá-lo (SHA-256 dos arquivos do catálogo igual). Para voltar de
+  verdade: usar a cópia feita antes da migração
+  (`catalog-v5-pre-v6-….db`) ou um catálogo novo; repositórios formato 2
+  só abrem nesta versão em diante.
+- Voltando à versão atual: `repo verify --full` → `Resultado: OK`.
+- Repositórios formato 1 continuam abrindo nas versões antigas (nada no
+  formato 1 mudou).

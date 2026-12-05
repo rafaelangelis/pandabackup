@@ -482,6 +482,12 @@ pub(crate) fn index_after_commit(catalog: &Catalog, repo: &Repository) {
             "índice de versões não atualizado agora; será completado na próxima abertura"
         );
     }
+    if let Err(e) = crate::chunks::index_chunks(catalog, repo) {
+        tracing::warn!(
+            code = e.code(),
+            "índice de pedaços não atualizado agora; será completado na próxima abertura"
+        );
+    }
 }
 
 /// Um caminho da origem dentro de uma linha do tempo.

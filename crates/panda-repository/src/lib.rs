@@ -1,8 +1,10 @@
-//! Repositório local do PANDA BACKUP, formato v1 (REPOSITORY_FORMAT.md §10).
+//! Repositório local do PANDA BACKUP, formatos 1 e 2 (REPOSITORY_FORMAT.md
+//! §10 e §11).
 //!
 //! ```text
 //! <repositório>\
 //!   PANDA-REPOSITORY   cabeçalho (imutável)
+//!   index.key          formato 2: chave do identificador de pedaço (imutável)
 //!   repo.lock          lock exclusivo entre processos (nunca apagado)
 //!   objects\ab\<id>    pedaços de conteúdo (imutáveis)
 //!   manifests\<id>     lista de arquivos e pastas de um snapshot (imutável)
@@ -22,12 +24,14 @@
 //! - nada publicado é sobrescrito ou apagado; snapshots interrompidos
 //!   deixam objetos órfãos, que apenas são contados (a coleta é da Fase 10).
 
+pub mod chunker;
 pub mod envelope;
 pub mod fault;
 pub mod format;
 mod verify;
 mod writer;
 
+pub use chunker::{ChunkParams, Chunker, IndexKey};
 pub use envelope::{EnvelopeError, Id};
 pub use fault::FaultPoint;
 #[cfg(any(test, feature = "fault-injection"))]
@@ -36,7 +40,9 @@ pub use format::{
     CommitRecord, Entry, EntryKind, InvalidRecord, Manifest, Name, RepoHeader, SkipReason, Skipped,
     Times,
 };
-pub use verify::{Problem, SnapshotCheck, SnapshotState, VerifyLevel, VerifyReport};
+pub use verify::{
+    GcItem, GcPlan, Problem, SnapshotCheck, SnapshotState, VerifyLevel, VerifyReport,
+};
 pub use writer::{AddedEntry, CapturedFile, CommitOutcome, SnapshotWriter};
 
 use envelope::Kind;
@@ -49,6 +55,9 @@ use std::time::Duration;
 
 pub const HEADER_FILE: &str = "PANDA-REPOSITORY";
 pub const LOCK_FILE: &str = "repo.lock";
+/// Formato 2: chave do identificador de pedaço. Sem proteção na Fase 6
+/// (RISKS R38); a Fase 7 a coloca sob a senha.
+pub const KEY_FILE: &str = "index.key";
 pub const OBJECTS_DIR: &str = "objects";
 pub const MANIFESTS_DIR: &str = "manifests";
 pub const COMMITS_DIR: &str = "commits";
@@ -120,6 +129,18 @@ pub enum RepoError {
         "{record} na versão {version}, que esta versão do aplicativo não conhece; atualize o aplicativo"
     )]
     UnsupportedRecordVersion { record: &'static str, version: u16 },
+    #[error(
+        "a chave do repositório ({KEY_FILE}) não foi encontrada; sem ela os pedaços não podem ser conferidos. Ela nunca é recriada: recupere o arquivo de uma cópia do repositório"
+    )]
+    IndexKeyMissing,
+    #[error(
+        "a chave do repositório ({KEY_FILE}) está corrompida ou não pertence a este repositório; ela nunca é recriada: recupere o arquivo de uma cópia do repositório"
+    )]
+    IndexKeyInvalid,
+    #[error("não foi possível gerar uma chave aleatória segura")]
+    Random,
+    #[error("parâmetros de divisão em pedaços inválidos: {0}")]
+    InvalidChunkParams(String),
 }
 
 impl RepoError {
@@ -151,6 +172,10 @@ impl RepoError {
             Self::ManifestTooLarge => "repo.manifest_too_large",
             Self::FaultInjected(_) => "repo.fault_injected",
             Self::UnsupportedRecordVersion { .. } => "repo.unsupported_format",
+            Self::IndexKeyMissing => "repo.key_missing",
+            Self::IndexKeyInvalid => "repo.key_invalid",
+            Self::Random => "repo.random_failed",
+            Self::InvalidChunkParams(_) => "repo.invalid_chunk_params",
         }
     }
 
@@ -173,6 +198,7 @@ pub fn now_utc() -> String {
 pub struct RepoPaths {
     pub root: PathBuf,
     pub header: PathBuf,
+    pub key: PathBuf,
     pub lock: PathBuf,
     pub objects: PathBuf,
     pub manifests: PathBuf,
@@ -186,6 +212,7 @@ impl RepoPaths {
         let root = root.into();
         Self {
             header: root.join(HEADER_FILE),
+            key: root.join(KEY_FILE),
             lock: root.join(LOCK_FILE),
             objects: root.join(OBJECTS_DIR),
             manifests: root.join(MANIFESTS_DIR),
@@ -266,6 +293,9 @@ pub(crate) struct StagePoints {
 pub struct Repository {
     paths: RepoPaths,
     header: RepoHeader,
+    /// Formato 2: chave e divisor de pedaços.
+    key: Option<IndexKey>,
+    chunker: Option<Chunker>,
     _lock: FileLock,
     faults: Faults,
 }
@@ -284,10 +314,66 @@ fn refuse_reparse(path: &Path) -> Result<(), RepoError> {
     Ok(())
 }
 
+/// Formato de um repositório novo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewRepoFormat {
+    /// Formato 1 (pedaços fixos). Só para testes de compatibilidade.
+    V1,
+    /// Formato 2 com os tamanhos dados.
+    V2(ChunkParams),
+}
+
+impl NewRepoFormat {
+    pub const DEFAULT: Self = Self::V2(ChunkParams {
+        min: format::DEFAULT_CHUNK_MIN,
+        avg: format::DEFAULT_CHUNK_AVG,
+        max: format::DEFAULT_CHUNK_MAX,
+    });
+}
+
+/// Lê e confere o arquivo de chave. `check` = valor do cabeçalho.
+fn read_key(paths: &RepoPaths, check: Option<&str>) -> Result<IndexKey, RepoError> {
+    refuse_reparse(&paths.key)?;
+    if !paths.key.exists() {
+        return Err(RepoError::IndexKeyMissing);
+    }
+    let limit = (chunker::KEY_LEN as u64) + envelope::OVERHEAD;
+    let bytes = zeroize::Zeroizing::new(match read_file(&paths.key, limit, "chave") {
+        Ok(b) => b,
+        Err(RepoError::FileMissing(_)) => return Err(RepoError::IndexKeyMissing),
+        Err(RepoError::Io { .. } | RepoError::Fs(_)) => {
+            return Err(RepoError::IndexKeyInvalid);
+        }
+        Err(e) => return Err(e),
+    });
+    let key = match envelope::open(Kind::IndexKey, &bytes) {
+        Ok((payload, _)) => IndexKey::from_bytes(payload).ok_or(RepoError::IndexKeyInvalid)?,
+        Err(_) => return Err(RepoError::IndexKeyInvalid),
+    };
+    if let Some(c) = check
+        && key.check_value() != c
+    {
+        return Err(RepoError::IndexKeyInvalid);
+    }
+    Ok(key)
+}
+
 impl Repository {
-    /// Cria um repositório vazio em `root` (inexistente ou vazia). Não
-    /// sobrescreve nada: se a pasta já tem conteúdo, falha.
+    /// Cria um repositório vazio (formato atual) em `root` (inexistente ou
+    /// vazia). Não sobrescreve nada: se a pasta já tem conteúdo, falha.
     pub fn init(root: &Path, app_version: &str) -> Result<InitOutcome, RepoError> {
+        Self::init_with(root, app_version, NewRepoFormat::DEFAULT)
+    }
+
+    /// Como [`init`](Self::init), escolhendo o formato.
+    pub fn init_with(
+        root: &Path,
+        app_version: &str,
+        new_format: NewRepoFormat,
+    ) -> Result<InitOutcome, RepoError> {
+        if let NewRepoFormat::V2(p) = new_format {
+            p.validate().map_err(RepoError::InvalidChunkParams)?;
+        }
         let paths = RepoPaths::new(root);
         refuse_reparse(root)?;
         if root.exists() {
@@ -328,14 +414,50 @@ impl Repository {
             refuse_reparse(&p)?;
         }
 
+        let (format_version, algorithms) = match new_format {
+            NewRepoFormat::V1 => {
+                if paths.key.exists() {
+                    return Err(RepoError::NotEmpty);
+                }
+                (format::REPO_FORMAT_V1, format::Algorithms::v1())
+            }
+            NewRepoFormat::V2(p) => {
+                // Criação interrompida antes do cabeçalho pode ter deixado a
+                // chave: ela é reaproveitada (nunca apagada nem trocada).
+                let key = if paths.key.exists() {
+                    read_key(&paths, None).map_err(|_| RepoError::NotEmpty)?
+                } else {
+                    let key = IndexKey::generate().map_err(|_| RepoError::Random)?;
+                    let (bytes, _) = envelope::seal(Kind::IndexKey, key.bytes());
+                    let bytes = zeroize::Zeroizing::new(bytes);
+                    panda_fs_windows::atomic::write_new(&paths.key, &bytes).map_err(
+                        |e| match e {
+                            FsError::AlreadyExists => RepoError::NotEmpty,
+                            other => other.into(),
+                        },
+                    )?;
+                    // Releitura: a chave no disco é a que vai identificar
+                    // todos os pedaços.
+                    let back = read_key(&paths, None)?;
+                    if back.bytes() != key.bytes() {
+                        return Err(RepoError::VerifyAfterWrite("chave"));
+                    }
+                    key
+                };
+                (
+                    format::REPO_FORMAT_V2,
+                    format::Algorithms::v2(p.min, p.avg, p.max, key.check_value()),
+                )
+            }
+        };
         let header = RepoHeader {
             format: format::FORMAT_NAME.into(),
-            format_version: envelope::FORMAT_VERSION,
+            format_version,
             repository_id: uuid::Uuid::new_v4().to_string(),
             created_at: now_utc(),
             created_by_app_version: app_version.into(),
             stability: format::STABILITY_EXPERIMENTAL.into(),
-            algorithms: format::Algorithms::v1(),
+            algorithms,
         };
         header.validate()?;
         let json = to_json(&header, "cabeçalho")?;
@@ -368,6 +490,18 @@ impl Repository {
             "cabeçalho",
         )?;
         header.validate()?;
+        let (key, chunker) = match &header.algorithms.index_key {
+            None => (None, None),
+            Some(info) => {
+                let key = read_key(&paths, Some(&info.check))?;
+                let params = header
+                    .algorithms
+                    .chunk_params()
+                    .ok_or(RepoError::IndexKeyInvalid)?;
+                let chunker = Chunker::new(params, key.cdc_seed());
+                (Some(key), Some(chunker))
+            }
+        };
         for (dir, name) in [
             (&paths.objects, OBJECTS_DIR),
             (&paths.manifests, MANIFESTS_DIR),
@@ -386,6 +520,8 @@ impl Repository {
         let mut repo = Self {
             paths,
             header,
+            key,
+            chunker,
             _lock: lock,
             faults: Faults::default(),
         };
@@ -405,8 +541,33 @@ impl Repository {
         &self.header.repository_id
     }
 
-    pub(crate) fn segment_size(&self) -> u32 {
-        self.header.algorithms.segment_size
+    pub(crate) fn segment_rule(&self) -> format::SegmentRule {
+        self.header.algorithms.segment_rule()
+    }
+
+    /// Versão do formato do repositório (1 ou 2).
+    pub fn format_version(&self) -> u16 {
+        self.header.format_version
+    }
+
+    /// Divisor de pedaços (formato 2).
+    pub(crate) fn chunker(&self) -> Option<&Chunker> {
+        self.chunker.as_ref()
+    }
+
+    /// Identificador de um pedaço: formato 1 = BLAKE3 do envelope (já
+    /// calculado em `envelope_id`); formato 2 = HMAC do conteúdo.
+    pub(crate) fn chunk_id(&self, payload: &[u8], envelope_id: Id) -> Id {
+        match &self.key {
+            None => envelope_id,
+            Some(k) => k.chunk_id(payload),
+        }
+    }
+
+    /// Confere a chave no disco contra a carregada (verificação).
+    pub(crate) fn recheck_key(&self) -> Option<Result<(), RepoError>> {
+        let info = self.header.algorithms.index_key.as_ref()?;
+        Some(read_key(&self.paths, Some(&info.check)).map(|_| ()))
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -528,7 +689,7 @@ impl Repository {
             });
         }
         let m: Manifest = parse_json(payload, "manifest")?;
-        m.validate(self.id(), snapshot_id, self.segment_size())?;
+        m.validate(self.id(), snapshot_id, self.segment_rule())?;
         Ok(m)
     }
 
@@ -539,7 +700,8 @@ impl Repository {
         let limit = u64::from(len) + envelope::OVERHEAD;
         let mut bytes = read_file(&path, limit, "objeto")?;
         match envelope::open(Kind::Object, &bytes) {
-            Ok((payload, got)) if got == id && payload.len() == len as usize => {}
+            Ok((payload, got))
+                if payload.len() == len as usize && self.chunk_id(payload, got) == id => {}
             _ => return Err(RepoError::ObjectCorrupt(id.to_hex())),
         }
         let start = envelope::PREFIX_LEN;
@@ -629,7 +791,7 @@ fn is_empty_or_incomplete_init(paths: &RepoPaths) -> Result<bool, RepoError> {
         let ft = entry
             .file_type()
             .map_err(|e| RepoError::io("ler pasta", e))?;
-        if name == LOCK_FILE && ft.is_file() {
+        if (name == LOCK_FILE || name == KEY_FILE) && ft.is_file() {
             continue;
         }
         let known = DATA_DIRS.contains(&name.as_ref());
@@ -707,3 +869,5 @@ pub(crate) fn read_file(path: &Path, limit: u64, what: &'static str) -> Result<V
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cdc;

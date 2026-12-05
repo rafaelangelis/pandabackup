@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–5)
+## 10. Cobertura atual (Fases 1–6)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -114,6 +114,16 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Versões por arquivo (disco real) | 4 versões (conteúdo, só atributo, atributo + conteúdo): restaurar 1ª, do meio e última numa pasta nova, só o arquivo, com o atributo daquela época; original intacto (conteúdo, data, atributos e File ID); busca sem diferenciar maiúsculas; exclusão mantém versões restauráveis e aparece em "excluídos" (também numa subpasta que não existe mais); recriar continua a mesma história; renomear, mover e renomear a pasta seguem o arquivo e a versão antiga volta com o nome antigo; salvar por temporário + troca = mesmo arquivo; arquivo travado = "não copiado", não "excluído"; versão de snapshot degradado não restaurável (recusada sem criar o destino); pasta recriada no mesmo caminho = outra linha, avisada |
 | Índice | refeito do zero idêntico (mesmo catálogo e catálogo novo; pasta achada pela identidade sem o caminho); snapshot mais antigo que aparece depois → índice refeito na ordem certa; segunda indexação não faz nada; queda real entre o commit e o índice em todos os pontos do protocolo → índice completado ao abrir |
 | CLI (Fase 5) | `history versions/timeline/deleted/compare` (texto e JSON), `--desde`/`--ate` (data inválida recusada), `restore --file --versao` (inclusive de arquivo excluído), original intacto, versão inexistente, falta de `--versao`, caminho fora das origens, a própria pasta de origem; monitor + linha do tempo (versões do monitor e lacuna da parada sem aviso) |
+| Formato 2: divisão | pedaços cobrem a entrada dentro dos limites (vazio, menor que o mínimo, zeros = pedaços máximos); mesmas fronteiras lendo de 777 em 777 bytes ou 1000 em 1000; alteração local só move fronteiras vizinhas; semente muda as fronteiras; erro da origem separado do erro do repositório; parâmetros fora dos limites recusados (sem criar a pasta); **golden** de fronteiras, semente, conferência e 1º id (semente e conferência também calculadas com o `hmac` do Python); HMAC confere com a RFC 4231 |
+| Formato 2: chave | `repo init` cria formato 2 + `index.key` (magic `PBIK`, cabeçalho sem a chave); chave ausente, com 1 bit trocado, truncada ou de outro repositório: recusada com código, **nada alterado e nada recriado**; a original volta a funcionar; verificação acusa chave alterada depois de abrir; criação interrompida reaproveita a chave já gravada; chave ilegível em criação interrompida e chave sobrando num `init` formato 1 recusadas sem apagar |
+| Formato 2: cabeçalho e manifest | algoritmos adulterados recusados (médio fora do limite, id de outro formato, sem chave, tamanho máximo diferente, versão 1/3 com algoritmos do 2, conferência em maiúsculas); regra de pedaços CDC (intermediário abaixo do mínimo, acima do máximo, zero, soma errada; manifest CDC não passa como formato 1) |
+| Formato 2: reaproveitamento | inserção de 100 B no meio de 2 MB: no máximo 2 objetos novos, restante reaproveitado, restauração byte a byte; acréscimo no fim e 1 byte trocado no início idem; verificação completa recalcula o HMAC e o BLAKE3 de cada arquivo (soma lógica, bytes conferidos e conteúdo em uso batem com as medidas); mesmo conteúdo = mesmo id no repositório, outro repositório = outros ids e outras fronteiras; id ≠ BLAKE3 do pedaço e do envelope; **objeto com o nome certo e outro conteúdo (envelope válido)**: verificação acusa, leitura recusa, backup novo recusa e não sobrescreve |
+| Formato 1 (compatibilidade) | repositório formato 1 novo: pedaço fixo, id BLAKE3, sem chave, medidas; fixture da Fase 3: backup novo com 8 MiB + 1 MiB, restauração dos 2 snapshots antigos e do novo, cabeçalho intacto, nenhuma `index.key`; fixtures das Fases 2 e 3 continuam passando |
+| Coleta simulada | snapshot interrompido: só os objetos dele listados, com o tamanho no disco; nenhum objeto em uso listado; nada apagado (listagem com hash igual antes e depois); igual à contagem da verificação; objeto ausente (degradado) não bloqueia; manifest ilegível e journal sem resolução **bloqueiam** (nada listado) |
+| Catálogo v6 | migração v5 → v6 com cópia prévia, índice de versões mantido, índice de pedaços vazio e pendente, medidas ausentes; v1/v2/v3/v4 → v6; pedaços ida e volta ("primeiro snapshot" não muda), id e tamanho inválidos recusados com transação desfeita, ilegível, apagar; medidas uma vez por snapshot, snapshot precisa existir |
+| Índice de pedaços e medidas (motor) | medidas do catálogo = as do commit; cópia idêntica noutra pasta não grava nada; índice = objetos em uso da verificação; apagado e refeito igual, catálogo novo igual (sem medidas inventadas); snapshot mais antigo que aparece depois → refeito na ordem certa; **índice desatualizado** (objeto apagado do disco, catálogo ainda o lista): backup grava o objeto de novo, primeiro snapshot volta a ficar completo |
+| Quedas reais (Fase 6) | os 11 pontos agora num repositório formato 2; depois de cada queda: índice de pedaços completado, coleta simulada sem bloqueio, nenhum objeto em uso listado, objetos do snapshot interrompido listados (pontos com objeto gravado) |
+| CLI (Fase 6) | `repo init` mostra formato 2 e o aviso da chave; `repo list` com formato 2; medidas no `snapshot create` (texto e JSON) e no `snapshot show`; inserção de 1000 B no meio de 12 MiB: novos ≤ 2 pedaços, novos + reaproveitados = tamanho; `repo verify --full` com formato; `repo gc --simular` (texto e JSON), sem `--simular` recusado, nada apagado; restauração byte a byte; sem `index.key`: `repo.key_missing` e nada recriado; monitor ponta a ponta já roda em repositório formato 2 |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
@@ -188,3 +198,20 @@ SHA-256 (PowerShell, sem o código do PANDA) contra cópias feitas antes
 das alterações: 4 de 4 iguais; original intacto (hash e data). Linha do
 tempo idêntica no catálogo novo; `repo verify --full` OK (14,8 s).
 Catálogo: 1,2 MB.
+
+Testes de mutação da Fase 6 (script que aplica cada mutação, roda os
+testes de `panda-repository`, `panda-catalog`, `panda-engine` e
+`panda-cli` e restaura o arquivo): **15 de 15 detectadas, todas por
+teste que falhou** (nenhuma por erro de compilação). Objeto existente
+reaproveitado sem comparar o conteúdo, verificação completa sem recalcular
+o HMAC, leitura de objeto sem recalcular o HMAC → teste do objeto com o
+nome certo e outro conteúdo; id do formato 2 = BLAKE3 público → teste
+de ids por repositório; chave de outro repositório aceita → teste da
+chave; pedaço intermediário abaixo do mínimo → regra CDC do manifest;
+semente = tabela pública → golden; divisor que perde o resto do buffer →
+teste ponta a ponta da CLI; coleta que lista com snapshot ilegível ou
+com manifest ilegível, coleta que ignora referências → testes da coleta;
+reaproveitado contado como novo → medidas da CLI; abrir sem completar o
+índice de pedaços, "primeiro snapshot" sobrescrito, sem refazer o índice
+com snapshot mais antigo → testes do índice (o último acrescentado antes
+da rodada, porque nenhum teste cobria a regra).

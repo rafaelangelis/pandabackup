@@ -5,7 +5,10 @@ use clap::{ArgGroup, Args, Subcommand};
 use panda_catalog::{Catalog, CatalogPaths, SnapshotRecord, SnapshotStatus};
 use panda_engine::{EXPERIMENTAL_WARNING, EngineError, OpenedRepository};
 use panda_fs_windows::AppDirs;
-use panda_repository::{Name, RecoveryReport, SnapshotState, VerifyLevel, VerifyReport};
+use panda_repository::{
+    CommitOutcome, GcPlan, Name, RecoveryReport, RepoHeader, SnapshotState, VerifyLevel,
+    VerifyReport,
+};
 use panda_restore::{RestoreReport, RestoreRequest};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -30,6 +33,67 @@ pub enum RepoCmd {
     },
     /// Repositórios registrados no catálogo.
     List,
+    /// Coleta de lixo SIMULADA: lista objetos que nenhum snapshot usa, com
+    /// o tamanho. Nada é apagado (a coleta real chega na Fase 10).
+    Gc {
+        /// Pasta do repositório.
+        repo: PathBuf,
+        /// Obrigatório nesta fase: só simula.
+        #[arg(long, required = true)]
+        simular: bool,
+    },
+}
+
+/// Bytes com a unidade binária ao lado, para leitura.
+pub(crate) fn bytes_text(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if n < 1024 {
+        return format!("{n} bytes");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{n} bytes ({v:.1} {})", UNITS[u])
+}
+
+fn print_format(h: &RepoHeader) {
+    match &h.algorithms.chunking {
+        None => println!(
+            "Formato 1: pedaços de tamanho fixo ({}), identificador BLAKE3.",
+            bytes_text(u64::from(h.algorithms.segment_size))
+        ),
+        Some(c) => {
+            println!(
+                "Formato 2: pedaços definidos pelo conteúdo (FastCDC; mínimo {}, médio {}, máximo {}); identificador HMAC-SHA-256 com a chave do repositório.",
+                bytes_text(u64::from(c.min_size)),
+                bytes_text(u64::from(c.avg_size)),
+                bytes_text(u64::from(c.max_size))
+            );
+            println!(
+                "ATENÇÃO: a chave fica em {} dentro do repositório, SEM proteção até a Fase 7. Sem esse arquivo os pedaços não podem ser conferidos: ele nunca é recriado.",
+                panda_repository::KEY_FILE
+            );
+        }
+    }
+}
+
+/// Medidas reais da gravação de um snapshot.
+pub(crate) fn print_measures(c: &CommitOutcome) {
+    println!("Lido da origem: {}", bytes_text(c.bytes_read));
+    println!(
+        "Gravado agora: {} objeto(s), {} de conteúdo",
+        c.new_objects,
+        bytes_text(c.new_object_bytes)
+    );
+    println!(
+        "Já existentes, reaproveitados: {} objeto(s), {} (relidos e comparados antes; arquivos sem mudança trazidos do snapshot anterior são conferidos por existência)",
+        c.reused_objects,
+        bytes_text(c.reused_object_bytes)
+    );
+    println!("Tempo: {:.1} s", c.duration_ms as f64 / 1000.0);
 }
 
 #[derive(Subcommand, Debug)]
@@ -171,6 +235,7 @@ pub fn run_repo(json: bool, dirs: &AppDirs, cmd: &RepoCmd) -> CmdResult {
                 println!("{EXPERIMENTAL_WARNING}");
                 println!("Repositório criado: {}", out.header.repository_id);
                 println!("Pasta: {}", repo.display());
+                print_format(&out.header);
                 match &out.acl_not_applied {
                     None => println!("Permissão da pasta: somente este usuário e o SYSTEM."),
                     Some(r) => {
@@ -233,6 +298,64 @@ pub fn run_repo(json: bool, dirs: &AppDirs, cmd: &RepoCmd) -> CmdResult {
             }
             Ok(ExitCode::SUCCESS)
         }
+        RepoCmd::Gc { repo, simular } => {
+            debug_assert!(*simular);
+            let opened = open_repo(json, &cat, repo)?;
+            let plan = opened
+                .repo
+                .gc_simulate()
+                .map_err(|e| (e.code(), e.to_string()))?;
+            let _ = cat.record_audit(
+                "repository.gc_simulated",
+                plan.blocked.is_empty(),
+                Some(opened.repo.id()),
+            );
+            if json {
+                print_json(&plan);
+            } else {
+                print_gc(&plan);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_gc(p: &GcPlan) {
+    println!("Coleta de lixo SIMULADA: nada foi apagado.");
+    println!("Snapshots considerados: {}", p.snapshots);
+    if !p.blocked.is_empty() {
+        println!("Não é possível saber com segurança o que está sem uso:");
+        for b in &p.blocked {
+            println!("  - {b}");
+        }
+        println!("Nenhum objeto listado. Rode `repo verify` e resolva os problemas.");
+        return;
+    }
+    println!(
+        "Em uso: {} objeto(s), {} no disco",
+        p.referenced_objects,
+        bytes_text(p.referenced_object_bytes)
+    );
+    println!(
+        "Sem uso (seriam removidos pela coleta real, Fase 10): {} objeto(s), {}; {} manifest(s)",
+        p.orphan_objects.len(),
+        bytes_text(p.orphan_object_bytes),
+        p.orphan_manifests.len()
+    );
+    for o in p.orphan_objects.iter().take(50) {
+        println!("  objeto {}  {} bytes", o.id, o.bytes);
+    }
+    if p.orphan_objects.len() > 50 {
+        println!(
+            "  ... (+{} objeto(s); a lista completa sai com --json)",
+            p.orphan_objects.len() - 50
+        );
+    }
+    for m in &p.orphan_manifests {
+        println!("  manifest {}  {} bytes", m.id, m.bytes);
+    }
+    for f in &p.unexpected_files {
+        println!("Arquivo inesperado (nunca seria removido): {f}");
     }
 }
 
@@ -241,7 +364,10 @@ fn print_verify(r: &VerifyReport) {
         VerifyLevel::Quick => "rápida",
         VerifyLevel::Full => "completa",
     };
-    println!("Verificação {level} do repositório {}", r.repository_id);
+    println!(
+        "Verificação {level} do repositório {} (formato {})",
+        r.repository_id, r.format_version
+    );
     let ok = r
         .snapshots
         .iter()
@@ -265,6 +391,15 @@ fn print_verify(r: &VerifyReport) {
         let bytes: u64 = r.snapshots.iter().map(|s| s.content_bytes_verified).sum();
         println!("Conteúdo relido e conferido: {bytes} bytes");
     }
+    println!(
+        "Tamanho dos arquivos somando todos os snapshots: {}",
+        bytes_text(r.logical_bytes)
+    );
+    println!(
+        "Conteúdo guardado em uso: {} objeto(s), {}",
+        r.referenced_objects,
+        bytes_text(r.referenced_object_bytes)
+    );
     println!(
         "Objetos guardados: {} ({} bytes no disco)",
         r.stored_objects, r.stored_object_bytes
@@ -328,10 +463,7 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                 for e in &out.entries {
                     println!("  {}  {} bytes  BLAKE3 {}", e.path, e.size, e.content_hash);
                 }
-                println!(
-                    "Objetos gravados: {} novo(s), {} já existente(s) (conferido(s) antes de reaproveitar)",
-                    out.commit.new_objects, out.commit.reused_objects
-                );
+                print_measures(&out.commit);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -351,15 +483,18 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                 .repo
                 .read_snapshot(id)
                 .map_err(|e| (e.code(), e.to_string()))?;
+            let metrics = cat.snapshot_metrics(id).map_err(cat_err)?;
             if json {
                 #[derive(Serialize)]
                 struct Out<'a> {
                     commit: &'a panda_repository::CommitRecord,
                     manifest: &'a panda_repository::Manifest,
+                    metrics: Option<panda_catalog::SnapshotMetrics>,
                 }
                 print_json(&Out {
                     commit: &commit,
                     manifest: &manifest,
+                    metrics,
                 });
             } else {
                 println!("Snapshot {}", commit.snapshot_id);
@@ -379,6 +514,20 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                     dirs,
                     commit.logical_bytes
                 );
+                match metrics {
+                    Some(m) => println!(
+                        "Gravação:   lidos {}; novos {} objeto(s), {}; reaproveitados {} objeto(s), {}; {:.1} s",
+                        bytes_text(m.bytes_read),
+                        m.new_objects,
+                        bytes_text(m.new_object_bytes),
+                        m.reused_objects,
+                        bytes_text(m.reused_object_bytes),
+                        m.duration_ms as f64 / 1000.0
+                    ),
+                    None => println!(
+                        "Gravação:   não medida (snapshot de antes da Fase 6 ou descoberto depois)"
+                    ),
+                }
                 for e in &manifest.entries {
                     if e.is_dir() {
                         println!("  [pasta] {}", e.display_path());
@@ -488,10 +637,7 @@ fn print_folder_outcome(out: &panda_engine::FolderSnapshotOutcome) {
         "Guardado: {} arquivo(s), {} pasta(s), {} bytes",
         out.files, out.directories, out.logical_bytes
     );
-    println!(
-        "Objetos gravados: {} novo(s), {} já existente(s) (conferido(s) antes de reaproveitar)",
-        out.commit.new_objects, out.commit.reused_objects
-    );
+    print_measures(&out.commit);
     if out.skipped.is_empty() {
         println!("Todos os itens da pasta foram copiados.");
     } else {

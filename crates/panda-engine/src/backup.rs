@@ -210,7 +210,7 @@ pub fn backup_folder(
     };
 
     enum Written {
-        Committed(CommitOutcome, Walked),
+        Committed(Box<CommitOutcome>, Walked),
         Unchanged(Walked),
     }
     let written = (|| {
@@ -261,7 +261,7 @@ pub fn backup_folder(
                     // rastro no catálogo.
                     catalog.insert_pending_snapshot(&snapshot_id, &repo_id, &started_at, source)?;
                 }
-                Ok(Written::Committed(writer.commit()?, out))
+                Ok(Written::Committed(Box::new(writer.commit()?), out))
             }
             Err(e) => {
                 if let Err(ab) = writer.abandon() {
@@ -287,7 +287,7 @@ pub fn backup_folder(
                 kept_previous: out.kept_previous,
             });
         }
-        Ok(Written::Committed(c, out)) => Ok((c, out)),
+        Ok(Written::Committed(c, out)) => Ok((*c, out)),
         Err(e) => Err(e),
     };
     let (commit, out) = finish_snapshot(catalog, repo, &snapshot_id, written, |w| {

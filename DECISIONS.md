@@ -442,10 +442,73 @@ o original.
 duas regras não estavam cobertas (hard link novo; snapshot antigo que
 aparece depois) e os testes foram acrescentados/reescritos.
 
+## ADR-016 --- Pedaços por conteúdo e identificador HMAC (Fase 6, aceito)
+
+**Contexto.** A Fase 6 pede divisão por conteúdo (CDC), identificadores
+HMAC, índice de pedaços e medidas de deduplicação, com aceite: alteração
+localizada reaproveita os pedaços estáveis; a coleta de lixo não remove
+pedaços em uso; teste de colisão/índice.
+
+**Escolha** (aprovada pelo usuário em 2026-12-04):
+1. **Formato 2 só para repositórios novos** (REPOSITORY_FORMAT §11):
+   FastCDC + `objectId = HMAC-SHA-256(chave, domínio ‖ pedaço)`, 64 hex,
+   sem truncamento. O manifest continua na versão 3. Repositórios do
+   formato 1 continuam lendo, verificando, restaurando e recebendo
+   backups (pedaços fixos, ids BLAKE3); sem migração automática.
+2. **Chave do índice**: 256 bits aleatórios por repositório, criada no
+   `repo init`, guardada em texto claro em `index.key` até a Fase 7 (sem
+   DPAPI, para não impedir restauração noutra máquina). Ausente ou
+   corrompida → erro claro; **nunca é recriada**.
+3. **Dependências novas**: `fastcdc` 5.0.0 (MIT, versão fixada exata,
+   teste golden de fronteiras) e `hmac` 0.13.0 (RustCrypto, MIT/Apache)
+   com `sha2` 0.11.3 (já presente no lock). Ver justificativa abaixo.
+4. **Coleta de lixo só simulada** (`repo gc --simular`): calcula o que os
+   snapshots usam e lista o que sobra, com tamanhos. Nada é apagado; a
+   coleta real é da Fase 10.
+5. **Reaproveitar exige reler e comparar** o objeto existente; o índice
+   do catálogo não decide nada.
+6. **Tamanhos** escolhidos pela prova de conceito: 256 KiB / 1 MiB /
+   4 MiB, fixos por repositório.
+7. **Arquivos pequenos**: um objeto cada, sem packs (risco R39, Fase 9).
+
+**Dependências (ADR-008).**
+- `fastcdc` 5.0.0: implementação de referência do FastCDC 2020 em Rust,
+  MIT, sem dependências obrigatórias (só `std`). Usamos apenas a função de
+  corte (`cut_gear`), a escolha de máscaras e a tabela GEAR com semente;
+  a leitura é nossa. Fixada com `=5.0.0` porque qualquer mudança no corte
+  muda as fronteiras (repositórios existentes deixariam de reaproveitar);
+  o teste golden falha se isso acontecer. Alternativa considerada:
+  escrever o corte do zero — mais código próprio num ponto em que a
+  referência publicada é verificável.
+- `hmac` 0.13.0 + `sha2` 0.11.3 (RustCrypto, MIT/Apache-2.0): HMAC-SHA-256
+  exigido pela especificação (REPOSITORY_FORMAT §4). Conferido com o vetor
+  da RFC 4231 e com o `hmac` do Python.
+- `cargo deny check`: advisories, bans, licenses e sources ok.
+
+**Decisões de implementação.**
+- A semente da tabela GEAR vem da chave (HMAC com domínio próprio):
+  fronteiras diferentes por repositório (com a criptografia da Fase 7,
+  tamanhos de pedaços não identificam conteúdo conhecido).
+- Comparação byte a byte ao reaproveitar (não só o HMAC): detecta objeto
+  trocado mesmo por quem tem a chave em texto claro nesta fase.
+- Medidas só reais e no momento do backup (bytes lidos, objetos e bytes
+  novos, objetos e bytes reaproveitados, duração); a verificação mostra
+  totais medidos (soma lógica dos snapshots, conteúdo em uso, bytes no
+  disco). Nenhuma porcentagem de economia.
+- O índice de pedaços no catálogo é derivado (refeito dos manifests); é
+  usado em relatórios, não para pular gravações (a conferência no
+  repositório é obrigatória de qualquer forma; ver o custo medido em
+  REPOSITORY_FORMAT §11.8).
+- Coleta simulada **não lista nada** se algum snapshot não pôde ser lido
+  por inteiro (commit ou manifest) ou se há journal sem resolução: nesse
+  caso não se sabe o que ele usa. Objeto ausente num snapshot degradado
+  não bloqueia (o manifest diz o que ele usa).
+
+**Testes.** Ver TESTING.md §10 (Fase 6).
+
 ## ADRs pendentes
 
 -   Algoritmo AEAD definitivo e estratégia de nonce (Fase 7).
--   Parâmetros de CDC (Fase 6).
 -   Limites de concorrência e política de compressão.
 -   Política de suporte a NTFS, ReFS e volumes removíveis.
 -   Estratégia de atualização, instalador (WebView2 bootstrapper) e

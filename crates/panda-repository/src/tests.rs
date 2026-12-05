@@ -14,6 +14,15 @@ fn new_repo() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
+/// Repositório no formato 1 (pedaços fixos), para os testes que dependem
+/// do tamanho fixo e para compatibilidade.
+pub(crate) fn new_repo_v1() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    Repository::init_with(&root, APP, NewRepoFormat::V1).unwrap();
+    (dir, root)
+}
+
 fn sid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -188,7 +197,7 @@ fn junction_as_repository_root_is_refused() {
 
 #[test]
 fn roundtrip_empty_small_and_multi_segment_files() {
-    let (_d, root) = new_repo();
+    let (_d, root) = new_repo_v1();
     let (mut repo, _) = Repository::open(&root).unwrap();
     let seg = SEGMENT_SIZE as usize;
     let big = pattern(2 * seg + 123, 7);

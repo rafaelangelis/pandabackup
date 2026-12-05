@@ -42,7 +42,7 @@ compressão, criptografar dados e permitir restauração verificável.
     avance sem minha aprovação."**
 4.  Faça commits frequentes e mantenha os testes verdes.
 
-## Estrutura do código (Fases 1–5)
+## Estrutura do código (Fases 1–6)
 
 ```
 Cargo.toml                 workspace Rust (toolchain fixado em rust-toolchain.toml)
@@ -51,12 +51,13 @@ crates/panda-config        config TOML versionada, sem segredos, gravação atô
 crates/panda-fs-windows    pastas do app, DACL restrita, escrita atômica, lock, reparse points
 crates/panda-keystore      chave do catálogo (CSPRNG + DPAPI)
 crates/panda-catalog       catálogo SQLCipher, migrações versionadas, verificação
-crates/panda-repository    formato do repositório v1, commit transacional, recuperação, verificação
+crates/panda-repository    repositório (formatos 1 e 2: pedaços por conteúdo + id HMAC), commit transacional, recuperação, verificação, coleta simulada
 crates/panda-restore       restauração verificada em pasta nova
-crates/panda-engine        backup de pasta (completo e incremental), restauração, sincronização, versões e linha do tempo
+crates/panda-engine        backup de pasta (completo e incremental), restauração, sincronização, versões, linha do tempo e índice de pedaços
 crates/panda-monitor       monitoramento contínuo: vigia, fila persistente, ciclos, lacunas
 apps/panda-cli             pandabackup-cli: paths, catalog, repo, snapshot, restore, monitor, history
 apps/desktop               Tauri 2 + React + TypeScript (tela de diagnóstico)
+tools/cdc-poc              prova de conceito da Fase 6 (medição dos tamanhos de pedaço; fora do app)
 .github/workflows/ci.yml   CI (Windows + cargo-deny)
 scripts/ci-local.ps1       mesmos passos do CI, localmente
 ```

@@ -121,6 +121,36 @@ fn crash_at_every_point_is_recovered() {
             "{point:?}: {hs:?}"
         );
 
+        // Fase 6: índice de pedaços completado na abertura; a coleta
+        // simulada lista o que o snapshot interrompido gravou e nunca o que
+        // um snapshot concluído usa.
+        assert_eq!(
+            o.chunks.indexed,
+            u32::from(point.is_after_commit()),
+            "{point:?}"
+        );
+        let plan = o.repo.gc_simulate().unwrap();
+        assert!(plan.blocked.is_empty(), "{point:?}: {plan:?}");
+        let mut used = std::collections::HashSet::new();
+        for s in &list {
+            if let Ok((_, m)) = o.repo.read_snapshot(&s.id) {
+                for e in &m.entries {
+                    used.extend(e.segments.iter().map(|g| g.object_id.clone()));
+                }
+            }
+        }
+        assert!(
+            plan.orphan_objects.iter().all(|x| !used.contains(&x.id)),
+            "{point:?}: lista um objeto em uso"
+        );
+        assert_eq!(plan.orphan_objects.len() as u64, v.orphan_objects);
+        if !point.is_after_commit() && point != FaultPoint::JournalWritten {
+            assert!(
+                !plan.orphan_objects.is_empty(),
+                "{point:?}: objetos do snapshot interrompido não listados"
+            );
+        }
+
         // E o sistema segue funcionando.
         let f = env.source("depois.txt", b"depois");
         create_snapshot_from_files(&cat, &mut o.repo, &[f], APP).unwrap();

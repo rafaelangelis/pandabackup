@@ -15,6 +15,7 @@
 //! `failed`; com commit, `committed` (ou `degraded` se faltar algo).
 
 mod backup;
+pub mod chunks;
 pub mod history;
 
 pub use backup::{
@@ -22,8 +23,9 @@ pub use backup::{
     backup_folder, create_snapshot_from_folder, is_transient,
 };
 
+pub use chunks::{ChunkIndexReport, index_chunks};
 pub use history::{IndexReport, index_history};
-use panda_catalog::{Catalog, CatalogError, SnapshotRecord, SnapshotStatus};
+use panda_catalog::{Catalog, CatalogError, SnapshotMetrics, SnapshotRecord, SnapshotStatus};
 use panda_repository::{
     AddedEntry, CommitOutcome, InitOutcome, Name, RecoveryReport, RepoError, Repository,
     SnapshotCheck, SnapshotState, VerifyLevel,
@@ -34,7 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Aviso exibido em toda operação que grava no repositório nesta fase.
-pub const EXPERIMENTAL_WARNING: &str = "AVISO: repositório experimental SEM criptografia (formato v1). \
+pub const EXPERIMENTAL_WARNING: &str = "AVISO: repositório experimental SEM criptografia.\
      Não guarde dados reais nele; a criptografia chega na Fase 7.";
 
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +99,8 @@ pub struct OpenedRepository {
     pub sync: SyncReport,
     /// Índice de versões completado na abertura (Fase 5).
     pub history: IndexReport,
+    /// Índice de pedaços completado na abertura (Fase 6).
+    pub chunks: ChunkIndexReport,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -159,11 +163,13 @@ pub fn open_repository(catalog: &Catalog, path: &Path) -> Result<OpenedRepositor
     }
     let sync = sync_catalog(catalog, &repo)?;
     let history = index_history(catalog, &repo)?;
+    let chunks = index_chunks(catalog, &repo)?;
     Ok(OpenedRepository {
         repo,
         recovery,
         sync,
         history,
+        chunks,
     })
 }
 
@@ -369,6 +375,20 @@ pub(crate) fn finish_snapshot<T>(
             };
             catalog
                 .put_snapshots(&[rec])
+                .map_err(EngineError::CatalogAfterCommit)?;
+            catalog
+                .record_snapshot_metrics(
+                    snapshot_id,
+                    &SnapshotMetrics {
+                        bytes_read: commit.bytes_read,
+                        new_objects: commit.new_objects,
+                        new_object_bytes: commit.new_object_bytes,
+                        reused_objects: commit.reused_objects,
+                        reused_object_bytes: commit.reused_object_bytes,
+                        carried_entries: commit.carried_entries,
+                        duration_ms: commit.duration_ms,
+                    },
+                )
                 .map_err(EngineError::CatalogAfterCommit)?;
             let _ = catalog.record_audit("snapshot.committed", true, Some(snapshot_id));
             Ok(w)

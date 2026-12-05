@@ -38,7 +38,7 @@ fn init_status_verify_roundtrip() {
     assert!(o.status.success(), "{}", stderr(&o));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["report"]["created"], true);
-    assert_eq!(v["report"]["schemaVersion"], 5);
+    assert_eq!(v["report"]["schemaVersion"], 6);
     let id = v["info"]["catalogId"].as_str().unwrap().to_owned();
 
     let o = cli(base.path(), &["--json", "catalog", "init"]);
@@ -50,7 +50,7 @@ fn init_status_verify_roundtrip() {
     let o = cli(base.path(), &["--json", "catalog", "status"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["state"], "upToDate");
-    assert_eq!(v["schemaVersion"], 5);
+    assert_eq!(v["schemaVersion"], 6);
 
     let o = cli(base.path(), &["catalog", "verify"]);
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
@@ -187,7 +187,13 @@ fn repository_and_snapshot_end_to_end() {
         .iter()
         .find(|e| e["path"][0] == "grande.bin")
         .unwrap();
-    assert_eq!(grande["segments"].as_array().unwrap().len(), 2);
+    // Formato 2: bytes iguais não têm fronteira natural → pedaços do
+    // tamanho máximo (4 MiB): 4 + 4 + 1 MiB; os dois primeiros são o mesmo
+    // objeto.
+    let segs = grande["segments"].as_array().unwrap();
+    assert_eq!(segs.len(), 3);
+    assert_eq!(segs[0]["objectId"], segs[1]["objectId"]);
+    assert_ne!(segs[1]["objectId"], segs[2]["objectId"]);
 
     let o = cli(base.path(), &["repo", "verify", repo_s, "--full"]);
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
@@ -770,4 +776,122 @@ fn history_versions_timeline_deleted_compare_and_restore_of_a_version() {
     let o = cli(base.path(), &["history", "versions", repo_s, src_s]);
     assert!(stderr(&o).contains("history.is_source"), "{}", stderr(&o));
     assert!(!to.exists());
+}
+
+/// Bytes pseudoaleatórios determinísticos (xorshift), sem dependências.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn format_2_measures_reuse_simulated_gc_and_missing_key() {
+    let base = tempfile::tempdir().unwrap();
+    let repo = base.path().join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let src = base.path().join("origem");
+    std::fs::create_dir(&src).unwrap();
+    let big = noise(42, 12 * 1024 * 1024);
+    std::fs::write(src.join("grande.bin"), &big).unwrap();
+    let src_s = src.to_str().unwrap();
+
+    let o = cli(base.path(), &["repo", "init", repo_s]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("Formato 2"), "{out}");
+    assert!(
+        out.contains("index.key") && out.contains("SEM proteção"),
+        "{out}"
+    );
+    let repos = json(&cli(base.path(), &["--json", "repo", "list"]));
+    assert_eq!(repos[0]["formatVersion"], 2);
+
+    let first = json(&cli(
+        base.path(),
+        &["--json", "snapshot", "create", repo_s, "--dir", src_s],
+    ));
+    let c1 = &first["commit"];
+    assert_eq!(c1["bytesRead"], big.len());
+    assert_eq!(c1["newObjectBytes"], big.len());
+    assert_eq!(c1["reusedObjects"], 0);
+
+    // Inserção de 1000 bytes no meio: só os pedaços vizinhos são novos.
+    let mut edited = big.clone();
+    edited.splice(6 * 1024 * 1024..6 * 1024 * 1024, noise(7, 1000));
+    std::fs::write(src.join("grande.bin"), &edited).unwrap();
+    let o = cli(base.path(), &["snapshot", "create", repo_s, "--dir", src_s]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("Lido da origem: 12583912 bytes"), "{out}");
+    assert!(out.contains("Já existentes, reaproveitados"), "{out}");
+    let list = json(&cli(base.path(), &["--json", "snapshot", "list", repo_s]));
+    let second = list[0]["id"].as_str().unwrap().to_owned();
+    let show = json(&cli(
+        base.path(),
+        &["--json", "snapshot", "show", repo_s, &second],
+    ));
+    let m = &show["metrics"];
+    let new_bytes = m["newObjectBytes"].as_u64().unwrap();
+    let reused = m["reusedObjectBytes"].as_u64().unwrap();
+    assert_eq!(new_bytes + reused, edited.len() as u64, "{m}");
+    assert!(new_bytes <= 8 * 1024 * 1024, "no máximo 2 pedaços: {m}");
+    assert!(reused >= 4 * 1024 * 1024, "{m}");
+
+    let o = cli(base.path(), &["repo", "verify", repo_s, "--full"]);
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("(formato 2)") && out.contains("Resultado: OK"),
+        "{out}"
+    );
+
+    // Coleta simulada: nada sem uso, nada apagado; sem --simular é recusada.
+    let before = tree_bytes(&repo);
+    let o = cli(base.path(), &["repo", "gc", repo_s, "--simular"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("nada foi apagado"));
+    let plan = json(&cli(
+        base.path(),
+        &["--json", "repo", "gc", repo_s, "--simular"],
+    ));
+    assert_eq!(plan["orphanObjects"].as_array().unwrap().len(), 0);
+    assert!(plan["blocked"].as_array().unwrap().is_empty());
+    let o = cli(base.path(), &["repo", "gc", repo_s]);
+    assert!(!o.status.success());
+    assert_eq!(
+        tree_bytes(&repo)
+            .into_iter()
+            .filter(|(p, _)| p != "repo.lock")
+            .collect::<Vec<_>>(),
+        before
+            .into_iter()
+            .filter(|(p, _)| p != "repo.lock")
+            .collect::<Vec<_>>()
+    );
+
+    // Restauração do segundo snapshot, byte a byte.
+    let dest = base.path().join("restaurado");
+    let o = cli(
+        base.path(),
+        &["restore", repo_s, &second, "--to", dest.to_str().unwrap()],
+    );
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(std::fs::read(dest.join("grande.bin")).unwrap(), edited);
+
+    // Sem a chave: recusa clara, nada recriado.
+    std::fs::rename(repo.join("index.key"), base.path().join("chave")).unwrap();
+    let o = cli(base.path(), &["snapshot", "list", repo_s]);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("repo.key_missing"), "{}", stderr(&o));
+    assert!(!repo.join("index.key").exists());
+    std::fs::rename(base.path().join("chave"), repo.join("index.key")).unwrap();
+    let o = cli(base.path(), &["repo", "verify", repo_s]);
+    assert!(o.status.success(), "{}", stdout(&o));
 }
