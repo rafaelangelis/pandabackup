@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 4;
-const NEXT: u32 = 5;
+const LATEST: u32 = 5;
+const NEXT: u32 = 6;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -489,6 +489,10 @@ fn published_migration_checksums_are_frozen() {
             4,
             "be2e936b64c6177ff0fd026fa6bf5f750a4e724136612a6bc3a88dec3bc3f1f4",
         ),
+        (
+            5,
+            "05e235ea51c8078cbc0238d4d86d078ca6641c720ae120507c04e5085831e06e",
+        ),
     ];
     for (version, expected) in frozen {
         let m = MIGRATIONS.iter().find(|m| m.version == *version).unwrap();
@@ -540,11 +544,11 @@ fn v1_catalog_migrates_to_latest_with_backup_and_keeps_data() {
     let id = cat.info().catalog_id.clone();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![2, 3, 4]);
+    assert_eq!(rep.migrations_applied, vec![2, 3, 4, 5]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v1-pre-v4-")
+            .starts_with("catalog-v1-pre-v5-")
     );
     assert_eq!(cat.info().catalog_id, id);
     assert!(audit_kinds(&cat).contains(&"teste.antes".to_owned()));
@@ -570,11 +574,11 @@ fn v2_catalog_migrates_to_latest_keeping_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![3, 4]);
+    assert_eq!(rep.migrations_applied, vec![3, 4, 5]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v2-pre-v4-")
+            .starts_with("catalog-v2-pre-v5-")
     );
     let got = cat.snapshot(a).unwrap().unwrap();
     assert_eq!(got.status, SnapshotStatus::Committed);
@@ -692,7 +696,7 @@ fn folder_for(cat: &Catalog, path: &str) -> String {
 }
 
 #[test]
-fn v3_catalog_migrates_to_v4_keeping_snapshots() {
+fn v3_catalog_migrates_to_latest_keeping_snapshots() {
     let (_d, paths) = fresh();
     let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..3]).unwrap();
     cat.upsert_repository(REPO, "x", 1, "t").unwrap();
@@ -701,11 +705,11 @@ fn v3_catalog_migrates_to_v4_keeping_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![4]);
+    assert_eq!(rep.migrations_applied, vec![4, 5]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v3-pre-v4-")
+            .starts_with("catalog-v3-pre-v5-")
     );
     assert_eq!(
         cat.snapshot(a).unwrap().unwrap(),
@@ -864,4 +868,237 @@ fn cycle_records_base_snapshot_gaps_and_removal() {
     assert!(cat.snapshot(s).unwrap().is_some(), "snapshots ficam");
     assert!(cat.remove_monitored_folder(&f).unwrap().is_none());
     assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn v4_catalog_migrates_to_v5_with_an_empty_history() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..4]).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let a = "22222222-2222-4222-8222-222222222222";
+    cat.put_snapshots(&[snap(a, SnapshotStatus::Committed)])
+        .unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![5]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v4-pre-v5-")
+    );
+    assert_eq!(
+        cat.snapshot(a).unwrap().unwrap(),
+        snap(a, SnapshotStatus::Committed)
+    );
+    // Snapshot antigo: ainda não indexado (o indexador do motor o completa).
+    let h = cat.history_snapshots(REPO).unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].state, None);
+    assert!(cat.history_lines(REPO).unwrap().is_empty());
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+fn u16s(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn change(path: &str, kind: ChangeKind) -> FileChange {
+    let present = kind.is_version();
+    FileChange {
+        path: u16s(path),
+        path_key: u16s(&path.to_lowercase()),
+        change: kind,
+        is_dir: false,
+        size: present.then_some(3),
+        content_hash: present.then(|| "a".repeat(64)),
+        created: present.then_some(1),
+        modified: present.then_some(2),
+        attributes: present.then_some(0),
+        file_id: present.then(|| "0".repeat(32)),
+        other_path: matches!(kind, ChangeKind::Renamed | ChangeKind::MovedOut)
+            .then(|| u16s("outro.txt")),
+        reason: (kind == ChangeKind::NotCopied).then(|| "inUse".to_owned()),
+        detail: None,
+    }
+}
+
+fn committed_at(id: &str, at: &str) -> SnapshotRecord {
+    let mut r = snap(id, SnapshotStatus::Committed);
+    r.committed_at = Some(at.into());
+    r
+}
+
+#[test]
+fn history_is_recorded_queried_by_path_and_prefix_and_rebuilt() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let s1 = "11111111-1111-4111-8111-000000000001";
+    let s2 = "11111111-1111-4111-8111-000000000002";
+    cat.put_snapshots(&[
+        committed_at(s2, "2026-01-02"),
+        committed_at(s1, "2026-01-01"),
+    ])
+    .unwrap();
+    // Ordem da linha do tempo = data do commit, não ordem de inserção.
+    let h = cat.history_snapshots(REPO).unwrap();
+    assert_eq!(
+        h.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+        [s1, s2]
+    );
+
+    let line = "id:linha";
+    cat.record_snapshot_history(
+        &HistoryRecord {
+            snapshot_id: s1,
+            line,
+            previous: None,
+            source_identity: Some(&format!("{}:{}", "1".repeat(16), "2".repeat(32))),
+            source_label: Some("Docs"),
+        },
+        &[
+            change(r"Pasta\A.txt", ChangeKind::Added),
+            change(r"Pasta\sub\b.txt", ChangeKind::Added),
+            change(r"Pastas\c.txt", ChangeKind::Added),
+        ],
+    )
+    .unwrap();
+    cat.record_snapshot_history(
+        &HistoryRecord {
+            snapshot_id: s2,
+            line,
+            previous: Some(s1),
+            source_identity: None,
+            source_label: None,
+        },
+        &[
+            change(r"Pasta\A.txt", ChangeKind::Modified),
+            change(r"Pasta\sub\b.txt", ChangeKind::Deleted),
+            change(r"Pastas\c.txt", ChangeKind::NotCopied),
+        ],
+    )
+    .unwrap();
+    // Por caminho, sem diferenciar maiúsculas na chave.
+    let a = cat
+        .changes_for_path(REPO, line, &u16s(r"pasta\a.txt"))
+        .unwrap();
+    assert_eq!(
+        a.iter().map(|r| r.change.change).collect::<Vec<_>>(),
+        [ChangeKind::Added, ChangeKind::Modified]
+    );
+    assert_eq!(a[0].change.path_text(), r"Pasta\A.txt");
+    assert_eq!(a[1].snapshot_id, s2);
+    // Prefixo: "pasta" não pega "pastas".
+    let under = cat
+        .changes_under(REPO, line, &u16s("pasta"), None, None, 100)
+        .unwrap();
+    assert_eq!(under.len(), 4);
+    assert!(
+        under
+            .iter()
+            .all(|r| !r.change.path_text().starts_with("Pastas"))
+    );
+    let all = cat.changes_under(REPO, line, &[], None, None, 100).unwrap();
+    assert_eq!(all.len(), 6);
+    let late = cat
+        .changes_under(REPO, line, &[], Some("2026-01-02"), None, 100)
+        .unwrap();
+    assert_eq!(late.len(), 3);
+    assert_eq!(
+        cat.changes_under(REPO, line, &[], None, None, 2)
+            .unwrap()
+            .len(),
+        2
+    );
+    let lines = cat.history_lines(REPO).unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].snapshots, 2);
+    assert_eq!(lines[0].source_label.as_deref(), Some("Docs"));
+    // Refazer substitui; apagar tudo zera.
+    cat.record_snapshot_history(
+        &HistoryRecord {
+            snapshot_id: s2,
+            line,
+            previous: Some(s1),
+            source_identity: None,
+            source_label: None,
+        },
+        &[change(r"Pasta\A.txt", ChangeKind::Metadata)],
+    )
+    .unwrap();
+    assert_eq!(
+        cat.changes_under(REPO, line, &[], None, None, 100)
+            .unwrap()
+            .len(),
+        4
+    );
+    cat.mark_history_unreadable(s2).unwrap();
+    let h = cat.history_snapshots(REPO).unwrap();
+    assert_eq!(h[1].state.as_deref(), Some("unreadable"));
+    assert_eq!(
+        cat.changes_under(REPO, line, &[], None, None, 100)
+            .unwrap()
+            .len(),
+        3
+    );
+    cat.clear_history(REPO).unwrap();
+    assert!(
+        cat.history_snapshots(REPO)
+            .unwrap()
+            .iter()
+            .all(|x| x.state.is_none())
+    );
+    assert!(
+        cat.changes_under(REPO, line, &[], None, None, 100)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn history_rows_are_checked_by_the_schema() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let s1 = "11111111-1111-4111-8111-000000000001";
+    cat.put_snapshots(&[committed_at(s1, "2026-01-01")])
+        .unwrap();
+    let rec = HistoryRecord {
+        snapshot_id: s1,
+        line: "l",
+        previous: None,
+        source_identity: None,
+        source_label: None,
+    };
+    // Renomeado sem origem; não copiado sem motivo; caminho repetido.
+    let mut bad = change("a", ChangeKind::Renamed);
+    bad.other_path = None;
+    assert!(cat.record_snapshot_history(&rec, &[bad]).is_err());
+    let mut bad = change("a", ChangeKind::NotCopied);
+    bad.reason = None;
+    assert!(cat.record_snapshot_history(&rec, &[bad]).is_err());
+    assert!(
+        cat.record_snapshot_history(
+            &rec,
+            &[
+                change("a", ChangeKind::Added),
+                change("A", ChangeKind::Added)
+            ]
+        )
+        .is_err()
+    );
+    // Snapshot que não existe no catálogo.
+    let ghost = HistoryRecord {
+        snapshot_id: "11111111-1111-4111-8111-000000000009",
+        ..rec
+    };
+    assert!(cat.record_snapshot_history(&ghost, &[]).is_err());
+    // Nada parcial ficou.
+    assert!(
+        cat.changes_under(REPO, "l", &[], None, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(cat.history_snapshots(REPO).unwrap()[0].state, None);
 }

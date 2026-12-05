@@ -107,6 +107,19 @@ fn crash_at_every_point_is_recovered() {
         assert!(v.is_ok(), "{point:?}: {v:?}");
         assert_eq!(v.temp_files, 0, "{point:?}");
         assert_eq!(v.pending_journal_entries, 0, "{point:?}");
+        // Índice de versões (Fase 5): a queda depois do commit acontece
+        // antes de indexar; a abertura completa o índice.
+        assert_eq!(
+            o.history.indexed,
+            u32::from(point.is_after_commit()),
+            "{point:?}"
+        );
+        let hs = cat.history_snapshots(o.repo.id()).unwrap();
+        assert_eq!(hs.len(), 1 + usize::from(point.is_after_commit()));
+        assert!(
+            hs.iter().all(|h| h.state.as_deref() == Some("indexed")),
+            "{point:?}: {hs:?}"
+        );
 
         // E o sistema segue funcionando.
         let f = env.source("depois.txt", b"depois");

@@ -392,6 +392,56 @@ d'água; ignorar o aviso do vigia na comparação rápida; exclusão sozinha
 não contar como mudança; não registrar a lacuna ao iniciar; não conferir
 a identidade da pasta.
 
+## ADR-015 --- Versões por arquivo e linha do tempo (Fase 5, aceito)
+
+**Contexto.** A Fase 5 pede versões por arquivo, exclusões que não
+eliminam versões antigas (tombstones), linha do tempo por arquivo/pasta e
+comparação de metadados, com recuperação da versão escolhida sem alterar
+o original.
+
+**Escolha** (aprovada pelo usuário em 2026-12-04):
+1. Manifest v3 com `fileId` por entrada e `sourceIdentity` por manifest
+   (REPOSITORY_FORMAT §10.10). v1/v2 continuam legíveis; aplicativo antigo
+   recusa v3 como versão futura (rollback conferido).
+2. O caminho é o fio da história; o File ID só serve para reconhecer
+   renomeação/movimentação (gravação por temporário + troca muda o ID e
+   continua a mesma história).
+3. Sem heurística por conteúdo para renomeação (dois arquivos iguais não
+   viram "renomeado").
+4. Índice no catálogo (migração 0005, cópia prévia, checksum congelado),
+   montado logo após o commit e completado ao abrir o repositório;
+   derivado dos manifests e refeito idêntico a partir deles.
+5. Versões de snapshot degradado aparecem, marcadas como não
+   restauráveis.
+6. Comparação de conteúdo só igual/diferente.
+7. Sem dependências externas novas (hora local pelo Win32
+   `SystemTimeToTzSpecificLocalTime`).
+
+**Decisões de implementação.**
+- O índice guarda só **mudanças** em relação ao snapshot anterior da
+  mesma linha (um backup sem mudança não gera linhas).
+- Linha = mesma origem: identidade da pasta → caminho completo → nome da
+  pasta. Pasta recriada no mesmo caminho vira outra linha; a CLI avisa
+  (encontrado ao revisar: sem o aviso, as versões antigas ficariam
+  escondidas em silêncio).
+- Hard links (ID repetido no snapshot anterior) e ID que continua no
+  caminho antigo nunca contam como renomeação.
+- Datas de pasta não geram mudança (mudam sempre que algo dentro muda).
+- Arquivo que volta depois de "não copiado" é comparado com a última
+  versão do índice (`returned` se igual; encontrado na demonstração, em
+  que um arquivo travado reaparecia como "criado"). Excluído enquanto
+  "não copiado" vira `deleted` (encontrado pelo teste novo: antes sumia
+  sem registro).
+- Snapshot mais antigo que o último indexado (sincronização) → índice
+  refeito do zero, na ordem certa. Manifest ilegível → `unreadable`.
+- Falha ao indexar depois do commit só gera aviso no log: o backup já
+  está seguro e a próxima abertura completa o índice.
+
+**Testes.** Ver TESTING.md §10 (Fase 5). Mutações detectadas: 13 de 13
+(lista em TESTING.md). Antes da rodada, a revisão dos testes mostrou que
+duas regras não estavam cobertas (hard link novo; snapshot antigo que
+aparece depois) e os testes foram acrescentados/reescritos.
+
 ## ADRs pendentes
 
 -   Algoritmo AEAD definitivo e estratégia de nonce (Fase 7).

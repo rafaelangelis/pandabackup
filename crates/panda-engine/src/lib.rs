@@ -15,12 +15,14 @@
 //! `failed`; com commit, `committed` (ou `degraded` se faltar algo).
 
 mod backup;
+pub mod history;
 
 pub use backup::{
     FolderBackup, FolderBackupResult, FolderSnapshotOutcome, KEPT_PREVIOUS, SkippedItem,
     backup_folder, create_snapshot_from_folder, is_transient,
 };
 
+pub use history::{IndexReport, index_history};
 use panda_catalog::{Catalog, CatalogError, SnapshotRecord, SnapshotStatus};
 use panda_repository::{
     AddedEntry, CommitOutcome, InitOutcome, Name, RecoveryReport, RepoError, Repository,
@@ -93,6 +95,8 @@ pub struct OpenedRepository {
     pub repo: Repository,
     pub recovery: RecoveryReport,
     pub sync: SyncReport,
+    /// Índice de versões completado na abertura (Fase 5).
+    pub history: IndexReport,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,10 +158,12 @@ pub fn open_repository(catalog: &Catalog, path: &Path) -> Result<OpenedRepositor
         )?;
     }
     let sync = sync_catalog(catalog, &repo)?;
+    let history = index_history(catalog, &repo)?;
     Ok(OpenedRepository {
         repo,
         recovery,
         sync,
+        history,
     })
 }
 
@@ -436,6 +442,7 @@ pub fn create_snapshot_from_files(
     })();
     let (entries, commit) =
         finish_snapshot(catalog, repo, &snapshot_id, written, |w| (&w.1, Some(0)))?;
+    history::index_after_commit(catalog, repo);
     Ok(SnapshotOutcome {
         snapshot_id,
         entries,

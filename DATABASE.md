@@ -115,7 +115,7 @@ O SQL acima é ilustrativo, não esquema final. Definir tratamento de
 `INTEGER` para tamanhos grandes, criptografia de campos, normalização e
 índices antes de congelar o esquema.
 
-## 8. Implementação atual (Fases 1–3)
+## 8. Implementação atual (Fases 1–5)
 
 Fundação (Fase 1), repositórios/snapshots (Fase 2, migração 0002) e
 origem dos snapshots (Fase 3, migração 0003).
@@ -264,3 +264,52 @@ Timestamps: texto RFC 3339 UTC com microssegundos (`2026-12-04T03:00:00.000000Z`
 - Migração de catálogo existente: cópia prévia verificada
   (`catalog-v3-pre-v4-….db`); tabelas novas vazias. Checksum congelado
   no teste `published_migration_checksums_are_frozen`.
+
+### 8.9 Esquema v5 (`0005_history.sql`, Fase 5)
+
+Índice de versões por arquivo. **É derivado**: pode ser apagado e refeito
+a partir dos manifests do repositório (o teste
+`the_index_is_rebuilt_identically_from_the_repository` confere que o
+índice refeito, inclusive num catálogo novo, é idêntico).
+
+- `snapshots` ganhou: `source_identity` (49 caracteres),
+  `source_label` (≤ 1024), `history_state` (`indexed`, `unreadable`;
+  nulo = ainda não indexado), `history_line` (chave da linha:
+  `id:<identidade>`, `path:<caminho>`, `label:<nome>` ou
+  `snap:<id>` para arquivos soltos), `history_previous` (FK → snapshot
+  anterior da mesma linha) e `history_indexed_at`. Índice
+  `snapshots_by_history_line`.
+- `file_changes` (`STRICT`): **só as mudanças** de cada snapshot em
+  relação ao anterior da mesma linha: `added`, `modified`, `metadata`
+  (só datas/atributos de arquivo; datas de pasta são ignoradas),
+  `renamed` (com `other_path` = de onde veio), `moved_out` (com
+  `other_path` = para onde foi), `deleted`, `not_copied` (com `reason`
+  e `detail`) e `returned` (copiado de novo depois de `not_copied`,
+  igual à última versão guardada: o item voltou ao backup, mas não é
+  versão nova). Quem volta depois de `not_copied` é comparado com a
+  última versão do índice (alterado → `modified`; só datas/atributos →
+  `metadata`); `added` só se nunca houve versão ou se o último fato foi a
+  exclusão. Item excluído enquanto estava `not_copied` gera `deleted`. Caminho em UTF-16LE (`BLOB`, preserva surrogates
+  isolados) mais `path_key` (sem diferenciar maiúsculas), tamanho, hash
+  do conteúdo, datas, atributos e File ID. `CHECK`s: tamanho par dos
+  BLOBs, `other_path` presente ⇔ `renamed`/`moved_out`, `reason`
+  presente ⇔ `not_copied`; único por snapshot + `path_key`. Índice
+  `file_changes_by_path(path_key, snapshot_id)`.
+- **Linhas.** Um snapshot entra na linha da mesma origem: primeiro pela
+  identidade da pasta (volume + File ID), depois pelo caminho completo
+  (só no catálogo), depois pelo nome da pasta (catálogo reconstruído com
+  snapshots v2, sem caminho nem identidade). Pasta apagada e recriada no
+  mesmo caminho tem outra identidade e vira **outra linha**; a CLI
+  mostra a mais recente e avisa das outras.
+- **Quando indexa.** Logo depois de cada commit (falha só gera aviso no
+  log; o backup já está seguro) e ao abrir o repositório, que completa o
+  que faltar (queda entre o commit e o índice: teste de queda real em
+  todos os pontos do protocolo). Se aparecer um snapshot **mais antigo**
+  que o último indexado (sincronização de outro catálogo, cópia parcial),
+  o índice do repositório é refeito do zero, na ordem certa. Manifest que
+  não pode ser lido marca o snapshot como `unreadable` (nada é inventado
+  para ele; o próximo compara com o último legível).
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v4-pre-v5-….db`); colunas novas nulas e `file_changes` vazia;
+  a primeira abertura de cada repositório preenche o índice. Checksum
+  congelado no teste `published_migration_checksums_are_frozen`.

@@ -46,28 +46,28 @@ pub fn sample_snapshot(repo: &mut Repository) -> String {
     let mut w = repo.begin_snapshot(&id, APP).unwrap();
     w.set_source_label(Some(Name::Text("Origem".into())))
         .unwrap();
-    w.add_directory(names(&["docs"]), Some(T_DIR), Some(0x2))
+    w.add_directory(names(&["docs"]), Some(T_DIR), Some(0x2), None)
         .unwrap();
     let c = w
         .capture_file(names(&["docs", "a.txt"]), &mut &b"alfa"[..])
         .unwrap()
         .unwrap();
-    w.push_file(c, Some(T_FILE), Some(0x1)).unwrap();
-    w.add_directory(names(&["docs", "sub"]), Some(T_DIR), Some(0))
+    w.push_file(c, Some(T_FILE), Some(0x1), None).unwrap();
+    w.add_directory(names(&["docs", "sub"]), Some(T_DIR), Some(0), None)
         .unwrap();
     let big = pattern(9 * 1024 * 1024 + 5, 3);
     let c = w
         .capture_file(names(&["docs", "sub", "grande.bin"]), &mut &big[..])
         .unwrap()
         .unwrap();
-    w.push_file(c, Some(T_FILE), Some(0)).unwrap();
-    w.add_directory(names(&["vazia"]), Some(T_DIR), Some(0))
+    w.push_file(c, Some(T_FILE), Some(0), None).unwrap();
+    w.add_directory(names(&["vazia"]), Some(T_DIR), Some(0), None)
         .unwrap();
     let c = w
         .capture_file(names(&["raiz.txt"]), &mut &b""[..])
         .unwrap()
         .unwrap();
-    w.push_file(c, Some(T_FILE), Some(0)).unwrap();
+    w.push_file(c, Some(T_FILE), Some(0), None).unwrap();
     w.add_skipped(
         names(&["docs", "link"]),
         panda_repository::SkipReason::Link,
@@ -114,7 +114,15 @@ pub fn walk(dir: &Path) -> Vec<PathBuf> {
 /// Copia o repositório-modelo da Fase 2 para `dest` e cria as pastas
 /// vazias que o Git não guarda.
 pub fn copy_fixture(dest: &Path) {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/repo-v1-fase2");
+    copy_named_fixture("repo-v1-fase2", dest);
+}
+
+/// Copia um repositório-fixture (gravado por uma fase anterior) e cria as
+/// pastas vazias que o Git não guarda.
+pub fn copy_named_fixture(name: &str, dest: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
     copy_dir(&src, dest);
     std::fs::create_dir_all(dest.join("journal")).unwrap();
     std::fs::create_dir_all(dest.join("tmp")).unwrap();

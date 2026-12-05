@@ -26,7 +26,7 @@ impl SnapshotStatus {
         }
     }
 
-    fn parse(s: &str) -> Result<Self, CatalogError> {
+    pub(crate) fn parse(s: &str) -> Result<Self, CatalogError> {
         Ok(match s {
             "pending" => Self::Pending,
             "committed" => Self::Committed,

@@ -38,7 +38,7 @@ fn init_status_verify_roundtrip() {
     assert!(o.status.success(), "{}", stderr(&o));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["report"]["created"], true);
-    assert_eq!(v["report"]["schemaVersion"], 4);
+    assert_eq!(v["report"]["schemaVersion"], 5);
     let id = v["info"]["catalogId"].as_str().unwrap().to_owned();
 
     let o = cli(base.path(), &["--json", "catalog", "init"]);
@@ -50,7 +50,7 @@ fn init_status_verify_roundtrip() {
     let o = cli(base.path(), &["--json", "catalog", "status"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["state"], "upToDate");
-    assert_eq!(v["schemaVersion"], 4);
+    assert_eq!(v["schemaVersion"], 5);
 
     let o = cli(base.path(), &["catalog", "verify"]);
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
@@ -351,7 +351,7 @@ fn folder_backup_and_verified_restore_end_to_end() {
     let id = list[0]["id"].as_str().unwrap().to_owned();
     let o = cli(base.path(), &["snapshot", "show", repo_s, &id]);
     assert!(stdout(&o).contains(r"[pasta] Fotos\2024"), "{}", stdout(&o));
-    assert!(stdout(&o).contains("(versão 2)"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("(versão 3)"), "{}", stdout(&o));
 
     let dest = base.path().join("restaurado");
     let dest_s = dest.to_str().unwrap();
@@ -604,6 +604,19 @@ fn monitor_add_run_status_and_remove() {
 
     let list = json(&cli(base.path(), &["--json", "snapshot", "list", repo_s]));
     assert_eq!(list.as_array().unwrap().len(), 2);
+    // Linha do tempo da pasta monitorada (Fase 5): versões do monitor e a
+    // lacuna da parada sem aviso.
+    let o = cli(base.path(), &["history", "timeline", repo_s, src_s]);
+    let out = stdout(&o);
+    assert!(o.status.success(), "{out}{}", stderr(&o));
+    assert!(out.contains("b.txt"), "{out}");
+    assert!(out.contains("Lacunas do monitor"), "{out}");
+    let b = src.join("b.txt");
+    let v = json(&cli(
+        base.path(),
+        &["--json", "history", "versions", repo_s, b.to_str().unwrap()],
+    ));
+    assert_eq!(v["entries"][0]["change"], "added");
     let o = cli(base.path(), &["monitor", "remove", &id]);
     assert!(
         stdout(&o).contains("Nenhum backup foi apagado"),
@@ -618,4 +631,143 @@ fn monitor_add_run_status_and_remove() {
         "{}",
         stderr(&o)
     );
+}
+
+#[test]
+fn history_versions_timeline_deleted_compare_and_restore_of_a_version() {
+    let base = tempfile::tempdir().unwrap();
+    let repo = base.path().join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let src = base.path().join("Docs");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    let rel = src.join("relatório.txt");
+    let rel_s = rel.to_str().unwrap();
+    let x = src.join("sub").join("x.txt");
+    let src_s = src.to_str().unwrap();
+    std::fs::write(&rel, b"versao 1").unwrap();
+    std::fs::write(&x, b"x").unwrap();
+    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    let backup = || {
+        let o = cli(base.path(), &["snapshot", "create", repo_s, "--dir", src_s]);
+        assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    };
+    backup();
+    std::fs::write(&rel, b"versao 2, maior").unwrap();
+    std::fs::remove_file(&x).unwrap();
+    backup();
+    let original = std::fs::read(&rel).unwrap();
+    let modified = std::fs::metadata(&rel).unwrap().modified().unwrap();
+
+    let v = json(&cli(
+        base.path(),
+        &["--json", "history", "versions", repo_s, rel_s],
+    ));
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1]["number"], 2);
+    assert_eq!(entries[1]["change"], "modified");
+    assert_eq!(v["existsNow"], true);
+    let o = cli(base.path(), &["history", "versions", repo_s, rel_s]);
+    assert!(stdout(&o).contains("conteúdo alterado"), "{}", stdout(&o));
+
+    let o = cli(base.path(), &["history", "timeline", repo_s, src_s]);
+    let out = stdout(&o);
+    assert!(
+        out.contains("excluído") && out.contains(r"sub\x.txt"),
+        "{out}"
+    );
+    let o = cli(
+        base.path(),
+        &[
+            "history",
+            "timeline",
+            repo_s,
+            src_s,
+            "--desde",
+            "31/12/2026",
+        ],
+    );
+    assert!(stderr(&o).contains("history.date"), "{}", stderr(&o));
+    let o = cli(
+        base.path(),
+        &["history", "timeline", repo_s, src_s, "--ate", "2000-01-01"],
+    );
+    assert!(stdout(&o).contains("Nenhuma mudança"), "{}", stdout(&o));
+
+    let d = json(&cli(base.path(), &["--json", "history", "deleted", repo_s]));
+    assert_eq!(d[0]["deleted"][0]["path"], r"sub\x.txt");
+    let c = json(&cli(
+        base.path(),
+        &["--json", "history", "compare", repo_s, rel_s, "1", "2"],
+    ));
+    assert_eq!(c["sameContent"], false);
+    assert_eq!(c["samePath"], true);
+
+    // Restaurar a versão 1 (e a de um arquivo excluído) em pastas novas.
+    let to = base.path().join("volta");
+    let o = cli(
+        base.path(),
+        &[
+            "restore",
+            repo_s,
+            "--file",
+            rel_s,
+            "--versao",
+            "1",
+            "--to",
+            to.to_str().unwrap(),
+        ],
+    );
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(
+        std::fs::read(to.join("relatório.txt")).unwrap(),
+        b"versao 1"
+    );
+    let to = base.path().join("volta-x");
+    let o = cli(
+        base.path(),
+        &[
+            "restore",
+            repo_s,
+            "--file",
+            x.to_str().unwrap(),
+            "--versao",
+            "1",
+            "--to",
+            to.to_str().unwrap(),
+        ],
+    );
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(std::fs::read(to.join("x.txt")).unwrap(), b"x");
+    // O original não foi tocado.
+    assert_eq!(std::fs::read(&rel).unwrap(), original);
+    assert_eq!(
+        std::fs::metadata(&rel).unwrap().modified().unwrap(),
+        modified
+    );
+
+    // Erros claros.
+    let to = base.path().join("nunca");
+    let to_s = to.to_str().unwrap();
+    let o = cli(
+        base.path(),
+        &[
+            "restore", repo_s, "--file", rel_s, "--versao", "9", "--to", to_s,
+        ],
+    );
+    assert!(stderr(&o).contains("history.no_version"), "{}", stderr(&o));
+    let o = cli(
+        base.path(),
+        &["restore", repo_s, "--file", rel_s, "--to", to_s],
+    );
+    assert_eq!(o.status.code(), Some(2), "falta --versao");
+    let fora = base.path().join("fora.txt");
+    let o = cli(
+        base.path(),
+        &["history", "versions", repo_s, fora.to_str().unwrap()],
+    );
+    assert!(stderr(&o).contains("history.not_found"), "{}", stderr(&o));
+    let o = cli(base.path(), &["history", "versions", repo_s, src_s]);
+    assert!(stderr(&o).contains("history.is_source"), "{}", stderr(&o));
+    assert!(!to.exists());
 }

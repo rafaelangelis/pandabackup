@@ -62,18 +62,31 @@ pub enum SnapshotCmd {
 }
 
 #[derive(Args, Debug)]
+#[command(group(ArgGroup::new("qual").required(true).args(["snapshot", "file"])))]
 pub struct RestoreArgs {
     /// Pasta do repositório.
     repo: PathBuf,
-    /// Identificador do snapshot.
-    snapshot: String,
+    /// Identificador do snapshot (ou use --file e --versao).
+    snapshot: Option<String>,
     /// Pasta nova onde o conteúdo será criado (não pode existir).
     #[arg(long, value_name = "PASTA")]
     to: PathBuf,
     /// Só este arquivo ou pasta do snapshot (ex.: "Fotos\2024"). Vai para
     /// dentro do destino com o próprio nome.
-    #[arg(long, value_name = "CAMINHO")]
+    #[arg(long, value_name = "CAMINHO", requires = "snapshot")]
     path: Option<PathBuf>,
+    /// Arquivo da origem (caminho completo, mesmo que já tenha sido
+    /// excluído) cuja versão será restaurada; veja `history versions`.
+    #[arg(
+        long,
+        value_name = "ARQUIVO",
+        requires = "versao",
+        conflicts_with = "snapshot"
+    )]
+    file: Option<PathBuf>,
+    /// Número da versão (de `history versions`).
+    #[arg(long, value_name = "N", requires = "file")]
+    versao: Option<u32>,
 }
 
 fn eng_err(e: EngineError) -> (&'static str, String) {
@@ -88,7 +101,7 @@ pub(crate) fn open_catalog(dirs: &AppDirs) -> Result<Catalog, (&'static str, Str
     Ok(cat)
 }
 
-fn open_repo(
+pub(crate) fn open_repo(
     json: bool,
     cat: &Catalog,
     path: &Path,
@@ -526,12 +539,54 @@ pub fn run_restore(json: bool, dirs: &AppDirs, args: &RestoreArgs) -> CmdResult 
             );
         }
     }
-    let req = RestoreRequest {
-        snapshot_id: &args.snapshot,
-        destination: &args.to,
-        selection,
+    let result = match (&args.snapshot, &args.file, args.versao) {
+        (Some(snapshot), _, _) => panda_engine::restore_snapshot(
+            &cat,
+            &opened.repo,
+            &RestoreRequest {
+                snapshot_id: snapshot,
+                destination: &args.to,
+                selection,
+            },
+        ),
+        (None, Some(file), Some(n)) => {
+            let history = crate::history_cmds::history_of(&cat, opened.repo.id(), file)?;
+            let Some(v) = history.version(n) else {
+                return Err((
+                    "history.no_version",
+                    format!(
+                        "o arquivo não tem a versão {n} (tem {}); veja `history versions`",
+                        history.versions().count()
+                    ),
+                ));
+            };
+            if !v.restorable {
+                return Err((
+                    "history.not_restorable",
+                    format!(
+                        "a versão {n} está num snapshot com problema ({}); escolha outra versão",
+                        v.row.status.as_str()
+                    ),
+                ));
+            }
+            if !json {
+                println!(
+                    "Restaurando a versão {n} de {} (backup de {}, snapshot {}).",
+                    v.path,
+                    panda_fs_windows::localtime::utc_text_local(&v.row.committed_at),
+                    v.row.snapshot_id
+                );
+            }
+            panda_engine::history::restore_version(&cat, &opened.repo, v, &args.to)
+        }
+        _ => {
+            return Err((
+                "cli.arguments",
+                "informe o snapshot, ou --file e --versao".to_owned(),
+            ));
+        }
     };
-    match panda_engine::restore_snapshot(&cat, &opened.repo, &req) {
+    match result {
         Ok(report) => {
             if json {
                 print_json(&report);

@@ -38,13 +38,19 @@ impl FileIdentity {
     }
 }
 
-/// Identidade do próprio caminho, sem seguir links. Só lê atributos.
+/// Identidade do próprio caminho, sem seguir links. Só lê atributos (não
+/// conflita com quem tem o arquivo aberto, mesmo sem compartilhar).
 pub fn identity_of(path: &Path) -> std::io::Result<FileIdentity> {
     let file = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(0x7)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
+    identity_of_file(&file)
+}
+
+/// Identidade de um arquivo já aberto.
+pub fn identity_of_file(file: &std::fs::File) -> std::io::Result<FileIdentity> {
     let h = file.as_raw_handle();
     // FileIdInfo: ID de 128 bits (NTFS e ReFS, Windows 8+).
     // SAFETY: estrutura zerada é válida (inteiros e arrays de bytes).

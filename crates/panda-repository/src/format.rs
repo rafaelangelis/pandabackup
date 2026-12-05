@@ -7,7 +7,10 @@
 //! Versões do manifest (REPOSITORY_FORMAT.md §10):
 //! - **1** (Fase 2): só arquivos, só conteúdo. Continua sendo lida.
 //! - **2** (Fase 3): pastas, datas, atributos básicos, nome da pasta de
-//!   origem e lista de itens não copiados. É a versão gravada agora.
+//!   origem e lista de itens não copiados. Continua sendo lida.
+//! - **3** (Fase 5): v2 + identidade da pasta de origem (volume + ID) e ID
+//!   de cada arquivo/pasta, para a linha do tempo reconhecer renomeações.
+//!   É a versão gravada agora.
 
 use crate::envelope::Id;
 use serde::{Deserialize, Serialize};
@@ -24,8 +27,31 @@ pub const PRESERVATION_V2: &str = "content-times-basic-attributes";
 /// Versões de manifest que esta build lê.
 pub const MANIFEST_V1: u16 = 1;
 pub const MANIFEST_V2: u16 = 2;
+pub const MANIFEST_V3: u16 = 3;
 /// Versão de manifest que esta build grava.
-pub const MANIFEST_VERSION: u16 = MANIFEST_V2;
+pub const MANIFEST_VERSION: u16 = MANIFEST_V3;
+
+/// O manifest desta versão é lido por esta build?
+pub const fn manifest_version_supported(v: u16) -> bool {
+    v == MANIFEST_V1 || v == MANIFEST_V2 || v == MANIFEST_V3
+}
+
+/// ID de arquivo/pasta no volume (128 bits) em hexadecimal minúsculo.
+pub fn file_id_text(id: u128) -> String {
+    format!("{id:032x}")
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `<volume 16 hex>:<id 32 hex>` (mesma forma do catálogo).
+pub fn is_source_identity(s: &str) -> bool {
+    s.split_once(':')
+        .is_some_and(|(v, f)| is_lower_hex(v, 16) && is_lower_hex(f, 32))
+}
 
 /// Atributos guardados e restaurados: somente leitura, oculto e sistema.
 pub const ATTRIBUTE_MASK: u32 = 0x1 | 0x2 | 0x4;
@@ -273,6 +299,43 @@ pub enum SkipReason {
 }
 
 impl SkipReason {
+    pub const ALL: [Self; 12] = [
+        Self::Link,
+        Self::CloudOnly,
+        Self::InUse,
+        Self::AccessDenied,
+        Self::ChangedDuringRead,
+        Self::InvalidName,
+        Self::NameCollision,
+        Self::TooDeep,
+        Self::Vanished,
+        Self::Repository,
+        Self::Unsupported,
+        Self::ReadError,
+    ];
+
+    /// Nome estável (o mesmo do manifest).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::CloudOnly => "cloudOnly",
+            Self::InUse => "inUse",
+            Self::AccessDenied => "accessDenied",
+            Self::ChangedDuringRead => "changedDuringRead",
+            Self::InvalidName => "invalidName",
+            Self::NameCollision => "nameCollision",
+            Self::TooDeep => "tooDeep",
+            Self::Vanished => "vanished",
+            Self::Repository => "repository",
+            Self::Unsupported => "unsupported",
+            Self::ReadError => "readError",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == s)
+    }
+
     /// Texto para o usuário.
     pub const fn describe(self) -> &'static str {
         match self {
@@ -372,6 +435,10 @@ pub struct Entry {
     /// Manifest v2: só os bits de [`ATTRIBUTE_MASK`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributes: Option<u32>,
+    /// Manifest v3: ID do arquivo/pasta no volume da origem
+    /// ([`file_id_text`]); ausente quando não pôde ser lido.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
 }
 
 impl Entry {
@@ -398,6 +465,14 @@ impl Entry {
             && (self.kind != EntryKind::File || self.times.is_some() || self.attributes.is_some())
         {
             return Err("campo não existe na versão 1".into());
+        }
+        if let Some(id) = &self.file_id {
+            if version < MANIFEST_V3 {
+                return Err("ID de arquivo não existe antes da versão 3".into());
+            }
+            if !is_lower_hex(id, 32) {
+                return Err("ID de arquivo inválido".into());
+            }
         }
         if self.attributes.is_some_and(|a| a & !ATTRIBUTE_MASK != 0) {
             return Err("atributos fora do conjunto suportado".into());
@@ -448,7 +523,12 @@ pub struct Manifest {
     /// catálogo cifrado).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_label: Option<Name>,
-    /// Em v2, as pastas vêm antes do que está dentro delas.
+    /// Manifest v3: identidade da pasta de origem (volume + ID,
+    /// [`is_source_identity`]). Liga snapshots da mesma pasta mesmo que o
+    /// caminho ou a letra da unidade mudem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<String>,
+    /// A partir da v2, as pastas vêm antes do que está dentro delas.
     pub entries: Vec<Entry>,
     /// Manifest v2: itens da origem que não foram copiados.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -464,7 +544,7 @@ impl Manifest {
     ) -> Result<(), InvalidRecord> {
         const R: &str = "manifest";
         let v = self.format_version;
-        if v != MANIFEST_V1 && v != MANIFEST_V2 {
+        if !manifest_version_supported(v) {
             return Err(invalid(R, format!("versão {v} não suportada")));
         }
         if self.repository_id != repository_id {
@@ -484,6 +564,17 @@ impl Manifest {
         if v == MANIFEST_V1 && (self.source_label.is_some() || !self.skipped.is_empty()) {
             return Err(invalid(R, "campo não existe na versão 1"));
         }
+        if let Some(sid) = &self.source_identity {
+            if v < MANIFEST_V3 {
+                return Err(invalid(
+                    R,
+                    "identidade da origem não existe antes da versão 3",
+                ));
+            }
+            if !is_source_identity(sid) {
+                return Err(invalid(R, "identidade da origem inválida"));
+            }
+        }
         if let Some(label) = &self.source_label {
             label
                 .validate()
@@ -495,7 +586,7 @@ impl Manifest {
             e.validate(segment_size, v)
                 .map_err(|r| invalid(R, format!("entrada {i}: {r}")))?;
             let key = path_key(&e.path);
-            if v == MANIFEST_V2 && key.len() > 1 && seen.get(&key[..key.len() - 1]) != Some(&true) {
+            if v >= MANIFEST_V2 && key.len() > 1 && seen.get(&key[..key.len() - 1]) != Some(&true) {
                 return Err(invalid(
                     R,
                     format!("entrada {i}: a pasta que a contém não vem antes"),
@@ -624,6 +715,7 @@ mod tests {
                 .collect(),
             times: None,
             attributes: None,
+            file_id: None,
         }
     }
 
@@ -639,6 +731,7 @@ mod tests {
                 modified: 2,
             }),
             attributes: Some(0),
+            file_id: None,
         }
     }
 
@@ -657,6 +750,7 @@ mod tests {
                 PRESERVATION_V2.into()
             },
             source_label: None,
+            source_identity: None,
             entries,
             skipped: Vec::new(),
         }
@@ -740,9 +834,48 @@ mod tests {
         let mut m = manifest(MANIFEST_V1, vec![]);
         m.preservation = PRESERVATION_V2.into();
         assert!(m.validate(REPO, SNAP, 10).is_err());
-        for v in [0, 3] {
+        for v in [0, 4] {
             assert!(manifest(v, vec![]).validate(REPO, SNAP, 10).is_err());
         }
+    }
+
+    #[test]
+    fn version_3_identities_are_checked_and_absent_before() {
+        let mut f = entry(0, &[]);
+        f.file_id = Some(file_id_text(0x1234));
+        let mut d = dir(&["d"]);
+        d.file_id = Some(file_id_text(7));
+        let mut m = manifest(MANIFEST_V3, vec![d.clone(), f.clone()]);
+        m.source_identity = Some(format!("{:016x}:{}", 0xabcu64, file_id_text(9)));
+        m.validate(REPO, SNAP, 10).unwrap();
+        // Formas inválidas.
+        for bad in [
+            "ABC",
+            "",
+            "0g000000000000000000000000000000",
+            &"0".repeat(31),
+        ] {
+            let mut x = m.clone();
+            x.entries[1].file_id = Some(bad.into());
+            assert!(x.validate(REPO, SNAP, 10).is_err(), "{bad:?}");
+        }
+        for bad in ["x", "0000000000000000:00", &file_id_text(1)] {
+            let mut x = m.clone();
+            x.source_identity = Some(bad.into());
+            assert!(x.validate(REPO, SNAP, 10).is_err(), "{bad:?}");
+        }
+        // Campos v3 recusados em v1/v2.
+        for v in [MANIFEST_V1, MANIFEST_V2] {
+            let mut x = manifest(v, vec![f.clone()]);
+            assert!(x.validate(REPO, SNAP, 10).is_err());
+            x.entries[0].file_id = None;
+            x.source_identity = m.source_identity.clone();
+            assert!(x.validate(REPO, SNAP, 10).is_err());
+        }
+        // v3 sem IDs (não puderam ser lidos) continua válido.
+        manifest(MANIFEST_V3, vec![entry(0, &[])])
+            .validate(REPO, SNAP, 10)
+            .unwrap();
     }
 
     #[test]
@@ -764,6 +897,18 @@ mod tests {
         let m: Manifest = serde_json::from_str(json).unwrap();
         m.validate(REPO, SNAP, 10).unwrap();
         assert_eq!(m.entries[0].content_hash.as_deref(), Some(&*"0".repeat(64)));
+    }
+
+    #[test]
+    fn skip_reason_names_match_the_manifest() {
+        for r in SkipReason::ALL {
+            assert_eq!(
+                serde_json::to_value(r).unwrap(),
+                serde_json::Value::String(r.as_str().into())
+            );
+            assert_eq!(SkipReason::from_name(r.as_str()), Some(r));
+        }
+        assert_eq!(SkipReason::from_name("x"), None);
     }
 
     #[test]

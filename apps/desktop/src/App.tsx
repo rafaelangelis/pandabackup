@@ -56,8 +56,8 @@ export function App() {
       <main className="content" aria-busy={diag === null}>
         <p className="notice">
           Esta versão contém a base técnica e um repositório experimental, sem criptografia, com
-          backup de pastas, restauração e monitoramento contínuo disponíveis só pela linha de comando
-          (Fase 4). Ainda não há telas de backup.
+          backup de pastas, restauração, monitoramento contínuo, versões por arquivo e linha do tempo
+          disponíveis só pela linha de comando (Fase 5). Ainda não há telas de backup.
         </p>
 
         {loadError && (

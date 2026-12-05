@@ -14,10 +14,12 @@
 //! O catálogo **não** é a única fonte da verdade: nas próximas fases ele
 //! deverá poder ser reconstruído a partir dos manifests do repositório.
 
+mod history;
 pub mod migrations;
 mod monitor;
 mod records;
 
+pub use history::{ChangeKind, ChangeRow, FileChange, HistoryLine, HistoryRecord, HistorySnapshot};
 pub use monitor::{
     EnqueueOutcome, Gap, GapReason, MonitorState, MonitoredFolder, NewMonitoredFolder, QueuedEvent,
     RemovedFolder,

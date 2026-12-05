@@ -29,7 +29,7 @@
 
 use crate::{EngineError, finish_snapshot, source_err};
 use panda_catalog::Catalog;
-use panda_fs_windows::identity::{FileIdentity, identity_of};
+use panda_fs_windows::identity::{FileIdentity, identity_of, identity_of_file};
 use panda_fs_windows::reparse::{FILE_ATTRIBUTE_REPARSE_POINT, is_name_surrogate, reparse_tag};
 use panda_repository::format::{self, ATTRIBUTE_MASK, Entry, Manifest};
 use panda_repository::{
@@ -202,6 +202,12 @@ pub fn backup_folder(
         .map(Name::from_os)
         .filter(|n| n.validate().is_ok());
     let base = req.base.map(BaseIndex::new);
+    // Manifest v3: identidade da pasta (liga os snapshots dela na linha do
+    // tempo mesmo se o caminho mudar). Sem ela, o snapshot vale igual.
+    let source_identity = match req.expected_root {
+        Some(id) => Some(id.to_text()),
+        None => identity_of(folder).ok().map(FileIdentity::to_text),
+    };
 
     enum Written {
         Committed(CommitOutcome, Walked),
@@ -229,6 +235,7 @@ pub fn backup_folder(
         let walked = walk
             .writer
             .set_source_label(label)
+            .and_then(|()| walk.writer.set_source_identity(source_identity))
             .map_err(EngineError::from)
             .and_then(|()| walk.run(root_children))
             .and_then(|()| match req.expected_root {
@@ -286,6 +293,7 @@ pub fn backup_folder(
     let (commit, out) = finish_snapshot(catalog, repo, &snapshot_id, written, |w| {
         (&w.0, Some(w.1.skipped.len() as u64))
     })?;
+    crate::history::index_after_commit(catalog, repo);
     tracing::info!(
         snapshot = %snapshot_id,
         files = out.files,
@@ -523,17 +531,17 @@ impl Walk<'_, '_, '_> {
         // snapshot-base já acusa o problema).
         let inside = base.inside(key);
         self.writer
-            .add_directory(rel.to_vec(), dir.times, dir.attributes)?;
+            .add_directory(rel.to_vec(), dir.times, dir.attributes, base_id(dir))?;
         self.seen_keys.insert(key.to_vec());
         self.out.directories += 1;
         for e in inside {
             let k = format::path_key(&e.path);
             if e.is_dir() {
                 self.writer
-                    .add_directory(e.path.clone(), e.times, e.attributes)?;
+                    .add_directory(e.path.clone(), e.times, e.attributes, base_id(e))?;
                 self.out.directories += 1;
             } else {
-                match self.writer.push_existing(e, e.times, e.attributes) {
+                match self.writer.push_existing(e, e.times, e.attributes, None) {
                     Ok(a) => {
                         self.out.files += 1;
                         self.out.bytes += a.size;
@@ -642,8 +650,9 @@ impl Walk<'_, '_, '_> {
             if !same {
                 self.out.changed = true;
             }
+            let id = identity_of(&child.path).ok().map(|i| i.file_id);
             self.writer
-                .add_directory(rel.clone(), Some(times), Some(a))?;
+                .add_directory(rel.clone(), Some(times), Some(a), id)?;
             self.seen_keys.insert(key);
             self.out.directories += 1;
             return Ok(Some(Frame { rel, children }));
@@ -670,7 +679,9 @@ impl Walk<'_, '_, '_> {
             && b.times == Some(times)
             && !self.dirty.contains(&key)
         {
-            match self.writer.push_existing(&b, Some(times), Some(a)) {
+            // Só o ID (abertura sem ler conteúdo); sem ele, fica o anterior.
+            let id = identity_of(&child.path).ok().map(|i| i.file_id);
+            match self.writer.push_existing(&b, Some(times), Some(a), id) {
                 Ok(added) => {
                     if b.attributes != Some(a) {
                         self.out.changed = true;
@@ -723,7 +734,7 @@ impl Walk<'_, '_, '_> {
             let kept = if b.is_dir() {
                 self.keep_previous_tree(&rel, key)?
             } else {
-                match self.writer.push_existing(&b, b.times, b.attributes) {
+                match self.writer.push_existing(&b, b.times, b.attributes, None) {
                     Ok(a) => {
                         self.out.files += 1;
                         self.out.bytes += a.size;
@@ -748,6 +759,14 @@ impl Walk<'_, '_, '_> {
         self.skip(rel, reason, (!detail.is_empty()).then_some(detail));
         Ok(None)
     }
+}
+
+/// ID gravado no snapshot-base (manifest v3), para manter numa pasta que
+/// não pôde ser relida.
+fn base_id(e: &Entry) -> Option<u128> {
+    e.file_id
+        .as_deref()
+        .and_then(|s| u128::from_str_radix(s, 16).ok())
 }
 
 /// Resultado da captura de um arquivo: entrada adicionada (com as datas e
@@ -813,7 +832,8 @@ pub(crate) fn capture(
     }
     let attrs = before.file_attributes() & ATTRIBUTE_MASK;
     let times = times_of(&before);
-    let added = writer.push_file(captured, Some(times), Some(attrs))?;
+    let id = identity_of_file(&file).ok().map(|i| i.file_id);
+    let added = writer.push_file(captured, Some(times), Some(attrs), id)?;
     Ok(Ok((added, times, attrs)))
 }
 

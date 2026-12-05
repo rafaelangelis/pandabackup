@@ -577,17 +577,22 @@ fn directories_metadata_and_skipped_items_roundtrip() {
         created: 133_000_000_000_000_000,
         modified: 133_000_000_000_000_123,
     };
-    w.add_directory(names(&["vazia"]), Some(t), Some(0x2))
+    w.add_directory(names(&["vazia"]), Some(t), Some(0x2), None)
         .unwrap();
-    w.add_directory(names(&["sub"]), Some(t), Some(0)).unwrap();
-    w.add_directory(names(&["sub", "mais"]), None, None)
+    w.add_directory(names(&["sub"]), Some(t), Some(0), None)
+        .unwrap();
+    w.add_directory(names(&["sub", "mais"]), None, None, None)
         .unwrap();
     let c = w
         .capture_file(names(&["sub", "mais", "a.txt"]), &mut &b"abc"[..])
         .unwrap()
         .unwrap();
     // Bits fora do conjunto suportado são descartados (só 0x1|0x2|0x4).
-    w.push_file(c, Some(t), Some(0x1 | 0x20)).unwrap();
+    w.push_file(c, Some(t), Some(0x1 | 0x20), Some(0xABCD))
+        .unwrap();
+    assert!(w.set_source_identity(Some("x".into())).is_err());
+    w.set_source_identity(Some(format!("{:016x}:{:032x}", 0x1234u64, 0x99u128)))
+        .unwrap();
     w.add_skipped(
         names(&["sub", "link"]),
         SkipReason::Link,
@@ -599,13 +604,21 @@ fn directories_metadata_and_skipped_items_roundtrip() {
     assert_eq!(out.commit.object_count, 1);
 
     let (_, m) = repo.read_snapshot(&id).unwrap();
-    assert_eq!(m.format_version, format::MANIFEST_V2);
+    assert_eq!(m.format_version, format::MANIFEST_V3);
     assert_eq!(m.preservation, format::PRESERVATION_V2);
     assert_eq!(m.source_label, Some(Name::Text("Documentos".into())));
     assert_eq!(m.file_count(), 1);
     let file = m.entries.iter().find(|e| !e.is_dir()).unwrap();
     assert_eq!(file.times, Some(t));
     assert_eq!(file.attributes, Some(0x1));
+    assert_eq!(
+        file.file_id.as_deref(),
+        Some(&*format!("{:032x}", 0xABCDu128))
+    );
+    assert_eq!(
+        m.source_identity.as_deref(),
+        Some(&*format!("{:016x}:{:032x}", 0x1234u64, 0x99u128))
+    );
     assert_eq!(m.skipped.len(), 1);
     assert_eq!(m.skipped[0].reason, SkipReason::Link);
     assert_eq!(
@@ -615,7 +628,7 @@ fn directories_metadata_and_skipped_items_roundtrip() {
     let v = repo.verify(VerifyLevel::Full).unwrap();
     assert!(v.is_ok(), "{v:?}");
     assert_eq!(v.snapshots[0].skipped_count, Some(1));
-    assert_eq!(v.snapshots[0].manifest_version, Some(2));
+    assert_eq!(v.snapshots[0].manifest_version, Some(3));
 }
 
 #[test]
@@ -624,7 +637,7 @@ fn entries_need_their_folder_first_and_unique_names() {
     let (mut repo, _) = Repository::open(&root).unwrap();
     let mut w = repo.begin_snapshot(&sid(), APP).unwrap();
     assert_eq!(
-        w.add_directory(names(&["a", "b"]), None, None)
+        w.add_directory(names(&["a", "b"]), None, None, None)
             .unwrap_err()
             .code(),
         "repo.invalid_entry_path"
@@ -637,9 +650,12 @@ fn entries_need_their_folder_first_and_unique_names() {
     );
     w.add_file(names(&["a"]), &mut &b"x"[..]).unwrap();
     // "a" é arquivo: não serve de pasta, e o nome não pode repetir.
-    assert!(w.add_directory(names(&["a", "b"]), None, None).is_err());
+    assert!(
+        w.add_directory(names(&["a", "b"]), None, None, None)
+            .is_err()
+    );
     assert_eq!(
-        w.add_directory(names(&["A"]), None, None)
+        w.add_directory(names(&["A"]), None, None, None)
             .unwrap_err()
             .code(),
         "repo.duplicate_path"
@@ -712,7 +728,7 @@ fn manifest_from_a_future_version_is_reported_as_unsupported_not_corrupt() {
     let (repo, _) = Repository::open(&root).unwrap();
     let snap = sid();
     let json = format!(
-        r#"{{"formatVersion":3,"repositoryId":"{}","snapshotId":"{snap}","createdAt":"t","preservation":"x","entries":[],"campoNovo":1}}"#,
+        r#"{{"formatVersion":4,"repositoryId":"{}","snapshotId":"{snap}","createdAt":"t","preservation":"x","entries":[],"campoNovo":1}}"#,
         repo.id()
     );
     let (bytes, mid) = envelope::seal(Kind::Manifest, json.as_bytes());
@@ -760,19 +776,19 @@ fn carried_entries_need_their_objects_and_keep_current_metadata() {
     let second = sid();
     let mut w = repo.begin_snapshot(&second, APP).unwrap();
     for e in &m1.entries {
-        w.push_existing(e, Some(t), Some(0x2)).unwrap();
+        w.push_existing(e, Some(t), Some(0x2), None).unwrap();
     }
     // Pasta não pode ser "reaproveitada" (vai por add_directory).
     let mut dir = m1.entries[0].clone();
     dir.path = name("pasta");
     dir.kind = EntryKind::Directory;
     assert!(matches!(
-        w.push_existing(&dir, None, None),
+        w.push_existing(&dir, None, None, None),
         Err(RepoError::InvalidEntryPath(_))
     ));
     // Caminho repetido continua recusado.
     assert!(matches!(
-        w.push_existing(&m1.entries[1], None, None),
+        w.push_existing(&m1.entries[1], None, None, None),
         Err(RepoError::DuplicatePath(_))
     ));
     let out = w.commit().unwrap();
@@ -794,7 +810,9 @@ fn carried_entries_need_their_objects_and_keep_current_metadata() {
     std::fs::remove_file(&b_obj).unwrap();
     let third = sid();
     let mut w = repo.begin_snapshot(&third, APP).unwrap();
-    let err = w.push_existing(&m1.entries[1], None, None).unwrap_err();
+    let err = w
+        .push_existing(&m1.entries[1], None, None, None)
+        .unwrap_err();
     assert_eq!(err.code(), "repo.object_missing");
     w.abandon().unwrap();
     assert!(!committed_ids(&repo).contains(&third));

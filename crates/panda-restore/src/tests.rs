@@ -33,6 +33,7 @@ fn entry(path: &[&str], dir: bool) -> Entry {
         segments: Vec::new(),
         times: None,
         attributes: None,
+        file_id: None,
     }
 }
 

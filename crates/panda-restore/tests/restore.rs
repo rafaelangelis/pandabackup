@@ -287,7 +287,7 @@ fn unicode_long_names_and_long_paths_roundtrip() {
             "{i}-{}",
             "ç".repeat(60)
         )));
-        w.add_directory(path.clone(), None, None).unwrap();
+        w.add_directory(path.clone(), None, None, None).unwrap();
     }
     let long_name = format!("{}.txt", "x".repeat(251));
     let tricky = [
@@ -326,4 +326,54 @@ fn unicode_long_names_and_long_paths_roundtrip() {
     }
     let lone = panda_repository::Name::from_utf16(&[0x61, 0xD800, 0x62]).to_os();
     assert_eq!(std::fs::read(deep.join(lone)).unwrap(), b"wtf16");
+}
+
+#[test]
+fn phase_3_repository_v2_still_lists_verifies_and_restores() {
+    // Gravado pelo binário da Fase 3 (commit 694e664): dois snapshots da
+    // mesma pasta, com subpasta, pasta vazia, nomes Unicode e uma junction
+    // (não copiada). Ver tests/fixtures/README.md.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    copy_named_fixture("repo-v2-fase3", &root);
+    let (repo, _) = Repository::open(&root).unwrap();
+    let v = repo.verify(VerifyLevel::Full).unwrap();
+    assert!(v.is_ok(), "{v:?}");
+    assert_eq!(v.snapshots.len(), 2);
+    assert!(v.snapshots.iter().all(|s| s.manifest_version == Some(2)));
+    let first = "ba9564e7-cf16-4689-ae73-53eba4d72e69";
+    let second = "d852b9b8-1574-4647-a04d-2487bdb0ee8b";
+    let foto: Vec<u8> = (0..4).flat_map(|_| 0u8..=255).collect();
+
+    let dest = dir.path().join("r1");
+    let r = restore(&repo, &req(first, &dest)).unwrap();
+    assert_eq!(r.manifest_version, 2);
+    assert_eq!((r.files, r.directories), (3, 2));
+    assert_eq!(r.not_in_backup.len(), 1);
+    assert_eq!(r.not_in_backup[0].reason, SkipReason::Link);
+    assert!(r.metadata_warnings.is_empty());
+    assert_eq!(
+        std::fs::read(dest.join("relatório.txt")).unwrap(),
+        "versão 1\r\n".as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(dest.join("Fotos 2024").join("foto.bin")).unwrap(),
+        foto
+    );
+    assert_eq!(
+        std::fs::read(dest.join("日本語 ✓.txt")).unwrap(),
+        "japonês".as_bytes()
+    );
+    assert!(dest.join("vazia").is_dir());
+    assert!(!dest.join("atalho").exists());
+
+    let dest = dir.path().join("r2");
+    let r = restore(&repo, &req(second, &dest)).unwrap();
+    assert_eq!((r.files, r.directories), (3, 2));
+    assert_eq!(
+        std::fs::read(dest.join("relatório.txt")).unwrap(),
+        "versão 2 da Fase 3\r\n".as_bytes()
+    );
+    assert_eq!(std::fs::read(dest.join("novo.txt")).unwrap(), b"novo");
+    assert!(!dest.join("日本語 ✓.txt").exists());
 }

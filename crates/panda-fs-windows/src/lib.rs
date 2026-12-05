@@ -18,6 +18,7 @@ pub mod attributes;
 pub mod console;
 pub mod dirs;
 pub mod identity;
+pub mod localtime;
 pub mod lock;
 pub mod reparse;
 pub mod watch;

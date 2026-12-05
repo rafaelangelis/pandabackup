@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–4)
+## 10. Cobertura atual (Fases 1–5)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -107,6 +107,13 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Monitor (ponta a ponta, disco real) | todas as operações num ciclo, restauração idêntica à pasta, fila vazia, nenhum snapshot sem mudança; alterações com o monitor desligado + lacuna `stopped`; 1500 arquivos com perda de eventos → lacuna e snapshot com todos; fila de 5 → lacuna e nada perdido; pasta renomeada (indisponível, nada gravado), pasta impostora (recusada), volta com alterações; `subst` desconectado/trocado/reconectado; arquivo travado → versão anterior + nova tentativa → versão nova; repositório dentro da pasta não se realimenta; cadastro recusa pasta inexistente, arquivo, junction, pasta do repositório e pasta de dados do app |
 | Quedas do monitor | processo filho encerrado sem destrutores com aviso na fila, depois do commit do snapshot e depois de fechar o ciclo; ao reiniciar: repositório íntegro (verificação completa), nenhum snapshot `pending`, lacuna `interrupted`, fila vazia e último snapshot igual à pasta |
 | CLI (Fase 4) | `monitor add` (tempo inválido, pasta de dados recusada, duplicada), `run` em processo real com aviso de formato experimental, segundo `run` recusado, queda (estado continua `active`), reinício com lacuna, `status`, `remove` sem apagar snapshots, `run` sem pastas |
+| Manifest v3 | `fileId` e `sourceIdentity` validados (hex minúsculo, tamanhos) e recusados em v1/v2; versão 4 = "não suportada"; nomes dos motivos de "não copiado" iguais aos do manifest |
+| Compatibilidade (Fase 5) | repositório gravado pelo binário da Fase 3 (fixture imutável `repo-v2-fase3`, 2 snapshots): listar, verificar completo, restaurar os dois byte a byte, junction listada como não copiada; v1 e v2 indexados na linha do tempo (os dois snapshots v2 ligados pelo nome da pasta) |
+| Catálogo v5 | migração v4 → v5 com cópia prévia e índice vazio; gravar/consultar por caminho e por prefixo de pasta (sem pegar `pastas\` ao pedir `pasta`); `CHECK`s do esquema recusam linhas inválidas; apagar o índice |
+| Comparação entre snapshots | primeiro snapshot; nada muda (inclusive data de pasta); ID que saiu do caminho = renomeação mesmo com o caminho antigo recriado; cópia e hard link novo não são renomeação; hard links antigos ambíguos; sem ID = excluído + criado; arquivo trocado por pasta; "não copiado" ≠ "excluído"; versão anterior mantida não é mudança; linhas por identidade → caminho → nome |
+| Versões por arquivo (disco real) | 4 versões (conteúdo, só atributo, atributo + conteúdo): restaurar 1ª, do meio e última numa pasta nova, só o arquivo, com o atributo daquela época; original intacto (conteúdo, data, atributos e File ID); busca sem diferenciar maiúsculas; exclusão mantém versões restauráveis e aparece em "excluídos" (também numa subpasta que não existe mais); recriar continua a mesma história; renomear, mover e renomear a pasta seguem o arquivo e a versão antiga volta com o nome antigo; salvar por temporário + troca = mesmo arquivo; arquivo travado = "não copiado", não "excluído"; versão de snapshot degradado não restaurável (recusada sem criar o destino); pasta recriada no mesmo caminho = outra linha, avisada |
+| Índice | refeito do zero idêntico (mesmo catálogo e catálogo novo; pasta achada pela identidade sem o caminho); snapshot mais antigo que aparece depois → índice refeito na ordem certa; segunda indexação não faz nada; queda real entre o commit e o índice em todos os pontos do protocolo → índice completado ao abrir |
+| CLI (Fase 5) | `history versions/timeline/deleted/compare` (texto e JSON), `--desde`/`--ate` (data inválida recusada), `restore --file --versao` (inclusive de arquivo excluído), original intacto, versão inexistente, falta de `--versao`, caminho fora das origens, a própria pasta de origem; monitor + linha do tempo (versões do monitor e lacuna da parada sem aviso) |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
@@ -145,3 +152,39 @@ conferência grava o arquivo criado enquanto estava fora; processo
 encerrado à força + alteração + reinício → lacuna "interrompido" e backup
 em 0,8 s. Restauração do último snapshot: 504 arquivos, 0 diferenças
 de SHA-256 contra a pasta; `repo verify --full` OK.
+
+Testes de mutação da Fase 5 (script que aplica cada mutação, roda os
+testes de `panda-engine` e `panda-cli` e restaura o arquivo; todas
+detectadas por **teste que falhou**, nenhuma por erro de compilação):
+renomeação ignorada → teste do caminho antigo recriado; ID que continua
+no caminho antigo virar renomeação → teste de hard link novo (acrescentado
+antes da rodada, porque a revisão mostrou que nenhum teste cobria o caso); exclusões não registradas → teste
+da CLI; "não copiado" virar "excluído" → teste de comparação; mudança só
+de datas/atributos ignorada → teste das versões; versão de snapshot
+degradado restaurável → teste de snapshot degradado; restaurar versão
+trazer o snapshot inteiro → teste da CLI; sem reconstrução quando aparece
+snapshot mais antigo → teste de ordem (reescrito antes da rodada: a
+primeira versão apagava o índice inteiro e não exercitava a regra);
+backup de pasta sem indexar → 10 testes de histórico; abrir o
+repositório sem completar o índice → teste de quedas; arquivo que volta
+depois de "não copiado" virar "criado", volta sem mudança não
+registrada → teste do arquivo travado e teste de reconstrução; excluído
+enquanto "não copiado" sumir sem registro → teste de comparação.
+
+Demonstração manual da Fase 5 (build release, disco D:, pasta com 2002
+arquivos em 20 pastas, 171 273 225 bytes incluindo 100 MiB aleatório):
+20 backups com `snapshot create --dir` (primeiro 8,8 s; seguintes
+2,6–6,0 s, média 4,2 s), com 10 alterações por backup, 5 renomeações,
+uma pasta movida, 21 exclusões e um arquivo travado num backup. Linha do
+tempo da pasta inteira: 2469 linhas; `history deleted`: 21 excluídos;
+arquivo travado: "não copiado" e depois "copiado de novo, sem mudança";
+renomeado: v2 "renomeado/movido (antes: pasta1\arq0.bin)". Cada
+comando `history` leva 4,1–4,6 s, quase tudo da abertura do repositório
+(`snapshot list` sozinho: 3,8–4,4 s, conferência rápida dos 20
+snapshots, existente desde a Fase 2); índice dos 20 snapshots do zero
+num catálogo novo: +0,3–0,6 s. Restaurações de versão (v1, v10, arquivo
+excluído, 100 MiB): 4,9–5,1 s cada. Conferência independente com
+SHA-256 (PowerShell, sem o código do PANDA) contra cópias feitas antes
+das alterações: 4 de 4 iguais; original intacto (hash e data). Linha do
+tempo idêntica no catálogo novo; `repo verify --full` OK (14,8 s).
+Catálogo: 1,2 MB.

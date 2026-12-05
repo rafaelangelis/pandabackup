@@ -9,6 +9,7 @@
 //! apagados.
 #![allow(clippy::print_stdout)]
 
+mod history_cmds;
 mod monitor_cmds;
 mod repo_cmds;
 
@@ -58,6 +59,9 @@ enum Command {
     /// Monitoramento contínuo: backup automático depois de cada alteração.
     #[command(subcommand)]
     Monitor(monitor_cmds::MonitorCmd),
+    /// Versões por arquivo, linha do tempo de pastas e arquivos excluídos.
+    #[command(subcommand)]
+    History(history_cmds::HistoryCmd),
 }
 
 #[derive(Subcommand, Debug)]
@@ -141,6 +145,7 @@ fn run(cli: &Cli, dirs: &AppDirs) -> CmdResult {
         Command::Snapshot(cmd) => repo_cmds::run_snapshot(cli.json, dirs, cmd),
         Command::Restore(args) => repo_cmds::run_restore(cli.json, dirs, args),
         Command::Monitor(cmd) => monitor_cmds::run(cli.json, dirs, cmd),
+        Command::History(cmd) => history_cmds::run(cli.json, dirs, cmd),
         Command::Catalog(CatalogCmd::Sync { repo }) => repo_cmds::run_sync(cli.json, dirs, repo),
         Command::Paths => {
             #[derive(Serialize)]

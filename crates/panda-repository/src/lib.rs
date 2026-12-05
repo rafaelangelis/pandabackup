@@ -521,9 +521,7 @@ impl Repository {
             format_version: u16,
         }
         let probe: VersionProbe = parse_json(payload, "manifest")?;
-        if probe.format_version != format::MANIFEST_V1
-            && probe.format_version != format::MANIFEST_V2
-        {
+        if !format::manifest_version_supported(probe.format_version) {
             return Err(RepoError::UnsupportedRecordVersion {
                 record: "manifest",
                 version: probe.format_version,

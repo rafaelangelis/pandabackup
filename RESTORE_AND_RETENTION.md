@@ -77,3 +77,36 @@ commit.
 - Verificação da restauração: releitura do arquivo gravado. A releitura
   pode vir do cache do Windows (não prova que o setor físico está bom);
   um restore drill completo com mídia separada é da Fase 11/13.
+
+## 8. Versões por arquivo e linha do tempo (Fase 5)
+
+- **Versão** = um snapshot em que o arquivo foi criado, teve o conteúdo
+  alterado, só datas/atributos alterados, ou foi renomeado/movido.
+  Versões são numeradas (v1, v2, …) por arquivo. Exclusão, "saiu para
+  outro caminho", "não copiado neste backup" e "copiado de novo, sem
+  mudança" aparecem na história, mas **não** são versões (não há conteúdo
+  novo nelas).
+- `history versions <repo> <arquivo>`: todas as versões, inclusive de
+  arquivo já excluído e com os nomes antigos (renomeações seguidas pelo
+  File ID, até 64 passos para trás).
+- `history timeline <repo> <pasta> [--desde AAAA-MM-DD] [--ate AAAA-MM-DD]`:
+  mudanças dentro da pasta em ordem de tempo (UTC no catálogo, hora local
+  na tela), agrupadas por backup. Mostra **separado**: alterações que o
+  monitor percebeu e ainda não copiou ("não são versões; não podem ser
+  restauradas") e as lacunas do monitor. Nada que não foi comprometido
+  aparece como versão (§6).
+- `history deleted <repo> [<pasta>]`: arquivos que não existem no backup
+  mais recente da origem, com a data da exclusão e a última versão
+  guardada. Renomeado/movido **não** é excluído; "não copiado" (em uso,
+  sem acesso) também não.
+- `history compare <repo> <arquivo> <vA> <vB>`: caminho, tamanho,
+  conteúdo (igual/diferente pelo BLAKE3), datas e atributos. Diferença
+  linha a linha fica para a interface.
+- `restore <repo> --file <arquivo> --versao <N> --to <pasta-nova>`:
+  restaura só aquela versão, com o nome que o arquivo tinha nela, numa
+  pasta **nova** (mesmo fluxo verificado de REPOSITORY_FORMAT §10.9). O
+  original nunca é tocado (teste confere conteúdo, data, atributos e File
+  ID). Versão de snapshot `degraded` aparece como "NÃO restaurável" e é
+  recusada antes de criar qualquer coisa.
+- Exclusões não eliminam versões antigas: nada é removido do repositório
+  nesta fase (retenção e coleta segura: Fase 10).

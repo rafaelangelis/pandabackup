@@ -269,3 +269,45 @@ Se algo falhar ou o processo cair, o destino não aparece; a pasta parcial
 fica no disco (nunca é apagada automaticamente) e a CLI avisa dela.
 Manifests v1 não listam pastas: as pastas intermediárias são criadas
 conforme necessário.
+
+### 10.10 Manifest versão 3 (Fase 5)
+
+Só o manifest mudou (`formatVersion = 3`; `preservation` continua
+`"content-times-basic-attributes"`). Cabeçalho, envelope, objetos, commit
+e journal são os mesmos.
+
+| Campo | Onde | Conteúdo |
+|---|---|---|
+| `sourceIdentity` | manifest, opcional | identidade da pasta de origem: `"<volume 16 hex>:<File ID 32 hex>"` (49 caracteres, hex minúsculo) |
+| `fileId` | entrada, opcional | File ID NTFS de 128 bits do arquivo ou pasta (32 hex minúsculos) |
+
+Os dois campos são **recusados** em manifests v1/v2 (versão que não os
+define não pode trazê-los). Ausência é permitida (identidade que não
+pôde ser lida). Uso: reconhecer renomeação e movimentação na linha do
+tempo (DATABASE.md §8.9); o caminho continua sendo o fio da história e o
+File ID só liga caminho antigo → caminho novo quando o ID **saiu** do
+caminho antigo e era único no snapshot anterior (hard links são
+ambíguos e não contam). Gravações por arquivo temporário + troca (Word,
+Excel) mudam o ID mas mantêm o caminho: continuam a mesma história.
+
+**Compatibilidade.** Esta versão lê v1, v2 e v3. Testes com repositórios
+gravados pelos binários antigos (imutáveis):
+`phase_2_repository_v1_still_lists_verifies_and_restores`
+(`fixtures/repo-v1-fase2`) e
+`phase_3_repository_v2_still_lists_verifies_and_restores`
+(`fixtures/repo-v2-fase3`, dois snapshots da mesma pasta com subpasta,
+pasta vazia, Unicode e junction não copiada); os dois também são
+indexados na linha do tempo (`snapshots_from_earlier_phases_are_indexed`).
+
+**Rollback** (conferido com o binário da Fase 3 em 2026-12-04):
+- Repositório: o aplicativo antigo mostra snapshots v3 como `DEGRADADO`
+  (`manifest.unsupported_version`, "atualize o aplicativo"), recusa
+  restaurá-los e **não altera nada** (SHA-256 de todos os arquivos igual
+  antes e depois). Snapshots v1/v2 continuam normais. Voltar ao
+  aplicativo atual e rodar `repo verify --full` devolve `Resultado: OK`.
+- Catálogo: o aplicativo antigo recusa o catálogo v5
+  (`catalog.newer_than_app`) sem alterá-lo. Para voltar de verdade, usar
+  a cópia feita antes da migração (`catalog-v4-pre-v5-….db`) ou criar um
+  catálogo novo e sincronizar o repositório.
+- Não há migração de dados no repositório: snapshots antigos continuam
+  na versão em que foram gravados.

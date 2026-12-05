@@ -45,6 +45,7 @@ pub struct SnapshotWriter<'r> {
     seen: HashMap<Vec<Vec<u16>>, bool>,
     skipped: Vec<Skipped>,
     source_label: Option<Name>,
+    source_identity: Option<String>,
     /// Objetos gravados ou conferidos por este snapshot (inclusive de
     /// arquivos descartados depois da leitura).
     objects: HashSet<Id>,
@@ -135,6 +136,7 @@ impl Repository {
             seen: HashMap::new(),
             skipped: Vec::new(),
             source_label: None,
+            source_identity: None,
             objects: HashSet::new(),
             new_objects: 0,
             reused_objects: 0,
@@ -221,6 +223,19 @@ impl SnapshotWriter<'_> {
         Ok(())
     }
 
+    /// Identidade da pasta de origem (`<volume>:<id>`), guardada no manifest.
+    pub fn set_source_identity(&mut self, identity: Option<String>) -> Result<(), RepoError> {
+        if let Some(i) = &identity
+            && !format::is_source_identity(i)
+        {
+            return Err(RepoError::InvalidEntryPath(
+                "identidade da origem inválida".into(),
+            ));
+        }
+        self.source_identity = identity;
+        Ok(())
+    }
+
     /// Confere se `path` pode entrar no manifest: nomes válidos, não
     /// repetido e (com mais de um componente) dentro de uma pasta já
     /// adicionada.
@@ -254,6 +269,7 @@ impl SnapshotWriter<'_> {
         path: Vec<Name>,
         times: Option<Times>,
         attributes: Option<u32>,
+        file_id: Option<u128>,
     ) -> Result<(), RepoError> {
         let key = self.check_new_path(&path)?;
         self.entries.push(Entry {
@@ -264,6 +280,7 @@ impl SnapshotWriter<'_> {
             segments: Vec::new(),
             times,
             attributes: attributes.map(|a| a & format::ATTRIBUTE_MASK),
+            file_id: file_id.map(format::file_id_text),
         });
         self.seen.insert(key, true);
         Ok(())
@@ -345,6 +362,7 @@ impl SnapshotWriter<'_> {
         file: CapturedFile,
         times: Option<Times>,
         attributes: Option<u32>,
+        file_id: Option<u128>,
     ) -> Result<AddedEntry, RepoError> {
         let key = self.check_new_path(&file.path)?;
         let added = AddedEntry {
@@ -361,6 +379,7 @@ impl SnapshotWriter<'_> {
             segments: file.segments,
             times,
             attributes: attributes.map(|a| a & format::ATTRIBUTE_MASK),
+            file_id: file_id.map(format::file_id_text),
         });
         self.seen.insert(key, false);
         Ok(added)
@@ -369,12 +388,14 @@ impl SnapshotWriter<'_> {
     /// Põe no manifest um arquivo de um snapshot anterior **sem reler a
     /// origem** (backup incremental). Cada pedaço precisa existir no
     /// repositório; nenhum objeto é apagado nesta fase, então um objeto que
-    /// existe continua existindo. Datas e atributos são os de agora.
+    /// existe continua existindo. Datas, atributos e ID são os de agora
+    /// (`file_id` nulo mantém o do snapshot anterior, se houver).
     pub fn push_existing(
         &mut self,
         entry: &Entry,
         times: Option<Times>,
         attributes: Option<u32>,
+        file_id: Option<u128>,
     ) -> Result<AddedEntry, RepoError> {
         if entry.kind != EntryKind::File {
             return Err(RepoError::InvalidEntryPath(format!(
@@ -416,6 +437,9 @@ impl SnapshotWriter<'_> {
             segments: entry.segments.clone(),
             times,
             attributes: attributes.map(|a| a & format::ATTRIBUTE_MASK),
+            file_id: file_id
+                .map(format::file_id_text)
+                .or_else(|| entry.file_id.clone()),
         });
         self.seen.insert(key, false);
         Ok(added)
@@ -431,7 +455,7 @@ impl SnapshotWriter<'_> {
         let captured = self
             .capture_file(path, reader)?
             .map_err(|e| RepoError::io("ler arquivo de origem", e))?;
-        self.push_file(captured, None, None)
+        self.push_file(captured, None, None, None)
     }
 
     /// Publica o manifest e o registro de commit. Só retorna `Ok` com o
@@ -445,6 +469,7 @@ impl SnapshotWriter<'_> {
             created_at: now_utc(),
             preservation: format::PRESERVATION_V2.into(),
             source_label: self.source_label,
+            source_identity: self.source_identity,
             entries: self.entries,
             skipped: self.skipped,
         };
