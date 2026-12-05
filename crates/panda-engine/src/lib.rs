@@ -27,17 +27,34 @@ pub use chunks::{ChunkIndexReport, index_chunks};
 pub use history::{IndexReport, index_history};
 use panda_catalog::{Catalog, CatalogError, SnapshotMetrics, SnapshotRecord, SnapshotStatus};
 use panda_repository::{
-    AddedEntry, CommitOutcome, InitOutcome, Name, RecoveryReport, RepoError, Repository,
-    SnapshotCheck, SnapshotState, VerifyLevel,
+    AddedEntry, ChunkParams, CommitOutcome, Credentials, InitOutcome, KdfParams, Name, RecoveryKey,
+    RecoveryReport, RepoError, Repository, SnapshotCheck, SnapshotState, VerifyLevel,
 };
 use panda_restore::{RestoreFailure, RestoreReport, RestoreRequest};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Aviso exibido em toda operação que grava no repositório nesta fase.
-pub const EXPERIMENTAL_WARNING: &str = "AVISO: repositório experimental SEM criptografia.\
-     Não guarde dados reais nele; a criptografia chega na Fase 7.";
+/// Aviso exibido em toda gravação num repositório sem criptografia
+/// (formatos 1 e 2).
+pub const EXPERIMENTAL_WARNING: &str = "AVISO: repositório experimental SEM criptografia. \
+     Não guarde dados reais nele; crie um repositório novo (formato 3, com senha).";
+
+/// Aviso exibido em toda gravação num repositório cifrado (formato 3):
+/// a criptografia ainda não passou por revisão independente (ROADMAP,
+/// bloqueio da Fase 7).
+pub const ENCRYPTED_WARNING: &str = "AVISO: repositório cifrado, mas ainda EXPERIMENTAL: \
+     a criptografia não passou por revisão de segurança independente. Não guarde \
+     dados reais importantes só nele.";
+
+/// Aviso adequado ao formato do repositório.
+pub fn warning_for(format_version: u16) -> &'static str {
+    if format_version >= 3 {
+        ENCRYPTED_WARNING
+    } else {
+        EXPERIMENTAL_WARNING
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -61,6 +78,10 @@ pub enum EngineError {
     SourceReplaced,
     #[error("backup interrompido a pedido; nada foi gravado")]
     Cancelled,
+    #[error(
+        "o repositório foi registrado como formato {stored} (cifrado) e agora se apresenta como formato {found}; o cabeçalho pode ter sido trocado. Nada foi lido nem gravado"
+    )]
+    Downgraded { stored: u32, found: u16 },
 }
 
 impl EngineError {
@@ -74,6 +95,7 @@ impl EngineError {
             Self::CatalogAfterCommit(_) => "engine.catalog_after_commit",
             Self::SourceReplaced => "engine.source_replaced",
             Self::Cancelled => "engine.cancelled",
+            Self::Downgraded { .. } => "engine.repository_downgraded",
         }
     }
 }
@@ -135,12 +157,96 @@ pub fn init_repository(
     Ok(out)
 }
 
-/// Abre o repositório (recuperando operações interrompidas), registra-o no
-/// catálogo e sincroniza o catálogo com ele.
-pub fn open_repository(catalog: &Catalog, path: &Path) -> Result<OpenedRepository, EngineError> {
+/// Repositório cifrado criado. `catalog_error`: o repositório existe e
+/// funciona, mas o registro no catálogo falhou (é refeito ao abrir); a
+/// chave de recuperação nunca se perde por causa disso.
+#[derive(Debug)]
+pub struct EncryptedInit {
+    pub outcome: InitOutcome,
+    pub recovery_key: RecoveryKey,
+    pub catalog_error: Option<EngineError>,
+}
+
+/// Cria um repositório **cifrado** (formato 3) e o registra no catálogo.
+/// Devolve a chave de recuperação, para mostrar ao usuário uma única vez.
+pub fn init_repository_encrypted(
+    catalog: &Catalog,
+    path: &Path,
+    app_version: &str,
+    password: &[u8],
+    kdf: KdfParams,
+) -> Result<EncryptedInit, EngineError> {
     let location = location_of(path)?;
-    let (repo, recovery) = Repository::open(path)?;
+    let params = ChunkParams {
+        min: panda_repository::format::DEFAULT_CHUNK_MIN,
+        avg: panda_repository::format::DEFAULT_CHUNK_AVG,
+        max: panda_repository::format::DEFAULT_CHUNK_MAX,
+    };
+    let (out, rk) = Repository::init_encrypted(path, app_version, params, password, kdf)?;
+    let registered = catalog
+        .upsert_repository(
+            &out.header.repository_id,
+            &location,
+            u32::from(out.header.format_version),
+            &out.header.created_at,
+        )
+        .and_then(|_| {
+            catalog.record_audit("repository.created", true, Some(&out.header.repository_id))
+        });
+    Ok(EncryptedInit {
+        outcome: out,
+        recovery_key: rk,
+        catalog_error: registered.err().map(EngineError::from),
+    })
+}
+
+/// Recusa um repositório que o catálogo conhece como cifrado (pelo id
+/// **ou** pelo local) e que agora se apresenta sem criptografia
+/// (cabeçalho trocado, inclusive por um com outro id).
+fn refuse_downgrade(
+    catalog: &Catalog,
+    location: &str,
+    header: &panda_repository::RepoHeader,
+) -> Result<(), EngineError> {
+    let stored = catalog
+        .repositories()?
+        .into_iter()
+        .filter(|r| r.id == header.repository_id || r.location == location)
+        .map(|r| r.format_version)
+        .max();
+    if let Some(stored) = stored
+        && stored >= 3
+        && u32::from(header.format_version) < stored
+    {
+        return Err(EngineError::Downgraded {
+            stored,
+            found: header.format_version,
+        });
+    }
+    Ok(())
+}
+
+/// Abre o repositório (recuperando operações interrompidas), registra-o no
+/// catálogo e sincroniza o catálogo com ele. Formato 3 pede credenciais:
+/// ver [`open_repository_with`].
+pub fn open_repository(catalog: &Catalog, path: &Path) -> Result<OpenedRepository, EngineError> {
+    open_repository_with(catalog, path, &Credentials::None)
+}
+
+/// Como [`open_repository`], com a senha, a chave de recuperação ou a chave
+/// lembrada (formato 3).
+pub fn open_repository_with(
+    catalog: &Catalog,
+    path: &Path,
+    creds: &Credentials,
+) -> Result<OpenedRepository, EngineError> {
+    let location = location_of(path)?;
+    // Antes de abrir (a abertura pode recuperar e gravar) e de novo com o
+    // cabeçalho que de fato foi aberto, sob o lock.
+    refuse_downgrade(catalog, &location, &Repository::probe(path)?)?;
+    let (repo, recovery) = Repository::open_with(path, creds)?;
     let h = repo.header();
+    refuse_downgrade(catalog, &location, h)?;
     catalog.upsert_repository(
         &h.repository_id,
         &location,

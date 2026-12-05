@@ -127,7 +127,9 @@ fn a_stale_index_never_makes_a_missing_object_count_as_present() {
     init_repository(&cat, &env.repo_path(), APP).unwrap();
     let mut repo = open_repository(&cat, &env.repo_path()).unwrap().repo;
     let src = env.base().join("origem");
-    let data = noise("dados", 3 * 1024 * 1024);
+    // 10 MiB com pedaço máximo de 4 MiB: sempre pelo menos 3 pedaços (com
+    // 3 MiB, alguma semente podia não achar corte e dar um pedaço só).
+    let data = noise("dados", 10 * 1024 * 1024);
     std::fs::write(src.join("a.bin"), &data).unwrap();
     let s1 = create_snapshot_from_folder(&cat, &mut repo, &src, APP).unwrap();
     let (_, m) = repo.read_snapshot(&s1.snapshot_id).unwrap();

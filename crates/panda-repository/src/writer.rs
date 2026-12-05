@@ -158,7 +158,8 @@ impl Repository {
             started_at: started_at.clone(),
             app_version: app_version.to_owned(),
         };
-        let (bytes, _) = envelope::seal(Kind::Journal, &to_json(&journal, "journal")?);
+        let (bytes, _) =
+            self.seal_record(Kind::Journal, snapshot_id, &to_json(&journal, "journal")?)?;
         let dest = self.paths.journal_entry(snapshot_id);
         match self.publish_new(&dest, &bytes, JOURNAL_POINTS)? {
             Published::Created => {}
@@ -186,8 +187,16 @@ impl Repository {
     /// relido e comparado byte a byte com o pedaço; diferente ou corrompido
     /// → erro, nunca sobrescrito.
     fn put_object(&mut self, payload: &[u8]) -> Result<(Id, bool), RepoError> {
-        let (bytes, envelope_id) = envelope::seal(Kind::Object, payload);
-        let id = self.chunk_id(payload, envelope_id);
+        // Formato 3: o id (HMAC do conteúdo) vem antes, porque o envelope
+        // cifrado é autenticado com ele; comprimir e cifrar só se o objeto
+        // for novo. Formatos 1/2: como antes.
+        let (bytes, id) = match &self.key {
+            Some(k) if self.keyset.is_some() => (None, k.chunk_id(payload)),
+            _ => {
+                let (bytes, envelope_id) = envelope::seal(Kind::Object, payload);
+                (Some(bytes), self.chunk_id(payload, envelope_id))
+            }
+        };
         let dest = self.paths.object(id);
         if let Some(dir) = dest.parent() {
             match std::fs::create_dir(dir) {
@@ -197,42 +206,51 @@ impl Repository {
             }
             crate::refuse_reparse(dir)?;
         }
-        let limit = bytes.len() as u64;
+        let len = u32::try_from(payload.len())
+            .map_err(|_| RepoError::InvalidEntryPath("pedaço grande demais".into()))?;
+        let limit = self.object_file_limit(len);
         if dest.exists() {
-            check_object(&dest, id, payload, limit)?;
+            self.check_object(&dest, id, payload, limit)?;
             return Ok((id, false));
         }
+        let bytes = match bytes {
+            Some(b) => b,
+            None => self.seal_record(Kind::Object, &id.to_hex(), payload)?.0,
+        };
         match self.publish_new(&dest, &bytes, OBJECT_POINTS)? {
             Published::Created => {
                 // Releitura do disco: confirma que o que foi publicado é o
                 // que foi gravado antes de qualquer referência a ele.
                 let back = read_file(&dest, limit, "objeto")?;
-                match envelope::open(Kind::Object, &back) {
-                    Ok((got, _)) if got == payload => Ok((id, true)),
+                match self.decode_object(id, len, &back) {
+                    Ok(got) if got == payload => Ok((id, true)),
                     _ => Err(RepoError::VerifyAfterWrite("objeto")),
                 }
             }
             Published::AlreadyExisted => {
-                check_object(&dest, id, payload, limit)?;
+                self.check_object(&dest, id, payload, limit)?;
                 Ok((id, false))
             }
         }
     }
-}
 
-/// Objeto existente com o mesmo nome: precisa ter envelope íntegro e
-/// exatamente o mesmo conteúdo (isso também cobre colisão de
-/// identificador, por menos provável que seja).
-fn check_object(
-    path: &std::path::Path,
-    id: Id,
-    payload: &[u8],
-    limit: u64,
-) -> Result<(), RepoError> {
-    let existing = read_file(path, limit, "objeto")?;
-    match envelope::open(Kind::Object, &existing) {
-        Ok((got, _)) if got == payload => Ok(()),
-        _ => Err(RepoError::ObjectCorrupt(id.to_hex())),
+    /// Objeto existente com o mesmo nome: precisa ter envelope íntegro (e,
+    /// no formato 3, autenticar) e exatamente o mesmo conteúdo (isso também
+    /// cobre colisão de identificador, por menos provável que seja).
+    fn check_object(
+        &self,
+        path: &std::path::Path,
+        id: Id,
+        payload: &[u8],
+        limit: u64,
+    ) -> Result<(), RepoError> {
+        let existing = read_file(path, limit, "objeto")?;
+        let len =
+            u32::try_from(payload.len()).map_err(|_| RepoError::ObjectCorrupt(id.to_hex()))?;
+        match self.decode_object(id, len, &existing) {
+            Ok(got) if got == payload => Ok(()),
+            _ => Err(RepoError::ObjectCorrupt(id.to_hex())),
+        }
     }
 }
 
@@ -566,7 +584,7 @@ impl SnapshotWriter<'_> {
         if json.len() as u64 + envelope::OVERHEAD > format::MAX_MANIFEST_BYTES {
             return Err(RepoError::ManifestTooLarge);
         }
-        let (bytes, manifest_id) = envelope::seal(Kind::Manifest, &json);
+        let (bytes, manifest_id) = repo.seal_record(Kind::Manifest, &self.snapshot_id, &json)?;
         let dest = repo.paths.manifest(manifest_id);
         // Manifest contém o UUID do snapshot: um existente com o mesmo
         // identificador só pode ter conteúdo idêntico (verificado abaixo).
@@ -595,7 +613,11 @@ impl SnapshotWriter<'_> {
                 .len() as u64,
         };
         commit.validate(repo.id(), &self.snapshot_id)?;
-        let (bytes, _) = envelope::seal(Kind::Commit, &to_json(&commit, "registro de commit")?);
+        let (bytes, _) = repo.seal_record(
+            Kind::Commit,
+            &self.snapshot_id,
+            &to_json(&commit, "registro de commit")?,
+        )?;
         let dest = repo.paths.commit(&self.snapshot_id);
         match repo.publish_new(&dest, &bytes, COMMIT_POINTS)? {
             Published::Created => {}

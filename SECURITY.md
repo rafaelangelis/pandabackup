@@ -36,6 +36,16 @@ credenciais separadas e retenção/imutabilidade do lado do provedor.
 -   Nunca reutilizar nonce sob a mesma chave.
 -   Nunca inventar algoritmo criptográfico.
 
+Implementado na Fase 7 (formato 3, REPOSITORY_FORMAT §12, ADR-017):
+XChaCha20-Poly1305 com nonce aleatório de 192 bits por gravação e
+auditoria de nonces na verificação completa; Argon2id calibrado (~1 s,
+mínimo 64 MiB/t=3) para a KEK da senha; chave mestra aleatória que só
+cifra o keyset; chaves independentes de índice (HMAC), metadados e
+dados (com id, para rotação); subchaves HKDF-SHA-256 por finalidade;
+contexto autenticado com tipo, id do repositório, nome lógico, versão,
+codec e id da chave. **Ainda sem revisão profissional independente**
+(RISKS R45).
+
 ## 4. Gestão de chaves
 
 -   Senha não é recovery key.
@@ -50,6 +60,13 @@ credenciais separadas e retenção/imutabilidade do lado do provedor.
     log ou crash dump.
 -   Documentar que perder todas as cópias de chave torna o backup
     irrecuperável.
+
+Fase 7: chave de recuperação obrigatória (256 bits + conferência,
+mostrada uma vez e digitada de volta); troca de senha regrava só o
+slot da senha; "lembrar neste computador" opcional guarda a chave
+mestra com DPAPI **fora** do repositório (RISKS R42); senha nunca por
+argumento ou variável de ambiente; rotação da chave de dados prevista
+no formato (sem comando); a chave do índice não roda.
 
 ## 5. Metadados
 

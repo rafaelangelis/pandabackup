@@ -4,7 +4,7 @@ use crate::repo_cmds::open_catalog;
 use crate::{APP_VERSION, CmdResult, cat_err, print_json};
 use clap::Subcommand;
 use panda_catalog::{GapReason, MonitorState, MonitoredFolder};
-use panda_engine::EXPERIMENTAL_WARNING;
+use panda_engine::warning_for;
 use panda_fs_windows::AppDirs;
 use panda_monitor::{FolderSettings, MonitorOptions, Notice, parse_duration};
 use serde::Serialize;
@@ -73,8 +73,10 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &MonitorCmd) -> CmdResult {
                 reconcile_interval: duration("--conferencia", conferencia)?,
             };
             let cat = open_catalog(dirs)?;
-            let f = panda_monitor::add_folder(&cat, repo, dir, settings, Some(&dirs.root))
-                .map_err(mon_err)?;
+            let creds = crate::secrets::credentials_for(repo)?;
+            let f =
+                panda_monitor::add_folder_with(&cat, repo, dir, settings, Some(&dirs.root), &creds)
+                    .map_err(mon_err)?;
             if json {
                 print_json(&f);
             } else {
@@ -126,13 +128,41 @@ fn run_monitor(json: bool, dirs: &AppDirs) -> CmdResult {
             })?;
     panda_fs_windows::console::stop_on_ctrl_c(&STOP)
         .map_err(|e| ("monitor.ctrl_c", e.to_string()))?;
+    // Repositórios cifrados: chave lembrada ou senha pedida uma vez aqui;
+    // a chave mestra fica só na memória enquanto o monitor roda.
+    let mut opts = MonitorOptions::new(APP_VERSION);
+    let mut weakest = u16::MAX;
+    let repos = cat.repositories().map_err(cat_err)?;
+    let used: std::collections::HashSet<String> = cat
+        .monitored_folders()
+        .map_err(cat_err)?
+        .into_iter()
+        .map(|f| f.repository_id)
+        .collect();
+    for r in repos.iter().filter(|r| used.contains(&r.id)) {
+        let path = std::path::PathBuf::from(&r.location);
+        let creds = crate::secrets::credentials_for(&path)?;
+        if let panda_repository::Credentials::None = creds {
+            let on_disk = panda_repository::Repository::probe(&path)
+                .map(|h| h.format_version)
+                .unwrap_or(0);
+            weakest = weakest.min(on_disk);
+            continue;
+        }
+        let (repo, _) = panda_repository::Repository::open_with(&path, &creds)
+            .map_err(|e| (e.code(), e.to_string()))?;
+        weakest = weakest.min(repo.format_version());
+        if let Some(k) = repo.master_key() {
+            opts.credentials
+                .insert(path, panda_repository::Credentials::Master(k.clone()));
+        }
+    }
     if !json {
-        println!("{EXPERIMENTAL_WARNING}");
+        println!("{}", warning_for(weakest));
         println!(
             "Monitorando. O backup guarda o estado de cada arquivo depois que ele para de mudar, não cada gravação intermediária. Ctrl+C para parar."
         );
     }
-    let opts = MonitorOptions::new(APP_VERSION);
     let summary =
         panda_monitor::run(&cat, &opts, &STOP, &mut |n| print_notice(json, &n)).map_err(mon_err)?;
     if !json {

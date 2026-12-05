@@ -1,10 +1,13 @@
-//! Repositório local do PANDA BACKUP, formatos 1 e 2 (REPOSITORY_FORMAT.md
-//! §10 e §11).
+//! Repositório local do PANDA BACKUP, formatos 1, 2 e 3 (REPOSITORY_FORMAT.md
+//! §10, §11 e §12).
 //!
 //! ```text
 //! <repositório>\
 //!   PANDA-REPOSITORY   cabeçalho (imutável)
 //!   index.key          formato 2: chave do identificador de pedaço (imutável)
+//!   keys\keyset        formato 3: chaves do repositório, cifradas pela chave mestra
+//!   keys\password      formato 3: chave mestra cifrada pela senha (Argon2id)
+//!   keys\recovery      formato 3: chave mestra cifrada pela chave de recuperação
 //!   repo.lock          lock exclusivo entre processos (nunca apagado)
 //!   objects\ab\<id>    pedaços de conteúdo (imutáveis)
 //!   manifests\<id>     lista de arquivos e pastas de um snapshot (imutável)
@@ -13,8 +16,10 @@
 //!   tmp\               gravações temporárias
 //! ```
 //!
-//! **Formato experimental, sem criptografia.** Nenhum dado real deve ser
-//! guardado aqui antes da Fase 7 (ROADMAP).
+//! Formatos 1 e 2 são **experimentais, sem criptografia**. O formato 3
+//! cifra conteúdo e metadados, mas continua experimental até a revisão de
+//! segurança independente (ROADMAP, Fase 7): não guarde dados reais
+//! importantes antes dela.
 //!
 //! Garantias:
 //! - todo arquivo publicado foi gravado num temporário, recebeu flush, foi
@@ -25,6 +30,7 @@
 //!   deixam objetos órfãos, que apenas são contados (a coleta é da Fase 10).
 
 pub mod chunker;
+mod codec;
 pub mod envelope;
 pub mod fault;
 pub mod format;
@@ -40,8 +46,9 @@ pub use format::{
     CommitRecord, Entry, EntryKind, InvalidRecord, Manifest, Name, RepoHeader, SkipReason, Skipped,
     Times,
 };
+pub use panda_crypto::{KdfParams, RecoveryKey, SecretKey};
 pub use verify::{
-    GcItem, GcPlan, Problem, SnapshotCheck, SnapshotState, VerifyLevel, VerifyReport,
+    GcItem, GcPlan, NonceAudit, Problem, SnapshotCheck, SnapshotState, VerifyLevel, VerifyReport,
 };
 pub use writer::{AddedEntry, CapturedFile, CommitOutcome, SnapshotWriter};
 
@@ -63,6 +70,14 @@ pub const MANIFESTS_DIR: &str = "manifests";
 pub const COMMITS_DIR: &str = "commits";
 pub const JOURNAL_DIR: &str = "journal";
 pub const TMP_DIR: &str = "tmp";
+/// Formato 3: pasta das chaves.
+pub const KEYS_DIR: &str = "keys";
+pub const KEYSET_FILE: &str = "keyset";
+pub const PASSWORD_FILE: &str = "password";
+pub const RECOVERY_FILE: &str = "recovery";
+/// Tamanho mínimo da senha (caracteres).
+pub const MIN_PASSWORD_CHARS: usize = 10;
+const MAX_KEY_FILE_BYTES: u64 = 1024 * 1024;
 const DATA_DIRS: [&str; 5] = [
     OBJECTS_DIR,
     MANIFESTS_DIR,
@@ -141,6 +156,34 @@ pub enum RepoError {
     Random,
     #[error("parâmetros de divisão em pedaços inválidos: {0}")]
     InvalidChunkParams(String),
+    #[error("este repositório é protegido por senha; informe a senha ou a chave de recuperação")]
+    Locked,
+    #[error("senha incorreta (ou o arquivo da senha foi alterado)")]
+    WrongPassword,
+    #[error("chave de recuperação incorreta (ou o arquivo da chave de recuperação foi alterado)")]
+    WrongRecoveryKey,
+    #[error(
+        "a chave lembrada neste computador não abre este repositório; use a senha ou a chave de recuperação"
+    )]
+    RememberedKeyRejected,
+    #[error("chaves do repositório inválidas: {0}")]
+    KeysInvalid(String),
+    #[error(
+        "falta o arquivo {0} das chaves do repositório; ele nunca é recriado: recupere-o de uma cópia do repositório"
+    )]
+    KeysMissing(&'static str),
+    #[error("senha fraca: {0}")]
+    WeakPassword(String),
+    #[error("criptografia: {0}")]
+    Crypto(String),
+    #[error("este repositório não usa senha (formato {0})")]
+    NotEncrypted(u16),
+    #[error("{0}: conteúdo comprimido inválido ({1})")]
+    Codec(&'static str, &'static str),
+    #[error(
+        "o cabeçalho diz que o repositório não é cifrado, mas a pasta tem {0} de um repositório cifrado (formato 3); o cabeçalho pode ter sido trocado. Nada foi lido nem gravado"
+    )]
+    EncryptedTraces(&'static str),
 }
 
 impl RepoError {
@@ -154,6 +197,9 @@ impl RepoError {
                 | EnvelopeError::UnsupportedCodec { .. }
                 | EnvelopeError::UnsupportedCrypto { .. },
             ) => "repo.unsupported_format",
+            Self::Envelope(EnvelopeError::AuthFailed(_) | EnvelopeError::UnknownKey(_)) => {
+                "repo.auth_failed"
+            }
             Self::Envelope(_) => "repo.corrupt",
             Self::Invalid(_) | Self::Json { .. } => "repo.invalid_record",
             Self::MissingDir(_) => "repo.structure_missing",
@@ -176,6 +222,17 @@ impl RepoError {
             Self::IndexKeyInvalid => "repo.key_invalid",
             Self::Random => "repo.random_failed",
             Self::InvalidChunkParams(_) => "repo.invalid_chunk_params",
+            Self::Locked => "repo.locked",
+            Self::WrongPassword => "repo.wrong_password",
+            Self::WrongRecoveryKey => "repo.wrong_recovery_key",
+            Self::RememberedKeyRejected => "repo.remembered_key_rejected",
+            Self::KeysInvalid(_) => "repo.keys_invalid",
+            Self::KeysMissing(_) => "repo.keys_missing",
+            Self::WeakPassword(_) => "repo.weak_password",
+            Self::Crypto(_) => "repo.crypto_error",
+            Self::NotEncrypted(_) => "repo.not_encrypted",
+            Self::Codec(..) => "repo.corrupt",
+            Self::EncryptedTraces(_) => "repo.downgraded",
         }
     }
 
@@ -205,6 +262,10 @@ pub struct RepoPaths {
     pub commits: PathBuf,
     pub journal: PathBuf,
     pub tmp: PathBuf,
+    pub keys: PathBuf,
+    pub keyset: PathBuf,
+    pub password_slot: PathBuf,
+    pub recovery_slot: PathBuf,
 }
 
 impl RepoPaths {
@@ -219,6 +280,10 @@ impl RepoPaths {
             commits: root.join(COMMITS_DIR),
             journal: root.join(JOURNAL_DIR),
             tmp: root.join(TMP_DIR),
+            keys: root.join(KEYS_DIR),
+            keyset: root.join(KEYS_DIR).join(KEYSET_FILE),
+            password_slot: root.join(KEYS_DIR).join(PASSWORD_FILE),
+            recovery_slot: root.join(KEYS_DIR).join(RECOVERY_FILE),
             root,
         }
     }
@@ -296,6 +361,12 @@ pub struct Repository {
     /// Formato 2: chave e divisor de pedaços.
     key: Option<IndexKey>,
     chunker: Option<Chunker>,
+    /// Formato 3: chave mestra e chaves do repositório (só em memória,
+    /// zeradas ao descartar).
+    master: Option<SecretKey>,
+    keyset: Option<panda_crypto::Keyset>,
+    /// BLAKE3 do arquivo de cabeçalho (liga o keyset ao cabeçalho).
+    header_hash: [u8; 32],
     _lock: FileLock,
     faults: Faults,
 }
@@ -310,6 +381,83 @@ fn acquire_lock(paths: &RepoPaths) -> Result<FileLock, RepoError> {
 fn refuse_reparse(path: &Path) -> Result<(), RepoError> {
     if reparse::is_reparse_point(path).map_err(|e| RepoError::io("verificar reparse point", e))? {
         return Err(FsError::ReparsePoint.into());
+    }
+    Ok(())
+}
+
+/// Como abrir um repositório protegido por senha (formato 3). Ignorado
+/// nos formatos 1 e 2.
+#[derive(Debug, Default, Clone)]
+pub enum Credentials {
+    #[default]
+    None,
+    Password(zeroize::Zeroizing<Vec<u8>>),
+    Recovery(RecoveryKey),
+    /// Chave mestra lembrada neste computador (DPAPI, fora do repositório).
+    Master(SecretKey),
+}
+
+impl Credentials {
+    pub fn password(p: &str) -> Self {
+        Self::Password(zeroize::Zeroizing::new(p.as_bytes().to_vec()))
+    }
+}
+
+/// Confere a regra de senha (mínimo de caracteres; nada mais é exigido).
+pub fn check_password(password: &[u8]) -> Result<(), RepoError> {
+    let chars = std::str::from_utf8(password)
+        .map(|s| s.chars().count())
+        .map_err(|_| RepoError::WeakPassword("a senha precisa ser texto válido".into()))?;
+    if chars < MIN_PASSWORD_CHARS {
+        return Err(RepoError::WeakPassword(format!(
+            "use pelo menos {MIN_PASSWORD_CHARS} caracteres"
+        )));
+    }
+    Ok(())
+}
+
+fn crypto_err(e: panda_crypto::CryptoError) -> RepoError {
+    RepoError::Crypto(e.to_string())
+}
+
+/// Contextos autenticados das chaves (formato 3).
+fn slot_context(repository_id: &str, kind: Kind) -> Vec<u8> {
+    envelope::context(kind, repository_id, "")
+}
+
+fn keyset_context(repository_id: &str, header_hash: &[u8; 32]) -> Vec<u8> {
+    envelope::context(
+        Kind::Keyset,
+        repository_id,
+        &blake3::Hash::from_bytes(*header_hash).to_hex(),
+    )
+}
+
+/// Lê um arquivo de chave (formato 3): envelope v1 com o conteúdo selado.
+fn read_key_file(path: &Path, kind: Kind, what: &'static str) -> Result<Vec<u8>, RepoError> {
+    refuse_reparse(path)?;
+    let bytes = match read_file(path, MAX_KEY_FILE_BYTES, what) {
+        Ok(b) => b,
+        Err(RepoError::FileMissing(_)) => return Err(RepoError::KeysMissing(what)),
+        Err(e) => return Err(e),
+    };
+    let (payload, _) =
+        envelope::open(kind, &bytes).map_err(|e| RepoError::KeysInvalid(format!("{what}: {e}")))?;
+    Ok(payload.to_vec())
+}
+
+/// Grava um arquivo de chave substituindo o anterior de forma atômica
+/// (temporário + flush + rename com write-through) e o relê.
+fn write_key_file(
+    path: &Path,
+    kind: Kind,
+    sealed: &[u8],
+    what: &'static str,
+) -> Result<(), RepoError> {
+    let (bytes, _) = envelope::seal(kind, sealed);
+    panda_fs_windows::atomic::write_replace(path, &bytes)?;
+    if read_key_file(path, kind, what)? != sealed {
+        return Err(RepoError::VerifyAfterWrite(what));
     }
     Ok(())
 }
@@ -359,21 +507,17 @@ fn read_key(paths: &RepoPaths, check: Option<&str>) -> Result<IndexKey, RepoErro
 }
 
 impl Repository {
-    /// Cria um repositório vazio (formato atual) em `root` (inexistente ou
-    /// vazia). Não sobrescreve nada: se a pasta já tem conteúdo, falha.
+    /// Cria um repositório vazio **formato 2, sem senha** em `root`
+    /// (inexistente ou vazia). Não sobrescreve nada: se a pasta já tem
+    /// conteúdo, falha. Repositórios novos da CLI usam
+    /// [`init_encrypted`](Self::init_encrypted) (formato 3).
     pub fn init(root: &Path, app_version: &str) -> Result<InitOutcome, RepoError> {
         Self::init_with(root, app_version, NewRepoFormat::DEFAULT)
     }
 
-    /// Como [`init`](Self::init), escolhendo o formato.
-    pub fn init_with(
-        root: &Path,
-        app_version: &str,
-        new_format: NewRepoFormat,
-    ) -> Result<InitOutcome, RepoError> {
-        if let NewRepoFormat::V2(p) = new_format {
-            p.validate().map_err(RepoError::InvalidChunkParams)?;
-        }
+    /// Prepara uma pasta nova (ou de criação interrompida): lock, permissão
+    /// restrita e pastas de dados.
+    fn prepare_new(root: &Path) -> Result<(RepoPaths, FileLock, Option<String>), RepoError> {
         let paths = RepoPaths::new(root);
         refuse_reparse(root)?;
         if root.exists() {
@@ -392,7 +536,7 @@ impl Repository {
                 .map_err(|e| RepoError::io("criar pasta do repositório", e))?;
             refuse_reparse(root)?;
         }
-        let _lock = acquire_lock(&paths)?;
+        let lock = acquire_lock(&paths)?;
         // Revalida sob o lock (outro processo pode ter iniciado ao mesmo tempo).
         if !is_empty_or_incomplete_init(&paths)? {
             return Err(RepoError::NotEmpty);
@@ -413,6 +557,49 @@ impl Repository {
             }
             refuse_reparse(&p)?;
         }
+        Ok((paths, lock, acl_not_applied))
+    }
+
+    fn write_header(paths: &RepoPaths, header: &RepoHeader) -> Result<(), RepoError> {
+        let json = to_json(header, "cabeçalho")?;
+        let (bytes, _) = envelope::seal(Kind::RepoHeader, &json);
+        // O cabeçalho é gravado por último: sua presença marca o repositório.
+        panda_fs_windows::atomic::write_new(&paths.header, &bytes).map_err(|e| match e {
+            FsError::AlreadyExists => RepoError::NotEmpty,
+            other => other.into(),
+        })
+    }
+
+    fn new_header(
+        app_version: &str,
+        format_version: u16,
+        algorithms: format::Algorithms,
+    ) -> RepoHeader {
+        RepoHeader {
+            format: format::FORMAT_NAME.into(),
+            format_version,
+            repository_id: uuid::Uuid::new_v4().to_string(),
+            created_at: now_utc(),
+            created_by_app_version: app_version.into(),
+            stability: if format_version == format::REPO_FORMAT_V3 {
+                format::STABILITY_ENCRYPTED.into()
+            } else {
+                format::STABILITY_EXPERIMENTAL.into()
+            },
+            algorithms,
+        }
+    }
+
+    /// Como [`init`](Self::init), escolhendo o formato (1 ou 2, sem senha).
+    pub fn init_with(
+        root: &Path,
+        app_version: &str,
+        new_format: NewRepoFormat,
+    ) -> Result<InitOutcome, RepoError> {
+        if let NewRepoFormat::V2(p) = new_format {
+            p.validate().map_err(RepoError::InvalidChunkParams)?;
+        }
+        let (paths, _lock, acl_not_applied) = Self::prepare_new(root)?;
 
         let (format_version, algorithms) = match new_format {
             NewRepoFormat::V1 => {
@@ -450,23 +637,9 @@ impl Repository {
                 )
             }
         };
-        let header = RepoHeader {
-            format: format::FORMAT_NAME.into(),
-            format_version,
-            repository_id: uuid::Uuid::new_v4().to_string(),
-            created_at: now_utc(),
-            created_by_app_version: app_version.into(),
-            stability: format::STABILITY_EXPERIMENTAL.into(),
-            algorithms,
-        };
+        let header = Self::new_header(app_version, format_version, algorithms);
         header.validate()?;
-        let json = to_json(&header, "cabeçalho")?;
-        let (bytes, _) = envelope::seal(Kind::RepoHeader, &json);
-        // O cabeçalho é gravado por último: sua presença marca o repositório.
-        panda_fs_windows::atomic::write_new(&paths.header, &bytes).map_err(|e| match e {
-            FsError::AlreadyExists => RepoError::NotEmpty,
-            other => other.into(),
-        })?;
+        Self::write_header(&paths, &header)?;
         tracing::info!(repository_id = %header.repository_id, "repositório criado");
         Ok(InitOutcome {
             header,
@@ -474,15 +647,168 @@ impl Repository {
         })
     }
 
-    /// Abre o repositório (lock exclusivo) e executa a recuperação de
-    /// operações interrompidas.
-    pub fn open(root: &Path) -> Result<(Self, RecoveryReport), RepoError> {
+    /// Cria um repositório **formato 3** (cifrado) com a senha dada.
+    /// Devolve a chave de recuperação, que deve ser mostrada ao usuário uma
+    /// única vez: ela não fica guardada em lugar nenhum além do que ela
+    /// mesma abre.
+    ///
+    /// Ordem: chaves (`keys\`) → releitura e conferência das três formas
+    /// de abrir → cabeçalho por último. Uma criação interrompida não deixa
+    /// cabeçalho; os arquivos de `keys\` dela não protegem nada e são
+    /// substituídos por uma nova criação na mesma pasta.
+    pub fn init_encrypted(
+        root: &Path,
+        app_version: &str,
+        params: ChunkParams,
+        password: &[u8],
+        kdf: KdfParams,
+    ) -> Result<(InitOutcome, RecoveryKey), RepoError> {
+        params.validate().map_err(RepoError::InvalidChunkParams)?;
+        check_password(password)?;
+        kdf.validate().map_err(crypto_err)?;
+        let (paths, _lock, acl_not_applied) = Self::prepare_new(root)?;
+        match std::fs::create_dir(&paths.keys) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(RepoError::io("criar pasta das chaves", e)),
+        }
+        refuse_reparse(&paths.keys)?;
+
+        let header = Self::new_header(
+            app_version,
+            format::REPO_FORMAT_V3,
+            format::Algorithms::v3(params.min, params.avg, params.max),
+        );
+        header.validate()?;
+        let json = to_json(&header, "cabeçalho")?;
+        let (header_bytes, _) = envelope::seal(Kind::RepoHeader, &json);
+        let header_hash = *blake3::hash(&header_bytes).as_bytes();
+        let repo_id = header.repository_id.as_str();
+
+        let master = SecretKey::generate().map_err(crypto_err)?;
+        let keyset = panda_crypto::Keyset::generate().map_err(crypto_err)?;
+        let recovery = RecoveryKey::generate().map_err(crypto_err)?;
+        let sealed_keyset = keyset
+            .seal(&master, &keyset_context(repo_id, &header_hash))
+            .map_err(crypto_err)?;
+        let pw_slot = panda_crypto::wrap_master(
+            &master,
+            &panda_crypto::Unlock::Password(password),
+            kdf,
+            &slot_context(repo_id, Kind::PasswordSlot),
+        )
+        .map_err(crypto_err)?;
+        let rk_slot = panda_crypto::wrap_master(
+            &master,
+            &panda_crypto::Unlock::Recovery(&recovery),
+            kdf,
+            &slot_context(repo_id, Kind::RecoverySlot),
+        )
+        .map_err(crypto_err)?;
+        write_key_file(&paths.keyset, Kind::Keyset, &sealed_keyset, "keyset")?;
+        write_key_file(
+            &paths.recovery_slot,
+            Kind::RecoverySlot,
+            &rk_slot,
+            "chave de recuperação",
+        )?;
+        write_key_file(&paths.password_slot, Kind::PasswordSlot, &pw_slot, "senha")?;
+
+        // Antes de existir o repositório: senha e chave de recuperação lidas
+        // do disco precisam abrir a mesma chave mestra e o mesmo keyset.
+        let by_pw = Self::unlock_master(
+            &paths,
+            repo_id,
+            &Credentials::Password(zeroize::Zeroizing::new(password.to_vec())),
+        )?;
+        let by_rk = Self::unlock_master(&paths, repo_id, &Credentials::Recovery(recovery.clone()))?;
+        if by_pw != master || by_rk != master {
+            return Err(RepoError::VerifyAfterWrite("chaves"));
+        }
+        let back = Self::open_keyset(&paths, repo_id, &header_hash, &master)?;
+        if back != keyset {
+            return Err(RepoError::VerifyAfterWrite("chaves"));
+        }
+
+        panda_fs_windows::atomic::write_new(&paths.header, &header_bytes).map_err(|e| match e {
+            FsError::AlreadyExists => RepoError::NotEmpty,
+            other => other.into(),
+        })?;
+        tracing::info!(repository_id = %header.repository_id, "repositório cifrado criado");
+        Ok((
+            InitOutcome {
+                header,
+                acl_not_applied,
+            },
+            recovery,
+        ))
+    }
+
+    /// Obtém a chave mestra a partir das credenciais.
+    fn unlock_master(
+        paths: &RepoPaths,
+        repository_id: &str,
+        creds: &Credentials,
+    ) -> Result<SecretKey, RepoError> {
+        match creds {
+            Credentials::None => Err(RepoError::Locked),
+            Credentials::Master(m) => Ok(m.clone()),
+            Credentials::Password(pw) => {
+                let slot = read_key_file(&paths.password_slot, Kind::PasswordSlot, "senha")?;
+                panda_crypto::unwrap_master(
+                    &slot,
+                    &panda_crypto::Unlock::Password(pw),
+                    &slot_context(repository_id, Kind::PasswordSlot),
+                )
+                .map_err(|e| match e {
+                    panda_crypto::CryptoError::Auth => RepoError::WrongPassword,
+                    other => RepoError::KeysInvalid(format!("senha: {other}")),
+                })
+            }
+            Credentials::Recovery(rk) => {
+                let slot = read_key_file(
+                    &paths.recovery_slot,
+                    Kind::RecoverySlot,
+                    "chave de recuperação",
+                )?;
+                panda_crypto::unwrap_master(
+                    &slot,
+                    &panda_crypto::Unlock::Recovery(rk),
+                    &slot_context(repository_id, Kind::RecoverySlot),
+                )
+                .map_err(|e| match e {
+                    panda_crypto::CryptoError::Auth => RepoError::WrongRecoveryKey,
+                    other => RepoError::KeysInvalid(format!("chave de recuperação: {other}")),
+                })
+            }
+        }
+    }
+
+    fn open_keyset(
+        paths: &RepoPaths,
+        repository_id: &str,
+        header_hash: &[u8; 32],
+        master: &SecretKey,
+    ) -> Result<panda_crypto::Keyset, RepoError> {
+        let sealed = read_key_file(&paths.keyset, Kind::Keyset, "keyset")?;
+        panda_crypto::Keyset::open(master, &sealed, &keyset_context(repository_id, header_hash))
+            .map_err(|e| match e {
+                panda_crypto::CryptoError::Auth => RepoError::KeysInvalid(
+                    "o cabeçalho ou o arquivo de chaves foi alterado (a autenticação falhou)"
+                        .into(),
+                ),
+                other => RepoError::KeysInvalid(other.to_string()),
+            })
+    }
+
+    /// Lê o cabeçalho sem abrir o repositório (sem lock, sem recuperação):
+    /// para saber se ele pede senha antes de pedi-la.
+    pub fn probe(root: &Path) -> Result<RepoHeader, RepoError> {
         let paths = RepoPaths::new(root);
         refuse_reparse(root)?;
         if !root.is_dir() || !paths.header.is_file() {
             return Err(RepoError::NotARepository);
         }
-        let lock = acquire_lock(&paths)?;
         let (header, _) = read_record::<RepoHeader>(
             &paths.header,
             Kind::RepoHeader,
@@ -490,16 +816,68 @@ impl Repository {
             "cabeçalho",
         )?;
         header.validate()?;
-        let (key, chunker) = match &header.algorithms.index_key {
-            None => (None, None),
-            Some(info) => {
-                let key = read_key(&paths, Some(&info.check))?;
-                let params = header
-                    .algorithms
-                    .chunk_params()
-                    .ok_or(RepoError::IndexKeyInvalid)?;
-                let chunker = Chunker::new(params, key.cdc_seed());
-                (Some(key), Some(chunker))
+        Ok(header)
+    }
+
+    /// Abre o repositório (lock exclusivo) e executa a recuperação de
+    /// operações interrompidas. Formato 3 sem credenciais → [`RepoError::Locked`].
+    pub fn open(root: &Path) -> Result<(Self, RecoveryReport), RepoError> {
+        Self::open_with(root, &Credentials::None)
+    }
+
+    /// Como [`open`](Self::open), com as credenciais do formato 3.
+    pub fn open_with(
+        root: &Path,
+        creds: &Credentials,
+    ) -> Result<(Self, RecoveryReport), RepoError> {
+        let paths = RepoPaths::new(root);
+        refuse_reparse(root)?;
+        if !root.is_dir() || !paths.header.is_file() {
+            return Err(RepoError::NotARepository);
+        }
+        let lock = acquire_lock(&paths)?;
+        let header_bytes = read_file(&paths.header, format::MAX_HEADER_BYTES, "cabeçalho")?;
+        let header_hash = *blake3::hash(&header_bytes).as_bytes();
+        let (payload, _) = envelope::open(Kind::RepoHeader, &header_bytes)?;
+        let header: RepoHeader = parse_json(payload, "cabeçalho")?;
+        header.validate()?;
+        let mut master = None;
+        let mut keyset = None;
+        let (key, chunker) = if header.is_encrypted() {
+            refuse_reparse(&paths.keys)?;
+            let m = Self::unlock_master(&paths, &header.repository_id, creds)?;
+            let ks = match Self::open_keyset(&paths, &header.repository_id, &header_hash, &m) {
+                Err(RepoError::KeysInvalid(_)) if matches!(creds, Credentials::Master(_)) => {
+                    return Err(RepoError::RememberedKeyRejected);
+                }
+                other => other?,
+            };
+            let key = IndexKey::from_bytes(ks.index.bytes())
+                .ok_or(RepoError::KeysInvalid("chave de índice".into()))?;
+            let params = header
+                .algorithms
+                .chunk_params()
+                .ok_or(RepoError::KeysInvalid("divisão em pedaços".into()))?;
+            let chunker = Chunker::new(params, key.cdc_seed());
+            master = Some(m);
+            keyset = Some(ks);
+            (Some(key), Some(chunker))
+        } else {
+            // Rebaixamento: cabeçalho "sem cifra" numa pasta com chaves ou
+            // registros cifrados. Recusado aqui, sob o lock e antes de
+            // qualquer recuperação ou gravação, sem depender do catálogo.
+            refuse_encrypted_traces(&paths)?;
+            match &header.algorithms.index_key {
+                None => (None, None),
+                Some(info) => {
+                    let key = read_key(&paths, Some(&info.check))?;
+                    let params = header
+                        .algorithms
+                        .chunk_params()
+                        .ok_or(RepoError::IndexKeyInvalid)?;
+                    let chunker = Chunker::new(params, key.cdc_seed());
+                    (Some(key), Some(chunker))
+                }
             }
         };
         for (dir, name) in [
@@ -522,11 +900,198 @@ impl Repository {
             header,
             key,
             chunker,
+            master,
+            keyset,
+            header_hash,
             _lock: lock,
             faults: Faults::default(),
         };
         let report = repo.recover()?;
         Ok((repo, report))
+    }
+
+    /// Formato 3: chave mestra (para "lembrar neste computador").
+    pub fn master_key(&self) -> Option<&SecretKey> {
+        self.master.as_ref()
+    }
+
+    /// Formato 3: troca a senha. Só o arquivo da senha é regravado (de
+    /// forma atômica); nenhum dado é cifrado de novo. Conferido relendo.
+    pub fn change_password(
+        &mut self,
+        new_password: &[u8],
+        kdf: KdfParams,
+    ) -> Result<(), RepoError> {
+        let Some(master) = self.master.clone() else {
+            return Err(RepoError::NotEncrypted(self.format_version()));
+        };
+        check_password(new_password)?;
+        kdf.validate().map_err(crypto_err)?;
+        let slot = panda_crypto::wrap_master(
+            &master,
+            &panda_crypto::Unlock::Password(new_password),
+            kdf,
+            &slot_context(self.id(), Kind::PasswordSlot),
+        )
+        .map_err(crypto_err)?;
+        write_key_file(
+            &self.paths.password_slot,
+            Kind::PasswordSlot,
+            &slot,
+            "senha",
+        )?;
+        let back = Self::unlock_master(
+            &self.paths,
+            self.id(),
+            &Credentials::Password(zeroize::Zeroizing::new(new_password.to_vec())),
+        )?;
+        if back != master {
+            return Err(RepoError::VerifyAfterWrite("senha"));
+        }
+        tracing::info!(repository_id = %self.id(), "senha do repositório trocada");
+        Ok(())
+    }
+
+    /// Formato 3: troca a chave de recuperação pela `new` (gerada e
+    /// mostrada ao usuário **antes**). Só `keys\recovery` é regravado (de
+    /// forma atômica) e conferido; a anterior deixa de abrir este
+    /// repositório (cópias antigas do arquivo continuam abrindo cópias
+    /// antigas do repositório).
+    pub fn replace_recovery_key(&mut self, new: &RecoveryKey) -> Result<(), RepoError> {
+        let Some(master) = self.master.clone() else {
+            return Err(RepoError::NotEncrypted(self.format_version()));
+        };
+        let slot = panda_crypto::wrap_master(
+            &master,
+            &panda_crypto::Unlock::Recovery(new),
+            KdfParams::FLOOR,
+            &slot_context(self.id(), Kind::RecoverySlot),
+        )
+        .map_err(crypto_err)?;
+        write_key_file(
+            &self.paths.recovery_slot,
+            Kind::RecoverySlot,
+            &slot,
+            "chave de recuperação",
+        )?;
+        let back =
+            Self::unlock_master(&self.paths, self.id(), &Credentials::Recovery(new.clone()))?;
+        if back != master {
+            return Err(RepoError::VerifyAfterWrite("chave de recuperação"));
+        }
+        tracing::info!(repository_id = %self.id(), "chave de recuperação trocada");
+        Ok(())
+    }
+
+    /// Parâmetros do Argon2id gravados no arquivo da senha.
+    pub fn password_kdf_params(&self) -> Result<KdfParams, RepoError> {
+        let slot = read_key_file(&self.paths.password_slot, Kind::PasswordSlot, "senha")?;
+        panda_crypto::slot_info(&slot)
+            .map(|(_, p)| p)
+            .map_err(|e| RepoError::KeysInvalid(e.to_string()))
+    }
+
+    /// Rotação da chave de dados (formato já preparado; ainda sem comando
+    /// na CLI). Só para testes nesta fase.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn rotate_data_key_for_tests(&mut self) -> Result<u32, RepoError> {
+        let (Some(master), Some(ks)) = (self.master.clone(), self.keyset.as_mut()) else {
+            return Err(RepoError::NotEncrypted(self.header.format_version));
+        };
+        let id = ks.rotate_data_key().map_err(crypto_err)?;
+        let sealed = ks
+            .seal(
+                &master,
+                &keyset_context(&self.header.repository_id, &self.header_hash),
+            )
+            .map_err(crypto_err)?;
+        write_key_file(&self.paths.keyset, Kind::Keyset, &sealed, "keyset")?;
+        Ok(id)
+    }
+
+    /// Formato 3: cifra um registro (objeto, manifest, commit, journal)
+    /// com a chave da finalidade; formatos 1 e 2: envelope sem cifra.
+    /// `name` = nome lógico autenticado (id do objeto ou do snapshot).
+    pub(crate) fn seal_record(
+        &self,
+        kind: Kind,
+        name: &str,
+        plain: &[u8],
+    ) -> Result<(Vec<u8>, Id), RepoError> {
+        let Some(ks) = &self.keyset else {
+            return Ok(envelope::seal(kind, plain));
+        };
+        let (key_id, key) = if kind == Kind::Object {
+            ks.current_data_key()
+        } else {
+            (0, &ks.metadata)
+        };
+        let (codec, stored) = codec::encode(plain);
+        envelope::seal_encrypted(
+            kind,
+            codec,
+            key_id,
+            key,
+            &envelope::context(kind, self.id(), name),
+            &stored,
+        )
+        .map_err(crypto_err)
+    }
+
+    /// Desfaz [`seal_record`](Self::seal_record): confere o envelope,
+    /// autentica, descomprime (no máximo `max_plain` bytes).
+    pub(crate) fn open_record(
+        &self,
+        kind: Kind,
+        name: &str,
+        bytes: &[u8],
+        max_plain: usize,
+    ) -> Result<(Vec<u8>, Id), RepoError> {
+        let Some(ks) = &self.keyset else {
+            let (payload, id) = envelope::open(kind, bytes)?;
+            if payload.len() > max_plain {
+                return Err(EnvelopeError::LengthMismatch(kind.name()).into());
+            }
+            return Ok((payload.to_vec(), id));
+        };
+        let view = envelope::parse_encrypted(kind, bytes)?;
+        // Objetos: chaves de dados (id ≥ 1); demais registros: chave de
+        // metadados (id 0). Qualquer outra combinação é recusada.
+        let key = match (kind == Kind::Object, view.key_id) {
+            (true, 0) | (false, 1..) => None,
+            (true, id) => ks.data_key(id),
+            (false, 0) => Some(&ks.metadata),
+        }
+        .ok_or(EnvelopeError::UnknownKey(kind.name()))?;
+        let stored = view.decrypt(kind, key, &envelope::context(kind, self.id(), name))?;
+        let plain = codec::decode(view.codec, &stored, max_plain)
+            .map_err(|r| RepoError::Codec(kind.name(), r))?;
+        Ok((plain, view.id))
+    }
+
+    /// Maior arquivo possível para um objeto com `len` bytes de conteúdo.
+    pub(crate) fn object_file_limit(&self, len: u32) -> u64 {
+        u64::from(len)
+            + if self.keyset.is_some() {
+                envelope::ENC_OVERHEAD
+            } else {
+                envelope::OVERHEAD
+            }
+    }
+
+    /// Confere um objeto lido do disco e devolve o conteúdo.
+    pub(crate) fn decode_object(
+        &self,
+        id: Id,
+        len: u32,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, RepoError> {
+        let (plain, envelope_id) =
+            self.open_record(Kind::Object, &id.to_hex(), bytes, len as usize)?;
+        if plain.len() != len as usize || self.chunk_id(&plain, envelope_id) != id {
+            return Err(RepoError::ObjectCorrupt(id.to_hex()));
+        }
+        Ok(plain)
     }
 
     pub fn paths(&self) -> &RepoPaths {
@@ -545,7 +1110,7 @@ impl Repository {
         self.header.algorithms.segment_rule()
     }
 
-    /// Versão do formato do repositório (1 ou 2).
+    /// Versão do formato do repositório (1, 2 ou 3).
     pub fn format_version(&self) -> u16 {
         self.header.format_version
     }
@@ -566,6 +1131,34 @@ impl Repository {
 
     /// Confere a chave no disco contra a carregada (verificação).
     pub(crate) fn recheck_key(&self) -> Option<Result<(), RepoError>> {
+        if let (Some(master), Some(ks)) = (&self.master, &self.keyset) {
+            let check = Self::open_keyset(&self.paths, self.id(), &self.header_hash, master)
+                .and_then(|back| {
+                    if back == *ks {
+                        Ok(())
+                    } else {
+                        Err(RepoError::KeysInvalid(
+                            "o keyset mudou desde a abertura".into(),
+                        ))
+                    }
+                })
+                .and_then(|()| {
+                    for (path, kind, what) in [
+                        (&self.paths.password_slot, Kind::PasswordSlot, "senha"),
+                        (
+                            &self.paths.recovery_slot,
+                            Kind::RecoverySlot,
+                            "chave de recuperação",
+                        ),
+                    ] {
+                        let slot = read_key_file(path, kind, what)?;
+                        panda_crypto::slot_info(&slot)
+                            .map_err(|e| RepoError::KeysInvalid(format!("{what}: {e}")))?;
+                    }
+                    Ok(())
+                });
+            return Some(check);
+        }
         let info = self.header.algorithms.index_key.as_ref()?;
         Some(read_key(&self.paths, Some(&info.check)).map(|_| ()))
     }
@@ -633,12 +1226,14 @@ impl Repository {
         if !path.exists() {
             return Err(RepoError::SnapshotNotFound(snapshot_id.into()));
         }
-        let (rec, _) = read_record::<CommitRecord>(
-            &path,
+        let bytes = read_file(&path, format::MAX_RECORD_BYTES, "registro de commit")?;
+        let (payload, _) = self.open_record(
             Kind::Commit,
-            format::MAX_RECORD_BYTES,
-            "registro de commit",
+            snapshot_id,
+            &bytes,
+            format::MAX_RECORD_BYTES as usize,
         )?;
+        let rec: CommitRecord = parse_json(&payload, "registro de commit")?;
         rec.validate(self.id(), snapshot_id)?;
         Ok(rec)
     }
@@ -669,7 +1264,13 @@ impl Repository {
             return Err(RepoError::FileMissing("manifest"));
         }
         let bytes = read_file(&path, format::MAX_MANIFEST_BYTES, "manifest")?;
-        let (payload, actual) = envelope::open(Kind::Manifest, &bytes)?;
+        let (payload, actual) = self.open_record(
+            Kind::Manifest,
+            snapshot_id,
+            &bytes,
+            format::MAX_MANIFEST_BYTES as usize,
+        )?;
+        let payload = payload.as_slice();
         if actual != id {
             return Err(EnvelopeError::HashMismatch("manifest").into());
         }
@@ -697,17 +1298,9 @@ impl Repository {
     /// identificador e o tamanho esperado. Devolve só o conteúdo.
     pub fn read_object(&self, id: Id, len: u32) -> Result<Vec<u8>, RepoError> {
         let path = self.paths.object(id);
-        let limit = u64::from(len) + envelope::OVERHEAD;
-        let mut bytes = read_file(&path, limit, "objeto")?;
-        match envelope::open(Kind::Object, &bytes) {
-            Ok((payload, got))
-                if payload.len() == len as usize && self.chunk_id(payload, got) == id => {}
-            _ => return Err(RepoError::ObjectCorrupt(id.to_hex())),
-        }
-        let start = envelope::PREFIX_LEN;
-        bytes.truncate(start + len as usize);
-        bytes.drain(..start);
-        Ok(bytes)
+        let bytes = read_file(&path, self.object_file_limit(len), "objeto")?;
+        self.decode_object(id, len, &bytes)
+            .map_err(|_| RepoError::ObjectCorrupt(id.to_hex()))
     }
 
     /// Identificadores dos snapshots com registro de commit (nomes válidos),
@@ -794,6 +1387,19 @@ fn is_empty_or_incomplete_init(paths: &RepoPaths) -> Result<bool, RepoError> {
         if (name == LOCK_FILE || name == KEY_FILE) && ft.is_file() {
             continue;
         }
+        // Formato 3: chaves de uma criação interrompida (sem cabeçalho, não
+        // protegem nada; uma nova criação as substitui).
+        if name == KEYS_DIR && ft.is_dir() {
+            let only_keys = read_dir(&entry.path())?.iter().all(|k| {
+                let n = k.file_name();
+                [KEYSET_FILE, PASSWORD_FILE, RECOVERY_FILE].contains(&n.to_string_lossy().as_ref())
+                    && k.file_type().is_ok_and(|t| t.is_file())
+            });
+            if only_keys {
+                continue;
+            }
+            return Ok(false);
+        }
         let known = DATA_DIRS.contains(&name.as_ref());
         if !(known && ft.is_dir() && read_dir(&entry.path())?.is_empty()) {
             return Ok(false);
@@ -857,6 +1463,45 @@ fn parse_json<T: serde::de::DeserializeOwned>(
     })
 }
 
+/// Procura sinais de formato 3 numa pasta cujo cabeçalho diz formato 1/2:
+/// a pasta `keys` ou um commit/entrada do journal em envelope cifrado
+/// (versão 2). Lê só os 6 primeiros bytes de cada registro.
+fn refuse_encrypted_traces(paths: &RepoPaths) -> Result<(), RepoError> {
+    if std::fs::symlink_metadata(&paths.keys).is_ok() {
+        return Err(RepoError::EncryptedTraces("a pasta de chaves (keys)"));
+    }
+    for (dir, kind, what) in [
+        (&paths.commits, Kind::Commit, "registros de snapshot"),
+        (&paths.journal, Kind::Journal, "registros do journal"),
+        (&paths.manifests, Kind::Manifest, "manifests"),
+    ] {
+        // Pasta ou arquivo que não abre: não dá para afirmar que não é
+        // cifrado, então recusa (a pasta ausente é tratada depois, como
+        // antes). Arquivo curto demais não pode ser registro cifrado.
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(RepoError::EncryptedTraces(what)),
+        };
+        for e in entries {
+            let Ok(e) = e else {
+                return Err(RepoError::EncryptedTraces(what));
+            };
+            let mut head = [0u8; 6];
+            let Ok(mut f) = std::fs::File::open(e.path()) else {
+                return Err(RepoError::EncryptedTraces(what));
+            };
+            if std::io::Read::read_exact(&mut f, &mut head).is_ok()
+                && head[..4] == kind.magic()
+                && u16::from_le_bytes([head[4], head[5]]) == envelope::ENCRYPTED_VERSION
+            {
+                return Err(RepoError::EncryptedTraces(what));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn read_file(path: &Path, limit: u64, what: &'static str) -> Result<Vec<u8>, RepoError> {
     panda_fs_windows::atomic::read_limited(path, limit).map_err(|e| match e {
         FsError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
@@ -871,3 +1516,5 @@ pub(crate) fn read_file(path: &Path, limit: u64, what: &'static str) -> Result<V
 mod tests;
 #[cfg(test)]
 mod tests_cdc;
+#[cfg(test)]
+mod tests_crypto;

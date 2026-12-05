@@ -506,10 +506,94 @@ pedaços em uso; teste de colisão/índice.
 
 **Testes.** Ver TESTING.md §10 (Fase 6).
 
+## ADR-017 --- Repositório cifrado: formato 3 (Fase 7, aguardando aprovação)
+
+**Contexto.** A Fase 7 pede criptografia do conteúdo e dos metadados do
+repositório, senha com KDF forte, chave de recuperação, envelopamento de
+chaves e compressão, com aceite: nada legível sem a senha; adulteração
+detectada; troca de senha sem recifrar dados; restauração real.
+
+**Escolha** (plano aprovado pelo usuário em 2026-12-05):
+1. **Formato 3 só para repositórios novos** (REPOSITORY_FORMAT §12). Os
+   formatos 1 e 2 continuam funcionando; sem migração nem comando de
+   cópia nesta fase.
+2. **AEAD XChaCha20-Poly1305** com nonce aleatório de 24 bytes por
+   gravação (sem contador: nada a sincronizar entre processos nem a
+   recuperar depois de uma queda). Auditoria de nonces na verificação
+   completa.
+3. **Argon2id** calibrado para ~1 s, mínimo 64 MiB / t=3 / p=1,
+   parâmetros guardados no slot e limitados ao abrir.
+4. **Chave de recuperação obrigatória**, mostrada uma vez e conferida
+   (digitada de volta no console).
+5. **"Lembrar neste computador" opcional** (DPAPI, fora do repositório),
+   necessário para o monitor rodar sem pedir senha.
+6. **Zstandard nível 3**, só quando reduz o tamanho.
+7. **Rotação**: troca de senha real (só o slot); rotação da chave de
+   dados só no formato (id de chave + teste), sem comando; a chave do
+   índice nunca muda.
+8. **Metadados cifrados** (nomes, caminhos, datas, tamanhos lógicos);
+   tamanho de cada objeto e quantidades continuam visíveis (Fase 9).
+9. **Dependências novas** (abaixo).
+10. **Aviso mantido**: "não usar para dados importantes" até revisão
+    profissional independente.
+11. **Catálogo**: sem mudança de esquema (o catálogo já guardava
+    `format_version`, usado contra rebaixamento).
+
+**Dependências (ADR-008).** Criptografia só RustCrypto (MIT/Apache-2.0); versões
+fixadas com `=`; `default-features = false` onde possível.
+- `chacha20poly1305` =0.11.0 (`alloc`, `zeroize`): AEAD. Conferido com o
+  vetor A.3.1 do draft XChaCha (IETF) e com o libsodium (PyNaCl).
+- `argon2` =0.6.0 (`alloc`, `zeroize`): KDF da senha. Conferido com o
+  libsodium (`crypto_pwhash`, Argon2id v19) nos mesmos parâmetros.
+- `hkdf` =0.13.0 (com `sha2`, já presente): subchaves por finalidade e
+  KEK da recuperação. Conferido com o caso 1 da RFC 5869.
+- `zstd` =0.14.5 (MIT; `zstd-sys` compila a libzstd em C, licença
+  BSD-3-Clause E BSD-2-Clause — a BSD-2 entrou no `deny.toml` como
+  exceção nominal só para `zstd-sys`; é mais simples que a BSD-3 já
+  aceita): compressão. Alternativas: `lz4_flex` (Rust puro, mas
+  comprime bem menos texto) e `ruzstd` (só descompressão estável).
+- `getrandom` (já presente): nonces, sais e chaves (`ProcessPrng`).
+- `cargo deny check`: advisories, bans, licenses e sources ok.
+
+**Decisões de implementação.**
+- Chave mestra aleatória; a senha só abre o slot que a envelopa. Três
+  chaves independentes no keyset (índice, metadados, dados[id]); a
+  mestra só cifra o keyset, por subchave HKDF com rótulo próprio.
+- O keyset autentica o cabeçalho (BLAKE3 do cabeçalho no contexto): o
+  cabeçalho continua legível sem senha (para dizer "formato 3, peça a
+  senha"), mas não pode ser alterado.
+- Contexto AEAD de cada registro: tipo, id do repositório e nome lógico;
+  o cabeçalho do envelope (versão, codec, id da chave) também é AAD.
+- BLAKE3 externo mantido: separa "arquivo estragado" (sem chave) de
+  "arquivo adulterado" (tag AEAD).
+- Senha mínima de 10 caracteres (decisão tomada durante a noite com a
+  autorização do usuário; ver relatório).
+- Senha nunca por argumento nem variável de ambiente; `--senha-stdin`
+  para scripts e testes. Prompts vão para a saída de erro.
+- Segredos em memória em `Zeroizing`; `Debug` de chaves, keyset e
+  credenciais nunca mostra bytes.
+- Monitor: a CLI abre cada repositório cifrado uma vez (chave lembrada
+  ou senha) e entrega ao monitor só a chave mestra, em memória.
+
+**Revisão interna (agente independente, 2026-12-05).** Sem achado que
+permita ler dados cifrados ou alterá-los sem detecção. Corrigidos:
+(alta) cabeçalho formato 2 com **outro id** abria e recebia backups sem
+cifra → recusa pela própria pasta (`keys\` ou registros cifrados), pelo
+local no catálogo e pelo id no monitor; (média) a chave de recuperação
+podia se perder se "lembrar" ou o catálogo falhassem depois de criar →
+mostrada antes, falhas viram avisos, e novo comando `repo senha
+nova-recuperacao`; (baixa) tetos do Argon2 de 4 GiB/t=64/p=16 para
+1 GiB/t=16/p=4; `Debug` de `Unlock` mostrava a senha → oculto; leitura da
+senha sem realocação. Documentados sem mudança: troca de senha não
+revoga cópias antigas (R46); chave de recuperação no `--json`;
+vazamentos por tamanho/deduplicação (R43). Não substitui a revisão
+profissional (R45).
+
+**Testes.** Ver TESTING.md (Fase 7).
+
 ## ADRs pendentes
 
--   Algoritmo AEAD definitivo e estratégia de nonce (Fase 7).
--   Limites de concorrência e política de compressão.
+-   Limites de concorrência.
 -   Política de suporte a NTFS, ReFS e volumes removíveis.
 -   Estratégia de atualização, instalador (WebView2 bootstrapper) e
     assinatura de código (Fase 13).

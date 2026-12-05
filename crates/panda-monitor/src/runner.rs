@@ -3,7 +3,9 @@
 
 use crate::MonitorError;
 use panda_catalog::{Catalog, GapReason, MonitorState, MonitoredFolder};
-use panda_engine::{EngineError, FolderBackup, FolderBackupResult, backup_folder, open_repository};
+use panda_engine::{
+    EngineError, FolderBackup, FolderBackupResult, backup_folder, open_repository_with,
+};
 use panda_fs_windows::identity::{FileIdentity, identity_of};
 use panda_fs_windows::watch::{DEFAULT_BUFFER_BYTES, DirWatcher, WatchMessage};
 use panda_repository::Name;
@@ -67,6 +69,11 @@ pub struct MonitorOptions {
     /// até o máximo.
     pub retry_min: Duration,
     pub retry_max: Duration,
+    /// Formato 3: credenciais por repositório (caminho como cadastrado),
+    /// em memória durante a execução. Sem entrada: abre sem senha
+    /// (formatos 1 e 2); repositório cifrado sem credencial vira erro da
+    /// pasta, sem gravar nada.
+    pub credentials: HashMap<PathBuf, panda_repository::Credentials>,
     #[cfg(feature = "fault-injection")]
     pub crash_at: Option<CrashPoint>,
     /// Atraso artificial ao entregar cada aviso do vigia (simula um
@@ -87,6 +94,7 @@ impl MonitorOptions {
             busy_retry: Duration::from_secs(5),
             retry_min: Duration::from_secs(30),
             retry_max: Duration::from_secs(15 * 60),
+            credentials: HashMap::new(),
             #[cfg(feature = "fault-injection")]
             crash_at: None,
             #[cfg(feature = "fault-injection")]
@@ -645,7 +653,13 @@ impl Runner<'_> {
                 .collect(),
             None => HashSet::new(),
         };
-        let mut repo = match open_repository(self.catalog, &repo_path) {
+        let creds = self
+            .opts
+            .credentials
+            .get(&repo_path)
+            .cloned()
+            .unwrap_or_default();
+        let mut repo = match open_repository_with(self.catalog, &repo_path, &creds) {
             Ok(o) => o.repo,
             Err(e) if e.code() == "repo.busy" => {
                 self.lives[i].hold_until = Some(Instant::now() + self.opts.busy_retry);
@@ -653,6 +667,18 @@ impl Runner<'_> {
             }
             Err(e) => return self.error(i, e.code(), e.to_string()),
         };
+        // O repositório nesse local precisa ser o mesmo cadastrado (um
+        // cabeçalho trocado por outro id não recebe os backups).
+        if repo.id() != self.lives[i].rec.repository_id {
+            return self.error(
+                i,
+                "monitor.repository_replaced",
+                format!(
+                    "o repositório em {} não é mais o cadastrado para esta pasta; nada foi gravado",
+                    repo_path.display()
+                ),
+            );
+        }
         let base = match self.lives[i].rec.last_snapshot_id.clone() {
             Some(s) => match repo.read_snapshot(&s) {
                 Ok((_, m)) => Some(m),

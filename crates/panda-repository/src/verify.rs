@@ -9,12 +9,15 @@
 //!
 //! Também aqui a coleta de lixo **simulada** (Fase 6): só lista o que
 //! nenhum snapshot usa; nada é apagado (a coleta real é da Fase 10).
+//!
+//! Formato 3: a completa também autentica cada arquivo (AEAD) e audita os
+//! nonces do repositório inteiro (nenhum pode se repetir).
 
 use crate::envelope::{self, Id, Kind};
 use crate::format::{CommitRecord, Manifest};
 use crate::{MANIFESTS_DIR, OBJECTS_DIR, RepoError, Repository, list_names, read_dir, read_file};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,9 +80,14 @@ pub struct VerifyReport {
     /// snapshot conta inteiro, mesmo repetindo o anterior).
     pub logical_bytes: u64,
     /// Objetos usados por algum snapshot e o tamanho do conteúdo deles
-    /// (sem o envelope).
+    /// (sem envelope nem compressão).
     pub referenced_objects: u64,
     pub referenced_object_bytes: u64,
+    /// Tamanho no disco desses mesmos objetos (com envelope; formato 3:
+    /// comprimidos e cifrados). Medido, não estimado.
+    pub referenced_stored_bytes: u64,
+    /// Formato 3, verificação completa: nonces auditados.
+    pub nonces_checked: u64,
     /// Todos os arquivos de objeto e o tamanho deles no disco (com envelope).
     pub stored_objects: u64,
     pub stored_object_bytes: u64,
@@ -114,6 +122,23 @@ impl Repository {
         level: VerifyLevel,
         referenced: &mut HashSet<Id>,
         referenced_manifests: &mut HashSet<Id>,
+    ) -> SnapshotCheck {
+        self.check_snapshot_sizes(
+            snapshot_id,
+            level,
+            referenced,
+            referenced_manifests,
+            &mut HashMap::new(),
+        )
+    }
+
+    fn check_snapshot_sizes(
+        &self,
+        snapshot_id: &str,
+        level: VerifyLevel,
+        referenced: &mut HashSet<Id>,
+        referenced_manifests: &mut HashSet<Id>,
+        sizes: &mut HashMap<Id, u32>,
     ) -> SnapshotCheck {
         let mut check = SnapshotCheck {
             snapshot_id: snapshot_id.to_owned(),
@@ -164,7 +189,7 @@ impl Repository {
                 "totais do commit não conferem com o manifest",
             ));
         }
-        self.check_entries(&manifest, level, referenced, &mut check);
+        self.check_entries(&manifest, level, referenced, sizes, &mut check);
         if check.problems.is_empty() {
             check.state = SnapshotState::Committed;
         }
@@ -176,6 +201,7 @@ impl Repository {
         manifest: &Manifest,
         level: VerifyLevel,
         referenced: &mut HashSet<Id>,
+        sizes: &mut HashMap<Id, u32>,
         check: &mut SnapshotCheck,
     ) {
         for entry in &manifest.entries {
@@ -193,12 +219,21 @@ impl Repository {
                     continue;
                 };
                 referenced.insert(id);
+                sizes.insert(id, seg.len);
                 check.objects_checked += 1;
                 let file = self.paths.object(id);
-                let expected_len = u64::from(seg.len) + envelope::OVERHEAD;
+                let expected_len = self.object_file_limit(seg.len);
+                // Formato 3: o tamanho no disco varia com a compressão.
+                let size_ok = |n: u64| {
+                    if self.format_version() >= crate::format::REPO_FORMAT_V3 {
+                        n > envelope::ENC_OVERHEAD && n <= expected_len
+                    } else {
+                        n == expected_len
+                    }
+                };
                 match level {
                     VerifyLevel::Quick => match std::fs::metadata(&file) {
-                        Ok(m) if m.len() == expected_len => {}
+                        Ok(m) if size_ok(m.len()) => {}
                         Ok(_) => {
                             complete = false;
                             check.problems.push(Problem::new(
@@ -234,15 +269,12 @@ impl Repository {
                                 continue;
                             }
                         };
-                        match envelope::open(Kind::Object, &bytes) {
-                            Ok((payload, got))
-                                if payload.len() == seg.len as usize
-                                    && self.chunk_id(payload, got) == id =>
-                            {
-                                hasher.update(payload);
+                        match self.decode_object(id, seg.len, &bytes) {
+                            Ok(payload) => {
+                                hasher.update(&payload);
                                 size += payload.len() as u64;
                             }
-                            Ok(_) => {
+                            Err(RepoError::ObjectCorrupt(_)) => {
                                 complete = false;
                                 check.problems.push(Problem::new(
                                     "object.corrupt",
@@ -301,6 +333,8 @@ impl Repository {
             logical_bytes: 0,
             referenced_objects: 0,
             referenced_object_bytes: 0,
+            referenced_stored_bytes: 0,
+            nonces_checked: 0,
             stored_objects: 0,
             stored_object_bytes: 0,
             orphan_objects: 0,
@@ -337,8 +371,9 @@ impl Repository {
         report.unexpected_files.extend(unexpected);
         let mut refs = HashSet::new();
         let mut mrefs = HashSet::new();
+        let mut sizes = HashMap::new();
         for n in &names {
-            let check = self.check_snapshot(n, level, &mut refs, &mut mrefs);
+            let check = self.check_snapshot_sizes(n, level, &mut refs, &mut mrefs, &mut sizes);
             if check.state == SnapshotState::Committed
                 && let Some(c) = &check.commit
             {
@@ -354,7 +389,8 @@ impl Repository {
             report.stored_object_bytes += len;
             if refs.contains(&id) {
                 report.referenced_objects += 1;
-                report.referenced_object_bytes += len.saturating_sub(envelope::OVERHEAD);
+                report.referenced_object_bytes += sizes.get(&id).copied().map_or(0, u64::from);
+                report.referenced_stored_bytes += len;
             } else {
                 report.orphan_objects += 1;
                 report.orphan_object_bytes += len;
@@ -382,7 +418,83 @@ impl Repository {
                 ),
             ));
         }
+        if level == VerifyLevel::Full && self.format_version() >= crate::format::REPO_FORMAT_V3 {
+            let audit = self.nonce_audit()?;
+            report.nonces_checked = audit.nonces;
+            for d in &audit.duplicates {
+                report.problems.push(Problem::new(
+                    "crypto.nonce_reused",
+                    format!("nonce repetido: {d}"),
+                ));
+            }
+            for u in &audit.unreadable {
+                report.problems.push(Problem::new(
+                    "crypto.nonce_unreadable",
+                    format!("não foi possível ler o nonce de {u}"),
+                ));
+            }
+        }
         Ok(report)
+    }
+
+    /// Formato 3: lê o nonce de **todo** arquivo cifrado do repositório
+    /// (objetos, manifests, commits, journal, chaves) e acusa repetições.
+    /// Lê só o início de cada arquivo.
+    pub fn nonce_audit(&self) -> Result<NonceAudit, RepoError> {
+        use std::io::Read;
+        const ENC_NONCE_AT: usize = envelope::ENC_PREFIX_LEN;
+        let mut audit = NonceAudit::default();
+        let mut seen: HashMap<[u8; panda_crypto::NONCE_LEN], String> = HashMap::new();
+        let mut files: Vec<(std::path::PathBuf, String, usize)> = Vec::new();
+        for (id, _) in self.scan_objects()?.objects {
+            files.push((
+                self.paths.object(id),
+                format!("{OBJECTS_DIR}\\{id}"),
+                ENC_NONCE_AT,
+            ));
+        }
+        for (dir, label) in [
+            (&self.paths.manifests, MANIFESTS_DIR),
+            (&self.paths.commits, crate::COMMITS_DIR),
+            (&self.paths.journal, crate::JOURNAL_DIR),
+        ] {
+            for n in list_names(dir)? {
+                files.push((dir.join(&n), format!("{label}\\{n}"), ENC_NONCE_AT));
+            }
+        }
+        // Chaves: envelope sem cifra (16 bytes) e, dentro, o selado; nos
+        // arquivos de acesso o selado começa depois de cabeçalho e sal.
+        let slot_at = envelope::PREFIX_LEN + 16 + panda_crypto::SALT_LEN;
+        files.push((
+            self.paths.keyset.clone(),
+            "keys\\keyset".into(),
+            envelope::PREFIX_LEN,
+        ));
+        files.push((
+            self.paths.password_slot.clone(),
+            "keys\\password".into(),
+            slot_at,
+        ));
+        files.push((
+            self.paths.recovery_slot.clone(),
+            "keys\\recovery".into(),
+            slot_at,
+        ));
+        for (path, label, at) in files {
+            let mut buf = vec![0u8; at + panda_crypto::NONCE_LEN];
+            let read = std::fs::File::open(&path).and_then(|mut f| f.read_exact(&mut buf));
+            if read.is_err() {
+                audit.unreadable.push(label);
+                continue;
+            }
+            let mut nonce = [0u8; panda_crypto::NONCE_LEN];
+            nonce.copy_from_slice(&buf[at..]);
+            audit.nonces += 1;
+            if let Some(prev) = seen.insert(nonce, label.clone()) {
+                audit.duplicates.push(format!("{prev} e {label}"));
+            }
+        }
+        Ok(audit)
     }
 
     /// Todos os arquivos de objeto (id, tamanho no disco) e nomes inesperados.
@@ -481,6 +593,15 @@ impl Repository {
         plan.orphan_manifests.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(plan)
     }
+}
+
+/// Resultado da auditoria de nonces (formato 3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NonceAudit {
+    pub nonces: u64,
+    pub duplicates: Vec<String>,
+    pub unreadable: Vec<String>,
 }
 
 #[derive(Debug, Default)]

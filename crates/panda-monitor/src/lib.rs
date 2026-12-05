@@ -126,8 +126,27 @@ pub fn add_folder(
     settings: FolderSettings,
     app_data: Option<&Path>,
 ) -> Result<MonitoredFolder, MonitorError> {
+    add_folder_with(
+        catalog,
+        repo_path,
+        folder,
+        settings,
+        app_data,
+        &panda_repository::Credentials::None,
+    )
+}
+
+/// Como [`add_folder`], com as credenciais de um repositório cifrado.
+pub fn add_folder_with(
+    catalog: &Catalog,
+    repo_path: &Path,
+    folder: &Path,
+    settings: FolderSettings,
+    app_data: Option<&Path>,
+    creds: &panda_repository::Credentials,
+) -> Result<MonitoredFolder, MonitorError> {
     settings.validate()?;
-    let opened = panda_engine::open_repository(catalog, repo_path)?;
+    let opened = panda_engine::open_repository_with(catalog, repo_path, creds)?;
     let meta = std::fs::symlink_metadata(folder).map_err(|e| folder_err(folder, e.to_string()))?;
     if meta.file_type().is_symlink()
         || panda_fs_windows::reparse::reparse_tag(folder)

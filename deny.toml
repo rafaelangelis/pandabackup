@@ -33,6 +33,8 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "selectors" },
     { allow = ["MPL-2.0"], crate = "dtoa-short" },
     { allow = ["MPL-2.0"], crate = "option-ext" },
+    # libzstd (C, Meta): BSD-3-Clause E BSD-2-Clause; ambas permissivas (Fase 7, ADR-017).
+    { allow = ["BSD-2-Clause"], crate = "zstd-sys" },
 ]
 
 [licenses.private]

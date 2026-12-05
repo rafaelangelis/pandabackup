@@ -5,6 +5,7 @@ members = [
     "crates/panda-config",
     "crates/panda-fs-windows",
     "crates/panda-keystore",
+    "crates/panda-crypto",
     "crates/panda-catalog",
     "crates/panda-repository",
     "crates/panda-restore",
@@ -34,12 +35,16 @@ panda-repository = { path = "crates/panda-repository" }
 panda-restore = { path = "crates/panda-restore" }
 panda-engine = { path = "crates/panda-engine" }
 panda-monitor = { path = "crates/panda-monitor" }
+panda-crypto = { path = "crates/panda-crypto" }
 
 # Externas (justificativas em DECISIONS.md, ADR-008 e ADR-011)
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 blake3 = "1.8.9"
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 clap = { version = "4.6.10", features = ["derive"] }
 fastcdc = "=5.0.0"
 getrandom = "0.4.3"
+hkdf = "=0.13.0"
 hmac = "=0.13.0"
 regex = "1.13.2"
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "backup"] }
@@ -56,6 +61,7 @@ tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter", "fm
 ts-rs = "12.0.1"
 uuid = { version = "1.29.3", features = ["v4"] }
 windows-sys = "0.61.2"
+zstd = { version = "=0.14.5", default-features = false }
 zeroize = { version = "1.9.2", features = ["zeroize_derive"] }
 
 [workspace.lints.rust]
@@ -70,6 +76,17 @@ expect_used = "warn"
 dbg_macro = "deny"
 print_stdout = "warn"
 todo = "deny"
+
+# Primitivas criptográficas otimizadas também nos testes (Argon2id com
+# 64 MiB leva segundos sem otimização).
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
 
 [profile.release]
 codegen-units = 1

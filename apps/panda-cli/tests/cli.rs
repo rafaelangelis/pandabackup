@@ -150,7 +150,7 @@ fn repository_and_snapshot_end_to_end() {
     let big = src.join("grande.bin");
     std::fs::write(&big, vec![7u8; 9 * 1024 * 1024]).unwrap();
 
-    let o = cli(base.path(), &["repo", "init", repo_s]);
+    let o = cli(base.path(), &["repo", "init", "--formato", "2", repo_s]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("SEM criptografia"), "{}", stdout(&o));
     assert!(stdout(&o).contains("somente este usuário"));
@@ -211,7 +211,11 @@ fn corruption_gives_exit_code_2_and_marks_snapshot_degraded() {
     let repo_s = repo.to_str().unwrap();
     let f = base.path().join("a.txt");
     std::fs::write(&f, b"dados").unwrap();
-    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    assert!(
+        cli(base.path(), &["repo", "init", "--formato", "2", repo_s])
+            .status
+            .success()
+    );
     assert!(
         cli(
             base.path(),
@@ -251,14 +255,21 @@ fn init_refuses_non_empty_folder_and_create_refuses_folders() {
     let busy = base.path().join("ocupada");
     std::fs::create_dir(&busy).unwrap();
     std::fs::write(busy.join("meu.txt"), b"x").unwrap();
-    let o = cli(base.path(), &["repo", "init", busy.to_str().unwrap()]);
+    let o = cli(
+        base.path(),
+        &["repo", "init", "--formato", "2", busy.to_str().unwrap()],
+    );
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("repo.not_empty"));
     assert_eq!(std::fs::read(busy.join("meu.txt")).unwrap(), b"x");
 
     let repo = base.path().join("repo");
     let repo_s = repo.to_str().unwrap();
-    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    assert!(
+        cli(base.path(), &["repo", "init", "--formato", "2", repo_s])
+            .status
+            .success()
+    );
     let o = cli(
         base.path(),
         &[
@@ -284,7 +295,11 @@ fn catalog_sync_rebuilds_lost_catalog() {
     let repo_s = repo.to_str().unwrap();
     let f = base.path().join("a.txt");
     std::fs::write(&f, b"dados").unwrap();
-    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    assert!(
+        cli(base.path(), &["repo", "init", "--formato", "2", repo_s])
+            .status
+            .success()
+    );
     assert!(
         cli(
             base.path(),
@@ -335,7 +350,11 @@ fn folder_backup_and_verified_restore_end_to_end() {
     )
     .unwrap();
     std::fs::write(src.join("vazio.bin"), b"").unwrap();
-    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    assert!(
+        cli(base.path(), &["repo", "init", "--formato", "2", repo_s])
+            .status
+            .success()
+    );
 
     let o = cli(
         base.path(),
@@ -445,7 +464,11 @@ fn restore_with_corrupt_object_never_creates_the_destination() {
     let src = base.path().join("origem");
     std::fs::create_dir(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"dados importantes").unwrap();
-    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    assert!(
+        cli(base.path(), &["repo", "init", "--formato", "2", repo_s])
+            .status
+            .success()
+    );
     assert!(
         cli(
             base.path(),
@@ -530,7 +553,11 @@ fn monitor_add_run_status_and_remove() {
     std::fs::create_dir(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"a").unwrap();
     let src_s = src.to_str().unwrap();
-    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    assert!(
+        cli(base.path(), &["repo", "init", "--formato", "2", repo_s])
+            .status
+            .success()
+    );
 
     let o = cli(
         base.path(),
@@ -652,7 +679,11 @@ fn history_versions_timeline_deleted_compare_and_restore_of_a_version() {
     let src_s = src.to_str().unwrap();
     std::fs::write(&rel, b"versao 1").unwrap();
     std::fs::write(&x, b"x").unwrap();
-    assert!(cli(base.path(), &["repo", "init", repo_s]).status.success());
+    assert!(
+        cli(base.path(), &["repo", "init", "--formato", "2", repo_s])
+            .status
+            .success()
+    );
     let backup = || {
         let o = cli(base.path(), &["snapshot", "create", repo_s, "--dir", src_s]);
         assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
@@ -802,7 +833,7 @@ fn format_2_measures_reuse_simulated_gc_and_missing_key() {
     std::fs::write(src.join("grande.bin"), &big).unwrap();
     let src_s = src.to_str().unwrap();
 
-    let o = cli(base.path(), &["repo", "init", repo_s]);
+    let o = cli(base.path(), &["repo", "init", "--formato", "2", repo_s]);
     assert!(o.status.success(), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("Formato 2"), "{out}");

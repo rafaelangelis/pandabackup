@@ -22,8 +22,12 @@ pub const REPO_FORMAT_V1: u16 = 1;
 /// Formato 2 (Fase 6): pedaços por conteúdo (FastCDC 2020), id =
 /// HMAC-SHA-256 do pedaço com a chave do repositório.
 pub const REPO_FORMAT_V2: u16 = 2;
-/// Formato gravado por `init` (repositórios novos).
-pub const REPO_FORMAT_LATEST: u16 = REPO_FORMAT_V2;
+/// Formato 3 (Fase 7): formato 2 + compressão Zstandard + criptografia
+/// (XChaCha20-Poly1305) de objetos, manifests, commits e journal; chaves
+/// sob senha e chave de recuperação.
+pub const REPO_FORMAT_V3: u16 = 3;
+/// Formato dos repositórios novos criados pela CLI.
+pub const REPO_FORMAT_LATEST: u16 = REPO_FORMAT_V3;
 /// Parâmetros padrão do formato 2 (escolhidos pela prova de conceito da
 /// Fase 6; REPOSITORY_FORMAT.md §11).
 pub const DEFAULT_CHUNK_MIN: u32 = 256 * 1024;
@@ -34,6 +38,11 @@ const CDC_SEED: &str = "hmac-sha256-of-index-key";
 const OBJECT_ID_V2: &str = "hmac-sha256-of-chunk";
 const KEY_PROTECTION_NONE: &str = "none";
 pub const STABILITY_EXPERIMENTAL: &str = "experimental-unencrypted";
+/// Formato 3: cifrado, mas ainda sem revisão de segurança independente
+/// (ROADMAP, bloqueio da Fase 7).
+pub const STABILITY_ENCRYPTED: &str = "experimental-encrypted";
+const CODEC_V3: &str = "zstd-3-if-smaller";
+const CRYPTO_V3: &str = "xchacha20poly1305";
 /// Tamanho dos pedaços de conteúdo (segmentação fixa, sem CDC).
 pub const SEGMENT_SIZE: u32 = 8 * 1024 * 1024;
 pub const PRESERVATION_CONTENT_ONLY: &str = "content-only";
@@ -118,6 +127,35 @@ pub struct Algorithms {
     /// Formato 2: chave do identificador de pedaço.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_key: Option<IndexKeyInfo>,
+    /// Formato 3: hierarquia de chaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<KeysInfo>,
+}
+
+/// Hierarquia de chaves do formato 3 (REPOSITORY_FORMAT §12). Os valores
+/// identificam os algoritmos; nenhum segredo fica no cabeçalho.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct KeysInfo {
+    /// Senha → KEK (parâmetros no arquivo da senha).
+    pub kdf: String,
+    /// Subchaves por finalidade.
+    pub subkeys: String,
+    /// Formato do conjunto de chaves.
+    pub keyset: String,
+    /// Chave de recuperação.
+    pub recovery: String,
+}
+
+impl KeysInfo {
+    fn v3() -> Self {
+        Self {
+            kdf: "argon2id-v19".into(),
+            subkeys: "hkdf-sha256".into(),
+            keyset: "panda-keyset-v1".into(),
+            recovery: "required".into(),
+        }
+    }
 }
 
 /// Divisão por conteúdo (formato 2). Fixa por repositório.
@@ -194,6 +232,7 @@ impl Algorithms {
             crypto: "none".into(),
             chunking: None,
             index_key: None,
+            keys: None,
         }
     }
 
@@ -219,7 +258,19 @@ impl Algorithms {
                 check: key_check,
                 protection: KEY_PROTECTION_NONE.into(),
             }),
+            keys: None,
         }
+    }
+
+    /// Formato 3: como o 2, com compressão e criptografia; a chave de
+    /// índice fica no keyset cifrado (sem `index.key`).
+    pub fn v3(min: u32, avg: u32, max: u32) -> Self {
+        let mut a = Self::v2(min, avg, max, String::new());
+        a.codec = CODEC_V3.into();
+        a.crypto = CRYPTO_V3.into();
+        a.index_key = None;
+        a.keys = Some(KeysInfo::v3());
+        a
     }
 
     /// Regra dos pedaços (algoritmos já validados).
@@ -262,7 +313,7 @@ impl RepoHeader {
         if self.format != FORMAT_NAME {
             return Err(invalid(R, "não é um repositório do PANDA BACKUP"));
         }
-        if self.format_version != REPO_FORMAT_V1 && self.format_version != REPO_FORMAT_V2 {
+        if ![REPO_FORMAT_V1, REPO_FORMAT_V2, REPO_FORMAT_V3].contains(&self.format_version) {
             return Err(invalid(
                 R,
                 format!("versão de formato {} não suportada", self.format_version),
@@ -271,12 +322,26 @@ impl RepoHeader {
         if !is_canonical_uuid(&self.repository_id) {
             return Err(invalid(R, "identificador do repositório inválido"));
         }
-        if self.stability != STABILITY_EXPERIMENTAL {
+        let stability = if self.format_version == REPO_FORMAT_V3 {
+            STABILITY_ENCRYPTED
+        } else {
+            STABILITY_EXPERIMENTAL
+        };
+        if self.stability != stability {
             return Err(invalid(R, "estabilidade desconhecida"));
         }
         let a = &self.algorithms;
         let ok = if self.format_version == REPO_FORMAT_V1 {
             *a == Algorithms::v1()
+        } else if self.format_version == REPO_FORMAT_V3 {
+            match a.chunk_params() {
+                Some(p) => {
+                    p.validate()
+                        .map_err(|r| invalid(R, format!("divisão em pedaços: {r}")))?;
+                    *a == Algorithms::v3(p.min, p.avg, p.max)
+                }
+                None => false,
+            }
         } else {
             match (&a.chunking, &a.index_key, a.chunk_params()) {
                 (Some(c), Some(k), Some(p)) => {
@@ -293,6 +358,11 @@ impl RepoHeader {
             return Err(invalid(R, "algoritmos não suportados por esta versão"));
         }
         Ok(())
+    }
+
+    /// Formato 3: conteúdo e metadados cifrados.
+    pub fn is_encrypted(&self) -> bool {
+        self.format_version == REPO_FORMAT_V3
     }
 }
 

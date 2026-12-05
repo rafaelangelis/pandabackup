@@ -32,3 +32,40 @@ pub fn stop_on_ctrl_c(flag: &'static AtomicBool) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// Lê uma linha digitada no console **sem eco** (senhas). `Ok(None)` se a
+/// entrada padrão não é um console (ex.: redirecionada). O eco volta ao
+/// estado anterior mesmo se a leitura falhar.
+pub fn read_line_no_echo() -> std::io::Result<Option<String>> {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+    };
+    // SAFETY: chamadas de API do console com o handle padrão do processo;
+    // `mode` é uma variável local válida durante a chamada.
+    #[allow(unsafe_code)]
+    let (handle, mode) = unsafe {
+        let h = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0u32;
+        if GetConsoleMode(h, &mut mode) == 0 {
+            return Ok(None);
+        }
+        if SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        (h, mode)
+    };
+    // Capacidade folgada: sem realocação, sem cópias da senha deixadas
+    // no heap (quem chama guarda o resultado em `Zeroizing`).
+    let mut line = String::with_capacity(1024);
+    let read = std::io::stdin().read_line(&mut line);
+    // SAFETY: restaura o modo lido acima no mesmo handle.
+    #[allow(unsafe_code)]
+    unsafe {
+        SetConsoleMode(handle, mode);
+    }
+    read?;
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(Some(line))
+}

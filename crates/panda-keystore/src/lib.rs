@@ -100,6 +100,75 @@ impl fmt::Debug for CatalogKey {
     }
 }
 
+// ------------------------------------------- chave lembrada de repositório
+
+const REPO_KEY_MAGIC: &[u8; 4] = b"PBMK";
+const REPO_KEY_ENTROPY: &[u8] = b"PANDA BACKUP / repository master key / v1 / ";
+const REPO_KEY_DESCRIPTION: &str = "PANDA BACKUP - chave de repositorio lembrada";
+
+fn repo_entropy(repository_id: &str) -> Vec<u8> {
+    let mut e = REPO_KEY_ENTROPY.to_vec();
+    e.extend_from_slice(repository_id.as_bytes());
+    e
+}
+
+/// "Lembrar neste computador" (Fase 7): grava a chave mestra de um
+/// repositório protegida por DPAPI (usuário atual), com entropia ligada ao
+/// id do repositório. Substitui uma lembrança anterior do mesmo repositório.
+/// Mesmo layout de `catalog.key`, magic `PBMK`.
+pub fn remember_repo_key(
+    path: &Path,
+    repository_id: &str,
+    key: &[u8; KEY_LEN],
+) -> Result<(), KeyStoreError> {
+    let blob = dpapi::protect(key, &repo_entropy(repository_id), REPO_KEY_DESCRIPTION)?;
+    let blob_len =
+        u32::try_from(blob.len()).map_err(|_| KeyStoreError::Corrupt("blob grande demais"))?;
+    let mut file = Vec::with_capacity(HEADER_LEN + blob.len());
+    file.extend_from_slice(REPO_KEY_MAGIC);
+    file.push(FORMAT_VERSION);
+    file.push(PROTECTION_DPAPI_USER);
+    file.extend_from_slice(&[0, 0]);
+    file.extend_from_slice(&blob_len.to_le_bytes());
+    file.extend_from_slice(&blob);
+    panda_fs_windows::atomic::write_replace(path, &file)?;
+    let back = load_repo_key(path, repository_id)?;
+    if back.as_slice() != key.as_slice() {
+        return Err(KeyStoreError::Corrupt("releitura não confere"));
+    }
+    Ok(())
+}
+
+/// Lê a chave lembrada de um repositório.
+pub fn load_repo_key(
+    path: &Path,
+    repository_id: &str,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, KeyStoreError> {
+    if !path.exists() {
+        return Err(KeyStoreError::NotFound);
+    }
+    let data = panda_fs_windows::atomic::read_limited(path, MAX_FILE_LEN)?;
+    if data.len() < HEADER_LEN || &data[0..4] != REPO_KEY_MAGIC {
+        return Err(KeyStoreError::Corrupt("assinatura desconhecida"));
+    }
+    if data[4] != FORMAT_VERSION {
+        return Err(KeyStoreError::UnsupportedVersion(data[4]));
+    }
+    if data[5] != PROTECTION_DPAPI_USER || data[6..8] != [0, 0] {
+        return Err(KeyStoreError::Corrupt("cabeçalho inválido"));
+    }
+    let len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    if data.len() != HEADER_LEN + len {
+        return Err(KeyStoreError::Corrupt("tamanho do blob não confere"));
+    }
+    let plain = dpapi::unprotect(&data[HEADER_LEN..], &repo_entropy(repository_id))?;
+    let key: [u8; KEY_LEN] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| KeyStoreError::Corrupt("tamanho da chave inválido"))?;
+    Ok(Zeroizing::new(key))
+}
+
 /// Gera uma chave nova e grava `path` atomicamente. Falha com
 /// [`KeyStoreError::AlreadyExists`] se o arquivo já existir.
 pub fn create_new(path: &Path) -> Result<CatalogKey, KeyStoreError> {
@@ -173,6 +242,33 @@ fn parse(data: &[u8]) -> Result<CatalogKey, KeyStoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembered_repo_key_roundtrip_bound_to_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("r.key");
+        let key = [0x5c; KEY_LEN];
+        remember_repo_key(&p, "repo-a", &key).unwrap();
+        assert_eq!(*load_repo_key(&p, "repo-a").unwrap(), key);
+        // Outro repositório (outra entropia): o DPAPI recusa.
+        assert!(matches!(
+            load_repo_key(&p, "repo-b"),
+            Err(KeyStoreError::DpapiUnprotect(_))
+        ));
+        let raw = std::fs::read(&p).unwrap();
+        assert!(!raw.windows(KEY_LEN).any(|w| w == key));
+        // Substituir é permitido (lembrar de novo).
+        remember_repo_key(&p, "repo-a", &[0x11; KEY_LEN]).unwrap();
+        assert_eq!(*load_repo_key(&p, "repo-a").unwrap(), [0x11; KEY_LEN]);
+        let mut bad = std::fs::read(&p).unwrap();
+        bad[0] = b'X';
+        std::fs::write(&p, bad).unwrap();
+        assert!(load_repo_key(&p, "repo-a").is_err());
+        assert!(matches!(
+            load_repo_key(&dir.path().join("nao"), "repo-a"),
+            Err(KeyStoreError::NotFound)
+        ));
+    }
 
     #[test]
     fn debug_never_shows_key() {

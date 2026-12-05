@@ -8,6 +8,7 @@
 //!   catalog\   catálogo SQLCipher, arquivo de chave, backups pré-migração
 //!   config\    config.toml
 //!   logs\      logs JSON rotativos
+//!   keys\      chaves de repositório lembradas (DPAPI; Fase 7)
 //! ```
 //!
 //! A raiz recebe DACL protegida (usuário + SYSTEM), herdada pelas subpastas.
@@ -25,6 +26,8 @@ pub struct AppDirs {
     pub catalog: PathBuf,
     pub config: PathBuf,
     pub logs: PathBuf,
+    /// Chaves de repositórios lembradas neste computador (DPAPI).
+    pub keys: PathBuf,
 }
 
 impl AppDirs {
@@ -42,6 +45,7 @@ impl AppDirs {
             catalog: root.join("catalog"),
             config: root.join("config"),
             logs: root.join("logs"),
+            keys: root.join("keys"),
             root,
             base,
         }
@@ -57,7 +61,13 @@ impl AppDirs {
         if !self.base.is_dir() {
             return Err(FsError::InvalidPath("a pasta base não existe"));
         }
-        for dir in [&self.root, &self.catalog, &self.config, &self.logs] {
+        for dir in [
+            &self.root,
+            &self.catalog,
+            &self.config,
+            &self.logs,
+            &self.keys,
+        ] {
             reparse::ensure_no_reparse_below(&self.base, dir)?;
             match std::fs::create_dir(dir) {
                 Ok(()) => {}

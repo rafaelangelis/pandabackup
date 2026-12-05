@@ -536,3 +536,271 @@ os binários das Fases 3 (694e664) e 5 (6897cc9):
 - Voltando à versão atual: `repo verify --full` → `Resultado: OK`.
 - Repositórios formato 1 continuam abrindo nas versões antigas (nada no
   formato 1 mudou).
+
+## 12. Formato 3 (Fase 7) — repositório cifrado
+
+> `stability = "experimental-encrypted"`. A criptografia ainda **não teve
+> revisão profissional independente**: o aviso "não use para dados
+> importantes" continua até essa revisão (ADR-017). Repositórios novos
+> (`repo init`) nascem no formato 3; os formatos 1 e 2 continuam
+> funcionando como antes (leitura, verificação, restauração e backups
+> novos), sem migração nem cópia para o formato 3 nesta fase.
+
+### 12.1 O que muda em relação ao formato 2
+
+Igual ao formato 2 (§11): divisão FastCDC, `objectId` = HMAC-SHA-256 do
+pedaço em claro, manifest versão 3, protocolo de commit, recuperação e
+layout de pastas. Diferente:
+
+| | Formato 2 | Formato 3 |
+|---|---|---|
+| `formatVersion` | 2 | 3 |
+| Conteúdo e metadados | em claro | XChaCha20-Poly1305 (AEAD) |
+| Compressão | nenhuma | Zstandard nível 3, só quando reduz |
+| Chave do índice | `index.key` em claro | dentro do `keys\keyset`, cifrado |
+| Acesso | — | senha (Argon2id) **ou** chave de recuperação |
+| Envelope dos registros | versão 1 (§10.2) | versão 2 (§12.4) |
+| Cabeçalho | `indexKey` | `keys` (só nomes de algoritmos; nenhum segredo) |
+
+### 12.2 Cabeçalho
+
+`algorithms` no formato 3 (o resto igual ao formato 2, sem `indexKey`):
+
+```json
+"codec": "zstd-3-if-smaller",
+"crypto": "xchacha20poly1305",
+"keys": {
+  "kdf": "argon2id-v19",
+  "subkeys": "hkdf-sha256",
+  "keyset": "panda-keyset-v1",
+  "recovery": "required"
+}
+```
+
+O cabeçalho continua em claro (envelope v1, BLAKE3) e é **autenticado
+pelo keyset**: o contexto do keyset inclui o BLAKE3 dos bytes do
+cabeçalho (§12.3). Trocar qualquer campo do cabeçalho (tamanhos dos
+pedaços, algoritmos, id) faz o keyset não abrir: `repo.keys_invalid`.
+
+### 12.3 Chaves
+
+```text
+senha ──Argon2id(sal, m,t,p)──► KEK ─┐
+                                     ├─ abre ─► chave mestra (256 bits, aleatória)
+chave de recuperação ──HKDF──► KEK ──┘                │
+                                     HKDF("panda-backup/keyset-wrap/v1")
+                                                      ▼
+                                            keyset: índice, metadados,
+                                            dados[id ≥ 1] (todas aleatórias)
+```
+
+Pasta `keys\` do repositório (cada arquivo num envelope v1 com BLAKE3,
+gravado por temporário → flush → rename e relido):
+
+| Arquivo | Magic | Conteúdo |
+|---|---|---|
+| `keys\password` | `PBKP` | slot da senha (104 bytes) |
+| `keys\recovery` | `PBKR` | slot da chave de recuperação (104 bytes) |
+| `keys\keyset` | `PBKY` | keyset cifrado pela subchave da mestra |
+
+**Slot** (104 bytes):
+
+```text
+0  1  versão (1)            1  1  tipo (1 senha, 2 recuperação)
+2  2  reservado (0)         4 12  m_kib, t, p (u32 LE; zeros na recuperação)
+16 16 sal                   32 24 nonce        56 48 chave mestra cifrada + tag
+```
+
+- KEK da senha: Argon2id v19 (sal de 16 bytes, saída 32 bytes). Os
+  parâmetros ficam no slot; mínimo 64 MiB / t=3 / p=1, máximo 1 GiB /
+  t=16 / p=4, perto do que o aplicativo grava (fora disso o slot é
+  recusado antes de rodar o Argon2, que roda antes de a tag ser
+  conferida: um arquivo alterado não pode travar o computador). No `repo init` e na
+  troca de senha o custo é calibrado para ~1 s neste computador
+  (memória 256 MiB, passadas entre 3 e 16).
+- KEK da recuperação: HKDF-SHA-256(sal, chave de recuperação,
+  `"panda-backup/recovery-kek/v1"`) — a chave já tem 256 bits
+  aleatórios; Argon2 não acrescentaria nada.
+- AAD do slot = `"panda-backup/key-slot/v1\0"` ‖ bytes 0..32 do slot ‖
+  contexto (tipo + id do repositório): parâmetros trocados ou slot de
+  outro repositório não abrem.
+- Senha errada → `repo.wrong_password`; chave de recuperação errada →
+  `repo.wrong_recovery_key`. Nada é alterado.
+
+**Keyset** (binário, versão 1): versão u16, id da chave de dados atual
+u32, quantidade u32, chave do índice (32), chave de metadados (32), e
+`(id u32, chave 32)` por chave de dados (1 a 1024, ids ≥ 1 sem
+repetição). Cifrado com XChaCha20-Poly1305 pela subchave
+HKDF(mestra, `"panda-backup/keyset-wrap/v1"`); AAD =
+`"panda-backup/keyset/v1\0"` ‖ contexto(keyset, id do repositório,
+BLAKE3 do cabeçalho em hex).
+
+**Chave de recuperação**: 32 bytes aleatórios + 3 bytes de conferência
+(BLAKE3 com domínio `"panda-backup/recovery-check/v1\0"`), em base32
+(RFC 4648, sem `=`): 56 caracteres em 14 grupos de 4
+(`ABCD-EFGH-…`, 69 caracteres com os hífens). Maiúsculas/minúsculas,
+espaços e hífens são ignorados ao digitar; um erro de digitação é
+percebido pela conferência antes de qualquer tentativa de abrir.
+
+### 12.4 Envelope cifrado (versão 2)
+
+Objetos, manifests, commits e entradas do journal:
+
+```text
+0  4  magic (PBOB, PBMF, PBCR, PBJN)
+4  2  versão = 2 (u16 LE)
+6  1  codec (0 nenhum, 1 zstd)
+7  1  cripto (1 = XChaCha20-Poly1305)
+8  4  id da chave (u32 LE; 0 = metadados, ≥ 1 = dados)
+12 4  reservado (0)
+16 8  tamanho do selado (u64 LE)
+24 n  selado = nonce (24) ‖ texto cifrado ‖ tag (16)
+.. 32 BLAKE3 de tudo acima
+```
+
+- AAD = bytes 0..16 ‖ contexto; contexto =
+  `"panda-backup/envelope/v2\0"` ‖ tipo ‖ `0` ‖ id do repositório ‖ `0` ‖
+  nome lógico (id do objeto em hex; id do snapshot para manifest, commit
+  e journal). Um arquivo copiado para outro nome, outro tipo ou outro
+  repositório não abre (`repo.auth_failed`).
+- Objetos usam a chave de dados indicada pelo id (≥ 1); os demais
+  registros usam a chave de metadados (id 0). Outra combinação é
+  recusada antes de decifrar.
+- O BLAKE3 externo distingue **corrupção** (bytes estragados, sem
+  precisar de chave) de **adulteração** (BLAKE3 recalculado, mas a tag
+  AEAD não confere).
+- Nonce: 24 bytes aleatórios novos a cada gravação (`ProcessPrng`). Com
+  nonce de 192 bits a chance de repetição é desprezível; mesmo assim a
+  verificação completa lê o nonce de todos os arquivos cifrados e acusa
+  repetição (`crypto.nonce_reused`).
+- Descompressão limitada ao tamanho declarado (no manifest ou no limite
+  do registro): uma "bomba" de compressão é recusada.
+
+### 12.5 Nome dos objetos e reaproveitamento
+
+O `objectId` continua sendo HMAC-SHA-256(chave do índice, pedaço em
+claro): o mesmo conteúdo gera o mesmo nome e é reaproveitado. A
+gravação calcula o id, cifra com esse id no contexto, e a leitura
+decifra, descomprime e **recalcula o HMAC** do conteúdo (objeto trocado
+ou corrompido → `repo.object_corrupt`). Reaproveitar continua exigindo
+reler e comparar (§11.5), agora decifrando.
+
+### 12.6 O que fica visível sem a senha
+
+- Nomes de arquivos, pastas, datas, tamanhos lógicos, conteúdo,
+  manifests, commits e journal: **cifrados**.
+- Visíveis: o cabeçalho (algoritmos, tamanhos dos pedaços, data de
+  criação, id do repositório), quantidade de objetos e de snapshots,
+  **tamanho de cada objeto no disco** (que é o tamanho comprimido do
+  pedaço — a compressão antes da cifra revela quanto cada pedaço
+  comprime) e datas dos arquivos no sistema de arquivos. A sequência de
+  tamanhos pode servir para reconhecer um arquivo conhecido (ataque
+  publicado contra divisão por conteúdo com chave, mesmo com a semente
+  secreta), e quem consegue pôr um arquivo na origem e ver o repositório
+  descobre se aquele conteúdo já estava lá (nenhum objeto novo). Packs e
+  preenchimento ficam para a Fase 9 (RISKS R43).
+
+### 12.7 Senha, recuperação e "lembrar neste computador"
+
+- `repo init`: pede a senha duas vezes (mínimo 10 caracteres), calibra o
+  Argon2id, grava `keys\` (keyset, senha, recuperação), confere os três
+  caminhos de abertura e só então grava o cabeçalho. Mostra a chave de
+  recuperação **uma vez** e, no console, pede para digitá-la de volta.
+  Criação interrompida antes do cabeçalho: um novo `repo init` substitui
+  os arquivos de `keys\` (sem cabeçalho eles não protegem nada).
+- A senha **nunca** é aceita como argumento nem variável de ambiente:
+  console sem eco ou `--senha-stdin` (uma linha por segredo).
+- `repo senha trocar`: regrava só `keys\password` (substituição atômica);
+  nenhum dado é cifrado de novo; a chave de recuperação continua valendo.
+  **Não é revogação**: a chave mestra é a mesma, então quem já tem uma
+  cópia antiga do repositório (ou do arquivo `keys\password`) continua
+  abrindo essa cópia com a senha antiga (a CLI avisa; RISKS R46).
+- `repo senha nova-recuperacao`: gera uma chave de recuperação nova,
+  mostra e confere **antes** de gravar, e só então substitui
+  `keys\recovery` (atômico, relido). A anterior deixa de abrir este
+  repositório; se a gravação falhar, a anterior continua valendo e a
+  CLI diz que a nova não vale.
+- No `repo init` a chave de recuperação é mostrada logo depois de o
+  repositório existir, antes de qualquer passo que possa falhar
+  ("lembrar", registro no catálogo); falhas nesses passos viram avisos.
+  Com `--json` ela vai no campo `recoveryKey` da saída (para
+  automação; quem usa `--json` é responsável por não gravá-la em log).
+- `repo senha redefinir`: abre com a chave de recuperação e define nova
+  senha.
+- `repo senha lembrar` / `repo init --lembrar`: guarda a chave mestra
+  **fora do repositório**, em `%LOCALAPPDATA%\PandaBackup\keys\<id>.key`,
+  protegida por DPAPI (usuário atual, entropia com o id do repositório).
+  É o que permite o monitor contínuo rodar sem pedir a senha. Qualquer
+  programa rodando como esse usuário consegue usá-la (RISKS R42).
+  `repo senha esquecer` apaga esse arquivo; o repositório não muda.
+- Rotação: o formato suporta várias chaves de dados (ids); novas
+  gravações usam a atual e as antigas continuam lendo (testado). Não há
+  comando de rotação nesta fase. A chave do índice nunca muda (mudaria
+  todos os nomes e acabaria com o reaproveitamento).
+
+### 12.8 Rebaixamento
+
+- Ao abrir, sob o lock e antes de qualquer recuperação ou gravação, um
+  cabeçalho formato 1/2 numa pasta que tem `keys\` ou commits, journal
+  ou manifests em envelope cifrado é recusado (`repo.downgraded`), **com
+  qualquer id** e sem depender do catálogo. Pasta ou registro que não
+  abre também é recusado (não dá para afirmar que não é cifrado); um
+  registro truncado com menos de 6 bytes é ignorado aqui (a verificação o
+  acusa), para um repositório formato 2 corrompido continuar abrindo. Achado da revisão interna:
+  antes disso, um cabeçalho formato 2 com outro id fazia os backups
+  seguintes serem gravados sem cifra.
+- O catálogo também recusa (`engine.repository_downgraded`) um
+  repositório conhecido como formato 3 — pelo id **ou pelo local** — que
+  aparece com formato menor; a conferência é feita antes de abrir e de
+  novo com o cabeçalho realmente aberto. O monitor só grava se o id do
+  repositório aberto for o cadastrado para a pasta
+  (`monitor.repository_replaced`).
+- Testes: `forged_unencrypted_header_is_refused_and_changes_nothing`
+  (com e sem a pasta `keys\`), `a_forged_header_with_another_id_at_a_known_location_is_refused`,
+  `monitor_refuses_a_replaced_repository`.
+
+### 12.9 Medições (formato 2 × formato 3)
+
+Build release, NTFS local no disco D:, 2026-12-05, mesmos dados nos dois
+formatos (arquivos no cache do Windows: os tempos medem o aplicativo, não
+o disco frio). Formato 3 com a chave lembrada (sem Argon2 por comando).
+
+| Operação | Formato 2 | Formato 3 |
+|---|---|---|
+| 1 GiB aleatório, 1º backup | 6,9 s (831 objetos) | 10,3 s (822 objetos) |
+| Mesmo 1 GiB de novo (relê, decifra e compara cada pedaço) | 4,0 s | 4,5 s |
+| 64 arquivos de texto, 235 MiB, 1º backup | 1,8 s | 3,6 s |
+| Verificação completa (1,23 GiB de conteúdo) | 4,2 s | 7,9 s (1054 nonces conferidos, nenhum repetido) |
+| Restauração de 1 GiB | 2,8 s, idêntico (`cmp`) | 4,0 s, idêntico (`cmp`) |
+| Espaço no disco | 1 320 199 884 bytes | 1 160 614 932 bytes (o texto foi comprimido; o aleatório não) |
+| Abrir com a senha (Argon2id calibrado: 256 MiB, 6 passadas) | — | 0,96–0,99 s por comando |
+| Senha errada | — | recusada em 0,86 s, nada alterado |
+
+- O 1º backup no formato 3 custa a tentativa de compressão (inútil em
+  dados aleatórios: o resultado maior é descartado e o pedaço vai sem
+  compressão) e a cifra.
+- A primeira medição mostrou 10,8 s para reaproveitar 1 GiB no formato 3:
+  cada pedaço era comprimido e cifrado **antes** de saber se já existia.
+  Corrigido (só objeto novo é comprimido e cifrado): 4,5 s. A conferência
+  do objeto existente (ler, decifrar, comparar) continua obrigatória.
+
+### 12.10 Rollback (conferido em 2026-12-05)
+
+Repositório formato 3 (com um snapshot) criado pela versão atual; depois,
+o binário da Fase 6 (`main`, da4ebf3), compilado num worktree separado:
+
+- `snapshot list`, `repo verify --full` e `restore` recusados com
+  `repo.invalid_record` ("unknown field `keys`" — o aplicativo antigo não
+  conhece o campo novo do cabeçalho e para antes de ler qualquer outra
+  coisa); o destino da restauração não é criado.
+- **Nada muda**: SHA-256 de todos os arquivos do repositório e do
+  catálogo igual antes e depois (só o log do próprio binário antigo
+  cresce). O catálogo continua no esquema v6 (a Fase 7 não muda o
+  catálogo), então o binário antigo segue usando-o normalmente com os
+  repositórios formato 1 e 2.
+- Voltando à versão atual: `repo verify --full` → `Resultado: OK`;
+  restauração idêntica à origem (`diff -r`).
+- Senha de teste procurada em todos os arquivos de dados do aplicativo
+  (catálogo, configuração, logs) depois das medições e do rollback:
+  nenhuma ocorrência.
+

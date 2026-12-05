@@ -22,6 +22,7 @@ uuid.workspace = true
 blake3.workspace = true
 panda-repository = { workspace = true, features = ["fault-injection"] }
 panda-restore = { workspace = true, features = ["fault-injection"] }
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

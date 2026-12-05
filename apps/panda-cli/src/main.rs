@@ -12,6 +12,7 @@
 mod history_cmds;
 mod monitor_cmds;
 mod repo_cmds;
+mod secrets;
 
 use clap::{Parser, Subcommand};
 use panda_catalog::{Catalog, CatalogError, CatalogPaths, CatalogStatus};
@@ -36,6 +37,14 @@ struct Cli {
     /// Saída em JSON.
     #[arg(long, global = true)]
     json: bool,
+    /// Lê a senha (e a nova senha, e a confirmação) da entrada padrão, uma
+    /// por linha, em vez de pedir no console. Para scripts e testes; a
+    /// senha nunca é aceita como argumento.
+    #[arg(long, global = true)]
+    senha_stdin: bool,
+    /// Abre o repositório com a chave de recuperação em vez da senha.
+    #[arg(long, global = true)]
+    chave_recuperacao: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -47,7 +56,7 @@ enum Command {
     /// Operações do catálogo.
     #[command(subcommand)]
     Catalog(CatalogCmd),
-    /// Repositórios (formato experimental, sem criptografia, nesta fase).
+    /// Repositórios (novos: formato 3, cifrado e protegido por senha).
     #[command(subcommand)]
     Repo(repo_cmds::RepoCmd),
     /// Snapshots de um repositório.
@@ -99,6 +108,11 @@ fn main() -> ExitCode {
         },
     };
     let _log = init_logging(&dirs);
+    secrets::configure(secrets::SecretOpts {
+        stdin: cli.senha_stdin,
+        recovery: cli.chave_recuperacao,
+        keys_dir: dirs.keys.clone(),
+    });
     match run(&cli, &dirs) {
         Ok(code) => code,
         Err((code, msg)) => fail(cli.json, code, &msg),

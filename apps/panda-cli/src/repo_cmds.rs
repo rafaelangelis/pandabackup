@@ -3,24 +3,43 @@
 use crate::{APP_VERSION, CmdResult, cat_err, print_json};
 use clap::{ArgGroup, Args, Subcommand};
 use panda_catalog::{Catalog, CatalogPaths, SnapshotRecord, SnapshotStatus};
-use panda_engine::{EXPERIMENTAL_WARNING, EngineError, OpenedRepository};
+use panda_engine::{EngineError, OpenedRepository, warning_for};
 use panda_fs_windows::AppDirs;
 use panda_repository::{
-    CommitOutcome, GcPlan, Name, RecoveryReport, RepoHeader, SnapshotState, VerifyLevel,
-    VerifyReport,
+    CommitOutcome, Credentials, GcPlan, KdfParams, Name, RecoveryReport, RepoHeader, SnapshotState,
+    VerifyLevel, VerifyReport,
 };
 use panda_restore::{RestoreReport, RestoreRequest};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[derive(Subcommand, Debug)]
 pub enum RepoCmd {
-    /// Cria um repositório numa pasta vazia ou inexistente.
+    /// Cria um repositório cifrado (formato 3) numa pasta vazia ou
+    /// inexistente. Pede a senha duas vezes e mostra UMA VEZ a chave de
+    /// recuperação.
     Init {
         /// Pasta do repositório.
         repo: PathBuf,
+        /// Lembrar a chave neste computador (protegida pelo Windows para
+        /// este usuário), para não pedir a senha a cada comando e para o
+        /// monitor contínuo.
+        #[arg(long)]
+        lembrar: bool,
+        /// Argon2id com os parâmetros mínimos (64 MiB, 3 passadas) em vez
+        /// de calibrar ~1 s neste computador. Para testes.
+        #[arg(long, hide = true)]
+        kdf_minimo: bool,
+        /// Compatibilidade/testes: cria no formato 2, SEM criptografia.
+        #[arg(long, hide = true, value_parser = clap::value_parser!(u16).range(2..=2))]
+        formato: Option<u16>,
     },
+    /// Senha do repositório: trocar, redefinir com a chave de recuperação,
+    /// lembrar ou esquecer neste computador.
+    #[command(subcommand)]
+    Senha(SenhaCmd),
     /// Verifica o repositório. Código de saída 2 se houver problemas.
     Verify {
         /// Pasta do repositório.
@@ -44,6 +63,107 @@ pub enum RepoCmd {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum SenhaCmd {
+    /// Troca a senha (pede a atual e a nova). Nenhum dado é cifrado de
+    /// novo: só o arquivo da senha é regravado.
+    Trocar {
+        repo: PathBuf,
+        #[arg(long, hide = true)]
+        kdf_minimo: bool,
+    },
+    /// Esqueceu a senha: abre com a chave de recuperação e define outra.
+    Redefinir {
+        repo: PathBuf,
+        #[arg(long, hide = true)]
+        kdf_minimo: bool,
+    },
+    /// Gera uma chave de recuperação nova (pede a senha). A anterior deixa
+    /// de abrir este repositório.
+    NovaRecuperacao { repo: PathBuf },
+    /// Lembra a chave neste computador (DPAPI, só este usuário do Windows).
+    Lembrar { repo: PathBuf },
+    /// Apaga a chave lembrada neste computador (o repositório não muda;
+    /// a senha volta a ser pedida).
+    Esquecer { repo: PathBuf },
+}
+
+fn kdf_params(minimum: bool) -> Result<(KdfParams, Duration), (&'static str, String)> {
+    if minimum {
+        return Ok((KdfParams::FLOOR, Duration::ZERO));
+    }
+    KdfParams::calibrate(Duration::from_secs(1)).map_err(|e| ("repo.crypto_error", e.to_string()))
+}
+
+fn print_acl(not_applied: Option<&str>) {
+    match not_applied {
+        None => println!("Permissão da pasta: somente este usuário e o SYSTEM."),
+        Some(r) => println!("ATENÇÃO: não foi possível restringir a permissão da pasta ({r})."),
+    }
+}
+
+fn print_kdf(p: &KdfParams, took: Duration) {
+    if took.is_zero() {
+        println!(
+            "Proteção da senha: Argon2id, {} MiB, {} passada(s) (parâmetros mínimos).",
+            p.m_kib / 1024,
+            p.t
+        );
+    } else {
+        println!(
+            "Proteção da senha: Argon2id, {} MiB, {} passada(s) (cerca de {:.1} s por tentativa neste computador).",
+            p.m_kib / 1024,
+            p.t,
+            took.as_secs_f64()
+        );
+    }
+}
+
+fn remember(repo: &panda_repository::Repository) -> Result<PathBuf, (&'static str, String)> {
+    let Some(key) = repo.master_key() else {
+        return Err((
+            "repo.not_encrypted",
+            "este repositório não usa senha".into(),
+        ));
+    };
+    let path = crate::secrets::remembered_path(repo.id());
+    panda_keystore::remember_repo_key(&path, repo.id(), key.bytes())
+        .map_err(|e| ("keystore.remember", e.to_string()))?;
+    Ok(path)
+}
+
+/// Mostra a chave de recuperação uma única vez e, no console, pede para
+/// digitá-la de volta (confirma que foi anotada).
+fn show_recovery_key(rk: &panda_repository::RecoveryKey, interactive: bool) {
+    println!();
+    println!("================ CHAVE DE RECUPERAÇÃO ================");
+    println!("{}", rk.display().as_str());
+    println!("======================================================");
+    println!("Anote e guarde esta chave LONGE do computador (papel, cofre).");
+    println!("Ela abre o repositório se você esquecer a senha e NÃO será mostrada de novo.");
+    println!("Sem a senha E sem esta chave, o backup fica IRRECUPERÁVEL: ninguém consegue abrir.");
+    if !interactive {
+        return;
+    }
+    loop {
+        match crate::secrets::read_secret(
+            "Digite a chave de recuperação para confirmar que anotou: ",
+        ) {
+            Ok(t) => match panda_repository::RecoveryKey::parse(&t) {
+                Ok(back) if back == *rk => {
+                    println!("Chave de recuperação conferida.");
+                    return;
+                }
+                _ => println!("Não confere. Confira o que anotou e digite de novo."),
+            },
+            Err((_, m)) => {
+                println!("Não foi possível conferir ({m}). Guarde a chave mostrada acima.");
+                return;
+            }
+        }
+    }
+}
+
 /// Bytes com a unidade binária ao lado, para leitura.
 pub(crate) fn bytes_text(n: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
@@ -60,6 +180,17 @@ pub(crate) fn bytes_text(n: u64) -> String {
 }
 
 fn print_format(h: &RepoHeader) {
+    if h.is_encrypted() {
+        if let Some(c) = &h.algorithms.chunking {
+            println!(
+                "Formato 3: cifrado (XChaCha20-Poly1305), comprimido (Zstandard quando reduz), pedaços definidos pelo conteúdo (mínimo {}, médio {}, máximo {}).",
+                bytes_text(u64::from(c.min_size)),
+                bytes_text(u64::from(c.avg_size)),
+                bytes_text(u64::from(c.max_size))
+            );
+        }
+        return;
+    }
     match &h.algorithms.chunking {
         None => println!(
             "Formato 1: pedaços de tamanho fixo ({}), identificador BLAKE3.",
@@ -73,7 +204,7 @@ fn print_format(h: &RepoHeader) {
                 bytes_text(u64::from(c.max_size))
             );
             println!(
-                "ATENÇÃO: a chave fica em {} dentro do repositório, SEM proteção até a Fase 7. Sem esse arquivo os pedaços não podem ser conferidos: ele nunca é recriado.",
+                "ATENÇÃO: a chave fica em {} dentro do repositório, SEM proteção (formato 2). Sem esse arquivo os pedaços não podem ser conferidos: ele nunca é recriado.",
                 panda_repository::KEY_FILE
             );
         }
@@ -170,7 +301,8 @@ pub(crate) fn open_repo(
     cat: &Catalog,
     path: &Path,
 ) -> Result<OpenedRepository, (&'static str, String)> {
-    let opened = panda_engine::open_repository(cat, path).map_err(eng_err)?;
+    let creds = crate::secrets::credentials_for(path)?;
+    let opened = open_with_hint(cat, path, &creds)?;
     if !json {
         print_recovery(&opened.recovery);
         let s = &opened.sync;
@@ -182,6 +314,25 @@ pub(crate) fn open_repo(
         }
     }
     Ok(opened)
+}
+
+/// Abre com as credenciais; chave lembrada recusada vira dica de esquecer.
+fn open_with_hint(
+    cat: &Catalog,
+    path: &Path,
+    creds: &Credentials,
+) -> Result<OpenedRepository, (&'static str, String)> {
+    panda_engine::open_repository_with(cat, path, creds).map_err(|e| {
+        let (code, msg) = eng_err(e);
+        if code == "repo.remembered_key_rejected" {
+            (
+                code,
+                format!("{msg}. Para apagar a chave lembrada: pandabackup-cli repo senha esquecer <repo>"),
+            )
+        } else {
+            (code, msg)
+        }
+    })
 }
 
 fn print_recovery(r: &RecoveryReport) {
@@ -227,24 +378,100 @@ fn status_pt(s: SnapshotStatus) -> &'static str {
 pub fn run_repo(json: bool, dirs: &AppDirs, cmd: &RepoCmd) -> CmdResult {
     let cat = open_catalog(dirs)?;
     match cmd {
-        RepoCmd::Init { repo } => {
-            let out = panda_engine::init_repository(&cat, repo, APP_VERSION).map_err(eng_err)?;
-            if json {
-                print_json(&out);
-            } else {
-                println!("{EXPERIMENTAL_WARNING}");
+        RepoCmd::Init {
+            repo,
+            lembrar,
+            kdf_minimo,
+            formato,
+        } => {
+            if formato.is_some() {
+                let out =
+                    panda_engine::init_repository(&cat, repo, APP_VERSION).map_err(eng_err)?;
+                if json {
+                    print_json(&out);
+                } else {
+                    println!("{}", warning_for(out.header.format_version));
+                    println!("Repositório criado: {}", out.header.repository_id);
+                    println!("Pasta: {}", repo.display());
+                    print_format(&out.header);
+                    print_acl(out.acl_not_applied.as_deref());
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            let password = crate::secrets::new_password()?;
+            let (kdf, took) = kdf_params(*kdf_minimo)?;
+            let made = panda_engine::init_repository_encrypted(
+                &cat,
+                repo,
+                APP_VERSION,
+                password.as_bytes(),
+                kdf,
+            )
+            .map_err(eng_err)?;
+            let (out, rk) = (&made.outcome, &made.recovery_key);
+            // A partir daqui o repositório existe: nada pode impedir que a
+            // chave de recuperação seja mostrada. Falhas viram avisos.
+            let mut warnings: Vec<String> = Vec::new();
+            if let Some(e) = &made.catalog_error {
+                warnings.push(format!(
+                    "o repositório foi criado, mas não foi registrado no catálogo ({}); ele será registrado ao abrir",
+                    e
+                ));
+            }
+            if !json {
+                println!("{}", warning_for(out.header.format_version));
                 println!("Repositório criado: {}", out.header.repository_id);
                 println!("Pasta: {}", repo.display());
                 print_format(&out.header);
-                match &out.acl_not_applied {
-                    None => println!("Permissão da pasta: somente este usuário e o SYSTEM."),
-                    Some(r) => {
-                        println!("ATENÇÃO: não foi possível restringir a permissão da pasta ({r}).")
+                print_acl(out.acl_not_applied.as_deref());
+                print_kdf(&kdf, took);
+                show_recovery_key(rk, !crate::secrets::uses_stdin());
+            }
+            let remembered = if *lembrar {
+                let creds =
+                    Credentials::Password(zeroize::Zeroizing::new(password.as_bytes().to_vec()));
+                match open_with_hint(&cat, repo, &creds).and_then(|o| remember(&o.repo)) {
+                    Ok(_) => true,
+                    Err((code, msg)) => {
+                        warnings.push(format!(
+                            "a chave não foi lembrada neste computador ({code}: {msg}); use depois: repo senha lembrar"
+                        ));
+                        false
                     }
+                }
+            } else {
+                false
+            };
+            if json {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Out<'a> {
+                    #[serde(flatten)]
+                    init: &'a panda_repository::InitOutcome,
+                    recovery_key: &'a str,
+                    remembered: bool,
+                    warnings: &'a [String],
+                }
+                let text = rk.display();
+                print_json(&Out {
+                    init: out,
+                    recovery_key: text.as_str(),
+                    remembered,
+                    warnings: &warnings,
+                });
+            } else {
+                if remembered {
+                    println!(
+                        "Chave lembrada neste computador (protegida pelo Windows para este usuário). Para esquecer: repo senha esquecer."
+                    );
+                }
+                for w in &warnings {
+                    println!("ATENÇÃO: {w}");
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
+        RepoCmd::Senha(cmd) => run_senha(json, &cat, cmd),
         RepoCmd::Verify { repo, full } => {
             let opened = open_repo(json, &cat, repo)?;
             let level = if *full {
@@ -432,7 +659,7 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
         SnapshotCmd::Create { repo, dir, files } => {
             let mut opened = open_repo(json, &cat, repo)?;
             if !json {
-                println!("{EXPERIMENTAL_WARNING}");
+                println!("{}", warning_for(opened.repo.format_version()));
             }
             if let Some(dir) = dir {
                 let out = panda_engine::create_snapshot_from_folder(
@@ -589,9 +816,134 @@ fn print_list(list: &[SnapshotRecord]) {
     }
 }
 
+fn run_senha(json: bool, cat: &Catalog, cmd: &SenhaCmd) -> CmdResult {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Out<'a> {
+        repository_id: &'a str,
+        action: &'static str,
+    }
+    let (repo, action) = match cmd {
+        SenhaCmd::Trocar { repo, kdf_minimo } | SenhaCmd::Redefinir { repo, kdf_minimo } => {
+            let by_recovery =
+                matches!(cmd, SenhaCmd::Redefinir { .. }) || crate::secrets::uses_recovery();
+            let creds = if by_recovery {
+                Credentials::Recovery(crate::secrets::read_recovery_key()?)
+            } else {
+                let pw = crate::secrets::read_secret("Senha atual: ")?;
+                Credentials::Password(zeroize::Zeroizing::new(pw.as_bytes().to_vec()))
+            };
+            let mut opened = open_with_hint(cat, repo, &creds)?;
+            let new = crate::secrets::new_password()?;
+            let (kdf, took) = kdf_params(*kdf_minimo)?;
+            opened
+                .repo
+                .change_password(new.as_bytes(), kdf)
+                .map_err(|e| (e.code(), e.to_string()))?;
+            let _ = cat.record_audit("repository.password_changed", true, Some(opened.repo.id()));
+            if !json {
+                println!(
+                    "Senha trocada. Nenhum dado foi cifrado de novo; a chave de recuperação continua a mesma."
+                );
+                println!(
+                    "Atenção: quem já tiver uma CÓPIA antiga deste repositório (ou do arquivo keys\\password) ainda abre essa cópia com a senha antiga."
+                );
+                print_kdf(&kdf, took);
+            }
+            (opened.repo.id().to_owned(), "password_changed")
+        }
+        SenhaCmd::NovaRecuperacao { repo } => {
+            let creds = crate::secrets::credentials_for(repo)?;
+            let mut opened = open_with_hint(cat, repo, &creds)?;
+            if opened.repo.master_key().is_none() {
+                return Err((
+                    "repo.not_encrypted",
+                    "este repositório não usa senha".into(),
+                ));
+            }
+            let rk = panda_repository::RecoveryKey::generate()
+                .map_err(|e| ("repo.crypto_error", e.to_string()))?;
+            // Mostrada e conferida ANTES de gravar: se a gravação falhar, a
+            // anterior continua valendo e o usuário é avisado.
+            if json {
+                let text = rk.display();
+                eprintln!(
+                    "Nova chave de recuperação (ainda não gravada): {}",
+                    text.as_str()
+                );
+            } else {
+                show_recovery_key(&rk, !crate::secrets::uses_stdin());
+            }
+            opened.repo.replace_recovery_key(&rk).map_err(|e| {
+                (
+                    e.code(),
+                    format!(
+                        "{e}. A chave de recuperação ANTERIOR continua valendo; a nova mostrada acima NÃO vale"
+                    ),
+                )
+            })?;
+            let _ = cat.record_audit(
+                "repository.recovery_key_replaced",
+                true,
+                Some(opened.repo.id()),
+            );
+            if !json {
+                println!(
+                    "Chave de recuperação nova gravada. A anterior não abre mais este repositório."
+                );
+            }
+            (opened.repo.id().to_owned(), "recovery_key_replaced")
+        }
+        SenhaCmd::Lembrar { repo } => {
+            let creds = crate::secrets::credentials_for(repo)?;
+            let opened = open_with_hint(cat, repo, &creds)?;
+            let path = remember(&opened.repo)?;
+            let _ = cat.record_audit("repository.key_remembered", true, Some(opened.repo.id()));
+            if !json {
+                println!(
+                    "Chave lembrada neste computador ({}), protegida pelo Windows para este usuário.",
+                    path.display()
+                );
+                println!(
+                    "Qualquer programa rodando como este usuário consegue usá-la; para esquecer: repo senha esquecer."
+                );
+            }
+            (opened.repo.id().to_owned(), "key_remembered")
+        }
+        SenhaCmd::Esquecer { repo } => {
+            let h =
+                panda_repository::Repository::probe(repo).map_err(|e| (e.code(), e.to_string()))?;
+            let path = crate::secrets::remembered_path(&h.repository_id);
+            let existed = path.exists();
+            if existed {
+                std::fs::remove_file(&path).map_err(|e| ("keystore.forget", e.to_string()))?;
+            }
+            let _ = cat.record_audit("repository.key_forgotten", true, Some(&h.repository_id));
+            if !json {
+                if existed {
+                    println!(
+                        "Chave lembrada apagada deste computador. O repositório não mudou; a senha volta a ser pedida."
+                    );
+                } else {
+                    println!("Nenhuma chave lembrada para este repositório neste computador.");
+                }
+            }
+            (h.repository_id, "key_forgotten")
+        }
+    };
+    if json {
+        print_json(&Out {
+            repository_id: &repo,
+            action,
+        });
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn run_sync(json: bool, dirs: &AppDirs, repo: &Path) -> CmdResult {
     let cat = open_catalog(dirs)?;
-    let opened = panda_engine::open_repository(&cat, repo).map_err(eng_err)?;
+    let creds = crate::secrets::credentials_for(repo)?;
+    let opened = open_with_hint(&cat, repo, &creds)?;
     if json {
         #[derive(Serialize)]
         struct Out<'a> {

@@ -8,12 +8,25 @@ mod common;
 use common::{APP, Env, catalog_at, repo_path, source_at};
 use panda_catalog::SnapshotStatus;
 use panda_engine::*;
-use panda_repository::{CRASH_EXIT_CODE, FaultAction, FaultPlan, FaultPoint, VerifyLevel};
+use panda_repository::{
+    CRASH_EXIT_CODE, Credentials, FaultAction, FaultPlan, FaultPoint, KdfParams, VerifyLevel,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const ENV_POINT: &str = "PANDA_TEST_CRASH_POINT";
 const ENV_BASE: &str = "PANDA_TEST_CRASH_BASE";
+/// Formato do repositório da rodada (2 = sem senha, 3 = cifrado).
+const ENV_FORMAT: &str = "PANDA_TEST_CRASH_FORMAT";
+const PW: &str = "senha-das-quedas-123";
+
+fn creds(format: u16) -> Credentials {
+    if format == 3 {
+        Credentials::password(PW)
+    } else {
+        Credentials::None
+    }
+}
 /// O filho sai com este código se a falha não aconteceu.
 const NO_CRASH_EXIT: i32 = 3;
 
@@ -36,7 +49,8 @@ fn crash_child() {
     let point = FaultPoint::from_name(&point).unwrap();
     let base = PathBuf::from(base);
     let cat = catalog_at(&base);
-    let mut o = open_repository(&cat, &repo_path(&base)).unwrap();
+    let format: u16 = std::env::var(ENV_FORMAT).unwrap().parse().unwrap();
+    let mut o = open_repository_with(&cat, &repo_path(&base), &creds(format)).unwrap();
     let skip = u32::from(matches!(
         point,
         FaultPoint::ObjectTempWritten
@@ -56,12 +70,27 @@ fn crash_child() {
 #[test]
 fn crash_at_every_point_is_recovered() {
     let exe = std::env::current_exe().unwrap();
-    for point in FaultPoint::ALL {
+    // Fase 7: todos os pontos no formato 2 e no formato 3 (cifrado).
+    for (format, point) in [2u16, 3]
+        .into_iter()
+        .flat_map(|f| FaultPoint::ALL.into_iter().map(move |p| (f, p)))
+    {
         let env = Env::new();
         let baseline = {
             let cat = env.catalog();
-            init_repository(&cat, &env.repo_path(), APP).unwrap();
-            let mut o = open_repository(&cat, &env.repo_path()).unwrap();
+            if format == 3 {
+                init_repository_encrypted(
+                    &cat,
+                    &env.repo_path(),
+                    APP,
+                    PW.as_bytes(),
+                    KdfParams::FLOOR,
+                )
+                .unwrap();
+            } else {
+                init_repository(&cat, &env.repo_path(), APP).unwrap();
+            }
+            let mut o = open_repository_with(&cat, &env.repo_path(), &creds(format)).unwrap();
             let f = env.source("base.txt", b"base");
             create_snapshot_from_files(&cat, &mut o.repo, &[f], APP)
                 .unwrap()
@@ -72,19 +101,21 @@ fn crash_at_every_point_is_recovered() {
             .args(["crash_child", "--exact", "--ignored", "--test-threads=1"])
             .env(ENV_POINT, point.name())
             .env(ENV_BASE, env.base())
+            .env(ENV_FORMAT, format.to_string())
             .output()
             .unwrap();
         assert_eq!(
             out.status.code(),
             Some(CRASH_EXIT_CODE),
-            "{point:?}: filho não caiu no ponto esperado\n{}\n{}",
+            "{format}/{point:?}: filho não caiu no ponto esperado\n{}\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
 
         // "Reinício": reabre tudo.
         let cat = env.catalog();
-        let mut o = open_repository(&cat, &env.repo_path()).unwrap();
+        let mut o = open_repository_with(&cat, &env.repo_path(), &creds(format)).unwrap();
+        assert_eq!(o.repo.format_version(), format);
         let list = list_snapshots(&cat, &o.repo).unwrap();
         assert_eq!(list.len(), 2, "{point:?}: {list:?}");
         let base_rec = list.iter().find(|s| s.id == baseline).unwrap();
@@ -105,6 +136,12 @@ fn crash_at_every_point_is_recovered() {
         }
         let v = o.repo.verify(VerifyLevel::Full).unwrap();
         assert!(v.is_ok(), "{point:?}: {v:?}");
+        if format == 3 {
+            // Nenhum nonce repetido, nem depois da queda.
+            assert!(v.nonces_checked > 0, "{point:?}");
+            let audit = o.repo.nonce_audit().unwrap();
+            assert!(audit.duplicates.is_empty(), "{point:?}: {audit:?}");
+        }
         assert_eq!(v.temp_files, 0, "{point:?}");
         assert_eq!(v.pending_journal_entries, 0, "{point:?}");
         // Índice de versões (Fase 5): a queda depois do commit acontece

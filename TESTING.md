@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–6)
+## 10. Cobertura atual (Fases 1–7)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -124,6 +124,11 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Índice de pedaços e medidas (motor) | medidas do catálogo = as do commit; cópia idêntica noutra pasta não grava nada; índice = objetos em uso da verificação; apagado e refeito igual, catálogo novo igual (sem medidas inventadas); snapshot mais antigo que aparece depois → refeito na ordem certa; **índice desatualizado** (objeto apagado do disco, catálogo ainda o lista): backup grava o objeto de novo, primeiro snapshot volta a ficar completo |
 | Quedas reais (Fase 6) | os 11 pontos agora num repositório formato 2; depois de cada queda: índice de pedaços completado, coleta simulada sem bloqueio, nenhum objeto em uso listado, objetos do snapshot interrompido listados (pontos com objeto gravado) |
 | CLI (Fase 6) | `repo init` mostra formato 2 e o aviso da chave; `repo list` com formato 2; medidas no `snapshot create` (texto e JSON) e no `snapshot show`; inserção de 1000 B no meio de 12 MiB: novos ≤ 2 pedaços, novos + reaproveitados = tamanho; `repo verify --full` com formato; `repo gc --simular` (texto e JSON), sem `--simular` recusado, nada apagado; restauração byte a byte; sem `index.key`: `repo.key_missing` e nada recriado; monitor ponta a ponta já roda em repositório formato 2 |
+| Criptografia (primitivas) | XChaCha20-Poly1305: vetor A.3.1 do draft IETF e conferência com o libsodium (PyNaCl); HKDF-SHA-256: RFC 5869 caso 1; Argon2id v19: igual ao `crypto_pwhash` do libsodium nos mesmos parâmetros; subchaves diferentes por finalidade; **todo** bit invertido (nonce, texto, tag) e AAD diferente recusados; 20 000 cifragens sem nonce repetido; parâmetros Argon2 fora dos limites recusados antes de rodar; chave de recuperação: ida e volta, maiúsculas/minúsculas/espaços, erro de digitação percebido pela conferência; slots senha/recuperação; keyset (rotação, ids, versão) |
+| Formato 3 (repositório) | `init` cifrado: nada em claro (conteúdo marcado, nome do arquivo, senha, chave de recuperação) em nenhum arquivo do repositório; senha curta recusada sem criar nada; abrir exige a senha certa (sem senha `repo.locked`, errada `repo.wrong_password`, recuperação errada `repo.wrong_recovery_key`); conteúdo e nomes cifrados com restauração byte a byte; reaproveitamento igual ao formato 2; texto cifrado adulterado com BLAKE3 recalculado → `repo.auth_failed`; arquivos trocados de nome, de tipo ou de repositório recusados; manifest/commit adulterados; cabeçalho alterado → `repo.keys_invalid`; rebaixamento para formato 2 → `repo.key_missing`; formato 2 forjado com `index.key` e **outro id** recusado (`repo.downgraded`, com e sem a pasta `keys\`), nada alterado; nova chave de recuperação (a antiga deixa de abrir, só `keys\recovery` muda, a senha continua); arquivos de `keys\` ausentes, alterados ou de outro repositório; troca de senha regrava só `keys\password`; criação interrompida; rotação da chave de dados (antigos continuam lendo); objeto com id de chave errado; bomba de descompressão; auditoria de nonces (repetição forjada acusada); recuperação de queda |
+| Motor e monitor (Fase 7) | backup de pasta, incremental, índice de versões e de pedaços refeitos num catálogo novo a partir do repositório cifrado; repositório que o catálogo conhece como formato 3 e aparece como formato 2 → `engine.repository_downgraded`, nada alterado; cabeçalho de outro id no mesmo local → recusado pelo catálogo (local) e, num catálogo novo, pela pasta; repositório trocado debaixo do monitor → `monitor.repository_replaced`, nada gravado; monitor sem credencial: erro, nenhum snapshot; com a chave mestra em memória: snapshot cifrado verificado e restaurado igual à pasta |
+| Quedas reais (Fase 7) | os 11 pontos do protocolo de commit em formato 2 **e** formato 3; depois de cada queda no formato 3: verificação completa OK e nenhum nonce repetido |
+| CLI (Fase 7) | ponta a ponta com `--senha-stdin`: senhas diferentes ou curtas não criam nada; chave de recuperação mostrada uma vez (69 caracteres); sem console e sem `--senha-stdin` → `cli.no_console`; senha errada; backup, `verify --full` (nonces conferidos, bytes no disco < conteúdo por causa da compressão), restauração byte a byte; nada em claro no repositório; senha e chave de recuperação ausentes de catálogo, logs e configuração; `repo senha trocar` (antiga deixa de abrir), `--chave-recuperacao` (minúsculas aceitas), `repo senha redefinir` (chave errada recusada), `lembrar` (abre sem pedir), `esquecer` (volta a pedir); `--json` no `init` devolve a chave de recuperação e `--lembrar` funciona |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
@@ -215,3 +220,34 @@ reaproveitado contado como novo → medidas da CLI; abrir sem completar o
 índice de pedaços, "primeiro snapshot" sobrescrito, sem refazer o índice
 com snapshot mais antigo → testes do índice (o último acrescentado antes
 da rodada, porque nenhum teste cobria a regra).
+
+Testes de mutação da Fase 7 (script que aplica cada mutação, roda os
+testes de `panda-crypto`, `panda-repository`, `panda-engine`,
+`panda-monitor` e `panda-cli` e restaura o arquivo): **21 de 21
+detectadas por teste que falhou**. Nonce fixo, cabeçalho do envelope
+fora do AAD, senha curta aceita → testes ponta a ponta da CLI; nome
+lógico fora do contexto → teste de arquivos trocados de lugar; subchave
+HKDF que ignora a finalidade, slot sem o id do repositório, parâmetros
+do Argon2 sem validação, conferência da chave de recuperação ignorada,
+rotação que não troca a chave atual → testes do `panda-crypto`; keyset
+sem o hash do cabeçalho → teste de cabeçalho adulterado; comprimir
+mesmo quando aumenta → teste de quedas; auditoria de nonces que não
+acusa repetição → teste da auditoria; rebaixamento aceito (pelo id, pelo
+local, pela pasta, só pela pasta `keys`) → testes de cabeçalho forjado
+do motor e do repositório; monitor gravando em repositório trocado →
+teste do monitor; nova chave de recuperação não gravada → teste da CLI.
+Três mutações **sobreviveram na primeira rodada** e mostraram testes que
+faltavam: id do repositório fora do contexto (só pego porque cada
+repositório tem chaves próprias) → teste do contexto com a mesma chave;
+objeto aceito com a chave de metadados (o teste antigo mudava o id da
+chave sem recifrar, e a tag já recusava) → objeto forjado corretamente
+cifrado com a chave de metadados, recusado pela regra da chave; limite
+de descompressão afrouxado → era mutação equivalente (há uma segunda
+conferência depois de descomprimir); refeita sem as duas conferências e
+com teste "logo acima do limite".
+
+Revisão independente (agente, sem participar da implementação): ver
+DECISIONS.md, ADR-017. Dois testes que dependiam do tamanho aleatório dos
+pedaços (cada repositório divide em pontos diferentes) falhavam às vezes
+e foram corrigidos para medir no próprio arquivo.
+
