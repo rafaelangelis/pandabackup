@@ -704,7 +704,7 @@ apagar cópias mais novas, o Windows pode apagar as mais antigas do volume
 
 **Testes.** Ver TESTING.md (Fase 8).
 
-## ADR-019 --- Destinos: cópias do repositório em pasta (Fase 9, proposto)
+## ADR-019 --- Destinos: cópias do repositório em pasta (Fase 9, aceito)
 
 **Contexto.** A Fase 9 pede provedores de armazenamento (local,
 removível, SMB/NAS, SFTP, S3) com envio retomável, verificação remota,
@@ -759,6 +759,15 @@ que SFTP e S3 terão de passar.
 - Leitura de volta pode vir do cache do cliente SMB, não do disco do
   servidor (R54); a conferência completa relê pela rede, mas o mesmo
   vale para ela.
+
+**Aprovação** (usuário, 2026-12-05), com 5 decisões tomadas na
+implementação: (1) flush e releitura de cada arquivo no envio (mais
+seguro; ~5× mais lento que uma cópia simples no HDD; otimização em lote
+fica para depois); (2) o envio confia no tamanho do que já está na
+cópia, quem relê tudo é `destino verificar` (R59); (3) item estranho nas
+pastas de dados retém os commits; (4) marca de identidade temporária
+(`tmp\<uuid>.panda-identidade`) para reconhecer a mesma pasta por outro
+nome; (5) o repositório só pelo caminho registrado no catálogo.
 
 **Testes.** Ver TESTING.md (Fase 9).
 
