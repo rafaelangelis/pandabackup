@@ -1,27 +1,53 @@
-//! Destinos: cópias do repositório em outro lugar (Fase 9).
+//! Destinos: cópias do repositório em outro lugar (Fase 9: pasta; Fase 9b:
+//! servidor SFTP).
 
 use crate::repo_cmds::open_catalog;
+use crate::secrets;
 use crate::{CmdResult, cat_err, print_json};
 use clap::Subcommand;
 use panda_catalog::{Catalog, DestinationRecord, SendResult};
 use panda_engine::EngineError;
-use panda_engine::destination::{self, CopyCheck, SendReport};
+use panda_engine::destination::{
+    self, CopyCheck, DestAccess, DownloadReport, KIND_SFTP, SendOptions, SendReport,
+};
 use panda_fs_windows::AppDirs;
 use panda_fs_windows::medium::Medium;
+use panda_storage::{SftpAuth, SftpTarget};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Subcommand, Debug)]
 pub enum DestCmd {
-    /// Cadastra uma pasta (disco local, removível ou de rede) para receber
-    /// uma cópia do repositório. Nada é enviado no cadastro.
+    /// Cadastra uma pasta (disco local, removível ou de rede) ou uma pasta
+    /// num servidor SFTP para receber uma cópia do repositório. Nada é
+    /// enviado no cadastro.
     Adicionar {
         /// Pasta do repositório.
         repo: PathBuf,
         /// Pasta da cópia: vazia ou inexistente (a pasta acima dela precisa
         /// existir). Ex.: E:\PandaCopia ou \\servidor\backup\panda.
-        #[arg(long, value_name = "PASTA")]
-        pasta: PathBuf,
+        #[arg(
+            long,
+            value_name = "PASTA",
+            required_unless_present = "sftp",
+            conflicts_with = "sftp"
+        )]
+        pasta: Option<PathBuf>,
+        /// Pasta num servidor SFTP: usuario@servidor[:porta]/caminho (vazia
+        /// ou inexistente). Só repositório cifrado. Sem --chave, pede a
+        /// senha do servidor, que fica guardada (protegida pelo Windows)
+        /// só para este usuário neste computador.
+        #[arg(long, value_name = "USUARIO@SERVIDOR[:PORTA]/CAMINHO")]
+        sftp: Option<String>,
+        /// Arquivo da chave SSH (ed25519) para entrar no servidor. Se ela
+        /// tiver frase, a frase é pedida e guardada como a senha.
+        #[arg(long, value_name = "ARQUIVO", requires = "sftp")]
+        chave: Option<PathBuf>,
+        /// Impressão digital da chave do servidor, conferida com o
+        /// administrador (SHA256:...). Sem ela, a impressão é mostrada e é
+        /// preciso digitar "sim". Obrigatória com --senha-stdin.
+        #[arg(long, value_name = "SHA256:...", requires = "sftp")]
+        impressao: Option<String>,
     },
     /// Lista os destinos e o resultado do último envio.
     Listar {
@@ -42,13 +68,66 @@ pub enum DestCmd {
         destino: String,
         #[arg(long)]
         completo: bool,
+        /// Servidor SFTP: a conferência completa baixa a cópia para esta
+        /// pasta local (vazia, inexistente ou de um download anterior da
+        /// mesma cópia, que é retomado) e decifra tudo nela.
+        #[arg(long, value_name = "PASTA", requires = "completo")]
+        baixar_em: Option<PathBuf>,
     },
-    /// Remove só o cadastro. A cópia no destino NÃO é apagada.
+    /// Baixa a cópia de um destino para uma pasta local, conferindo cada
+    /// arquivo. A pasta baixada é um repositório completo. Código de saída
+    /// 2 se algo não veio.
+    Baixar {
+        destino: String,
+        /// Pasta local: vazia, inexistente ou de um download anterior da
+        /// mesma cópia (que é retomado).
+        pasta: PathBuf,
+    },
+    /// Servidor SFTP: confia na chave que o servidor apresenta agora (depois
+    /// de uma troca de chave confirmada com o administrador).
+    Confiar {
+        destino: String,
+        /// Impressão digital nova, conferida (SHA256:...). Obrigatória com
+        /// --senha-stdin.
+        #[arg(long, value_name = "SHA256:...")]
+        impressao: Option<String>,
+    },
+    /// Servidor SFTP: guarda a senha nova do servidor (ou a frase da chave
+    /// SSH), depois de conferir que ela entra.
+    Senha { destino: String },
+    /// Remove só o cadastro (e a senha guardada). A cópia no destino NÃO é
+    /// apagada.
     Remover { destino: String },
 }
 
 fn eng_err(e: EngineError) -> (&'static str, String) {
     (e.code(), e.to_string())
+}
+
+/// Erro do motor com o que fazer a seguir, quando há o que fazer.
+pub(crate) fn eng_err_for(d: &DestinationRecord, e: EngineError) -> (&'static str, String) {
+    let code = e.code();
+    let mut msg = e.to_string();
+    let id = short(&d.id);
+    match code {
+        "destination.unavailable" => msg.push_str(
+            ". Conecte o disco ou a rede e tente de novo: o envio continua de onde parou",
+        ),
+        "destination.host_key_changed" => msg.push_str(&format!(
+            ". Pode ser ataque (alguém no meio do caminho) ou troca legítima da chave do servidor. Confirme com o administrador do servidor; se foi legítima: pandabackup-cli destino confiar {id}"
+        )),
+        "destination.secret_missing" => msg.push_str(&format!(
+            ". Guarde-a com: pandabackup-cli destino senha {id}"
+        )),
+        "destination.auth_failed" => msg.push_str(&format!(
+            ". Se a senha (ou a frase da chave) mudou: pandabackup-cli destino senha {id}"
+        )),
+        "destination.download_required" => {
+            msg.push_str(". Informe a pasta local com --baixar-em");
+        }
+        _ => {}
+    }
+    (code, msg)
 }
 
 /// Destino pelo identificador, pelo começo dele (único, 4+ caracteres) ou
@@ -61,10 +140,12 @@ pub(crate) fn resolve(cat: &Catalog, s: &str) -> Result<DestinationRecord, (&'st
     let abs = std::path::absolute(s)
         .ok()
         .map(|p| p.to_string_lossy().to_lowercase());
-    if let Some(d) = all
-        .iter()
-        .find(|d| Some(d.location.to_lowercase()) == abs || d.location.eq_ignore_ascii_case(s))
-    {
+    let as_sftp = format!("sftp://{s}");
+    if let Some(d) = all.iter().find(|d| {
+        Some(d.location.to_lowercase()) == abs
+            || d.location.eq_ignore_ascii_case(s)
+            || d.location.eq_ignore_ascii_case(&as_sftp)
+    }) {
         return Ok(d.clone());
     }
     let by_prefix: Vec<_> = all
@@ -87,22 +168,279 @@ pub(crate) fn resolve(cat: &Catalog, s: &str) -> Result<DestinationRecord, (&'st
 pub fn run(json: bool, dirs: &AppDirs, cmd: &DestCmd) -> CmdResult {
     let cat = open_catalog(dirs)?;
     match cmd {
-        DestCmd::Adicionar { repo, pasta } => add(json, &cat, repo, pasta),
+        DestCmd::Adicionar {
+            repo,
+            pasta,
+            sftp,
+            chave,
+            impressao,
+        } => match (pasta, sftp) {
+            (Some(pasta), _) => add(json, &cat, repo, pasta),
+            (None, Some(sftp)) => add_sftp(
+                json,
+                &cat,
+                repo,
+                sftp,
+                chave.as_deref(),
+                impressao.as_deref(),
+            ),
+            (None, None) => Err(("cli.args", "informe --pasta ou --sftp".into())),
+        },
         DestCmd::Listar { repo } => list(json, &cat, repo.as_deref()),
         DestCmd::Enviar { destino } => send(json, &cat, destino),
-        DestCmd::Verificar { destino, completo } => verify(json, &cat, destino, *completo),
-        DestCmd::Remover { destino } => {
-            let d = resolve(&cat, destino)?;
-            destination::remove_destination(&cat, &d.id).map_err(eng_err)?;
-            if json {
-                print_json(&serde_json::json!({ "removed": d.id }));
-            } else {
-                println!("Cadastro do destino {} removido.", d.id);
-                println!("A cópia em {} NÃO foi apagada.", d.location);
-            }
-            Ok(ExitCode::SUCCESS)
+        DestCmd::Verificar {
+            destino,
+            completo,
+            baixar_em,
+        } => verify(json, &cat, destino, *completo, baixar_em.as_deref()),
+        DestCmd::Baixar { destino, pasta } => download(json, &cat, destino, pasta),
+        DestCmd::Confiar { destino, impressao } => trust(json, &cat, destino, impressao.as_deref()),
+        DestCmd::Senha { destino } => new_secret(json, &cat, destino),
+        DestCmd::Remover { destino } => remove(json, &cat, destino),
+    }
+}
+
+fn remove(json: bool, cat: &Catalog, s: &str) -> CmdResult {
+    let d = resolve(cat, s)?;
+    destination::remove_destination(cat, &d.id).map_err(eng_err)?;
+    // A senha guardada sai junto; se não sair, o usuário fica sabendo.
+    let secret = secrets::destination_secret_path(&d.id);
+    let secret_error = if secret.exists() {
+        std::fs::remove_file(&secret).err().map(|e| e.to_string())
+    } else {
+        None
+    };
+    if json {
+        print_json(&serde_json::json!({
+            "removed": d.id,
+            "secretRemoveError": secret_error,
+        }));
+    } else {
+        println!("Cadastro do destino {} removido.", d.id);
+        println!("A cópia em {} NÃO foi apagada.", d.location);
+        if let Some(e) = &secret_error {
+            println!(
+                "ATENÇÃO: a senha guardada ({}) não pôde ser apagada: {e}. Ela continua protegida pelo Windows; apague o arquivo manualmente.",
+                secret.display()
+            );
         }
     }
+    Ok(if secret_error.is_some() {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn add_sftp(
+    json: bool,
+    cat: &Catalog,
+    repo: &Path,
+    location: &str,
+    key: Option<&Path>,
+    fingerprint: Option<&str>,
+) -> CmdResult {
+    let target = SftpTarget::parse(location).map_err(|e| (e.code(), e.to_string()))?;
+    secrets::require_fingerprint_with_stdin(fingerprint)?;
+    let (auth, secret) = match key {
+        Some(k) => {
+            let path = std::path::absolute(k).map_err(|e| ("cli.path", e.to_string()))?;
+            let locked = panda_storage::sftp::key_needs_passphrase(&path)
+                .map_err(|e| (e.code(), e.to_string()))?;
+            let phrase = if locked {
+                Some(secrets::read_secret(&format!(
+                    "Frase da chave SSH {}: ",
+                    path.display()
+                ))?)
+            } else {
+                None
+            };
+            (
+                SftpAuth::Key {
+                    path,
+                    passphrase: phrase.clone(),
+                },
+                phrase,
+            )
+        }
+        None => {
+            let pw = secrets::read_secret(&format!(
+                "Senha de {}@{} no servidor: ",
+                target.user, target.host
+            ))?;
+            (SftpAuth::Password(pw.clone()), Some(pw))
+        }
+    };
+    let d = destination::add_sftp_destination(cat, repo, &target, &auth, |hk| {
+        secrets::confirm_host_key(
+            hk,
+            fingerprint,
+            &format!(
+                "Primeira conexão com {}:{}. A chave do servidor é:",
+                target.host, target.port
+            ),
+        )
+    })
+    .map_err(eng_err)?;
+    if let Some(secret) = &secret
+        && let Err(e) = secrets::remember_destination_secret(&d.id, secret)
+    {
+        // Sem a senha guardada o destino não funcionaria: desfaz o cadastro.
+        let undo = destination::remove_destination(cat, &d.id);
+        let mut msg = format!("{}; o cadastro foi desfeito", e.1);
+        if let Err(u) = undo {
+            msg = format!(
+                "{}; e o cadastro NÃO pôde ser desfeito ({u}): remova com `destino remover {}`",
+                e.1,
+                short(&d.id)
+            );
+        }
+        return Err((e.0, msg));
+    }
+    if json {
+        print_json(&d);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let det = cat.sftp_details(&d.id).map_err(cat_err)?;
+    println!("Destino cadastrado: {}", d.id);
+    println!("  Servidor SFTP: {}", d.location);
+    if let Some(det) = det {
+        println!(
+            "  Chave do servidor confirmada: {} {}",
+            det.host_key_algorithm, det.host_key_fingerprint
+        );
+    }
+    if secret.is_some() {
+        println!(
+            "  {} guardada só para este usuário neste computador (protegida pelo Windows).",
+            if key.is_some() {
+                "Frase da chave SSH"
+            } else {
+                "Senha do servidor"
+            }
+        );
+    }
+    println!(
+        "Nada foi enviado ainda. Para enviar: pandabackup-cli destino enviar {}",
+        short(&d.id)
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn trust(json: bool, cat: &Catalog, s: &str, fingerprint: Option<&str>) -> CmdResult {
+    let d = resolve(cat, s)?;
+    secrets::require_fingerprint_with_stdin(fingerprint)?;
+    let out = destination::trust_server_key(cat, &d.id, |prev, now| {
+        secrets::confirm_host_key(
+            now,
+            fingerprint,
+            &format!(
+                "ATENÇÃO: a chave do servidor MUDOU.\n  Confirmada antes: {prev}\n  Apresentada agora:"
+            ),
+        )
+    })
+    .map_err(|e| eng_err_for(&d, e))?;
+    if json {
+        print_json(&out);
+    } else if out.changed {
+        println!(
+            "Nova chave do servidor confirmada para o destino {}: {} (antes: {}).",
+            short(&d.id),
+            out.current,
+            out.previous
+        );
+    } else {
+        println!(
+            "A chave do servidor continua a mesma ({}); nada mudou.",
+            out.current
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn new_secret(json: bool, cat: &Catalog, s: &str) -> CmdResult {
+    let d = resolve(cat, s)?;
+    let not_sftp = || {
+        (
+            "destination.no_secret",
+            "este destino não usa senha (só servidor SFTP com senha ou chave com frase)".to_owned(),
+        )
+    };
+    if d.kind != KIND_SFTP {
+        return Err(not_sftp());
+    }
+    let det = cat
+        .sftp_details(&d.id)
+        .map_err(cat_err)?
+        .ok_or_else(not_sftp)?;
+    let prompt = match &det.key_path {
+        None => format!("Senha de {}@{} no servidor: ", det.username, det.host),
+        Some(k) => {
+            let locked = panda_storage::sftp::key_needs_passphrase(Path::new(k))
+                .map_err(|e| (e.code(), e.to_string()))?;
+            if !locked {
+                return Err(not_sftp());
+            }
+            format!("Frase da chave SSH {k}: ")
+        }
+    };
+    let secret = secrets::read_secret(&prompt)?;
+    // Só guarda o que entra de verdade.
+    destination::check_access(
+        cat,
+        &d.id,
+        &DestAccess {
+            secret: Some(secret.clone()),
+        },
+    )
+    .map_err(|e| eng_err_for(&d, e))?;
+    secrets::remember_destination_secret(&d.id, &secret)?;
+    if json {
+        print_json(&serde_json::json!({ "destinationId": d.id, "saved": true }));
+    } else {
+        println!(
+            "Conferido no servidor e guardado só para este usuário neste computador (protegido pelo Windows)."
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_download(r: &DownloadReport) {
+    println!(
+        "Cópia de {} baixada em {}: {} arquivo(s) baixado(s) ({} bytes), {} já estavam lá, {} snapshot(s).",
+        r.source,
+        r.target,
+        r.files_downloaded,
+        r.bytes_downloaded,
+        r.files_already_there,
+        r.snapshots
+    );
+    for p in &r.problems {
+        println!("PROBLEMA ({}): {}: {}", p.code, p.file, p.detail);
+    }
+    if r.complete {
+        println!("Tudo baixado e conferido (BLAKE3).");
+    } else {
+        println!(
+            "Download INCOMPLETO: por causa dos problemas, nenhum snapshot novo foi gravado na pasta local."
+        );
+    }
+}
+
+fn download(json: bool, cat: &Catalog, s: &str, to: &Path) -> CmdResult {
+    let d = resolve(cat, s)?;
+    let access = secrets::destination_access(&d)?;
+    let r = destination::download_copy(cat, &d.id, &access, to).map_err(|e| eng_err_for(&d, e))?;
+    if json {
+        print_json(&r);
+    } else {
+        print_download(&r);
+    }
+    Ok(if r.complete {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
 }
 
 fn medium_label(m: &str) -> &'static str {
@@ -150,7 +488,17 @@ fn list(json: bool, cat: &Catalog, repo: Option<&Path>) -> CmdResult {
     };
     let all = cat.destinations(repo_id.as_deref()).map_err(cat_err)?;
     if json {
-        print_json(&all);
+        let mut out = Vec::with_capacity(all.len());
+        for d in &all {
+            let mut v = serde_json::to_value(d).map_err(|e| ("cli.json", e.to_string()))?;
+            if d.kind == KIND_SFTP {
+                v["sftp"] = serde_json::to_value(cat.sftp_details(&d.id).map_err(cat_err)?)
+                    .map_err(|e| ("cli.json", e.to_string()))?;
+                v["secretSaved"] = secrets::destination_secret_path(&d.id).exists().into();
+            }
+            out.push(v);
+        }
+        print_json(&out);
         return Ok(ExitCode::SUCCESS);
     }
     if all.is_empty() {
@@ -164,6 +512,25 @@ fn list(json: bool, cat: &Catalog, repo: Option<&Path>) -> CmdResult {
             d.location,
             medium_label(&d.medium)
         );
+        if d.kind == KIND_SFTP
+            && let Some(det) = cat.sftp_details(&d.id).map_err(cat_err)?
+        {
+            let access = match &det.key_path {
+                Some(k) => format!("chave SSH {k}"),
+                None => "senha".to_owned(),
+            };
+            let saved = if secrets::destination_secret_path(&d.id).exists() {
+                "guardada neste computador"
+            } else if det.key_path.is_some() {
+                "sem frase guardada"
+            } else {
+                "NÃO guardada neste computador"
+            };
+            println!(
+                "    servidor SFTP; entra com {access} ({saved}); chave do servidor {}",
+                det.host_key_fingerprint
+            );
+        }
         let last = match d.last_result {
             None => "nunca enviado".to_owned(),
             Some(SendResult::Ok) => "último envio completo".to_owned(),
@@ -254,7 +621,13 @@ fn print_send(r: &SendReport) {
 
 fn send(json: bool, cat: &Catalog, s: &str) -> CmdResult {
     let d = resolve(cat, s)?;
-    match destination::send(cat, &d.id) {
+    // `..Default::default()`: com a injeção de falhas (testes), há mais campos.
+    #[allow(clippy::needless_update)]
+    let opts = SendOptions {
+        access: secrets::destination_access(&d)?,
+        ..Default::default()
+    };
+    match destination::send_with(cat, &d.id, &opts) {
         Ok(r) => {
             if json {
                 print_json(&r);
@@ -273,25 +646,42 @@ fn send(json: bool, cat: &Catalog, s: &str) -> CmdResult {
             } else if f.report.files_sent > 0 || f.report.keys_replaced > 0 {
                 print_send(&f.report);
             }
-            let mut msg = f.error.to_string();
-            if f.error.code() == "destination.unavailable" {
-                msg.push_str(
-                    ". Conecte o disco ou a rede e envie de novo: o envio continua de onde parou",
-                );
-            }
-            Err((f.error.code(), msg))
+            Err(eng_err_for(&d, f.error))
         }
     }
 }
 
-fn verify(json: bool, cat: &Catalog, s: &str, full: bool) -> CmdResult {
+fn verify(json: bool, cat: &Catalog, s: &str, full: bool, download_to: Option<&Path>) -> CmdResult {
     let d = resolve(cat, s)?;
-    let creds = if full {
-        Some(crate::secrets::credentials_for(Path::new(&d.location))?)
-    } else {
-        None
+    let sftp = d.kind == KIND_SFTP;
+    if download_to.is_some() && !sftp {
+        return Err((
+            "cli.args",
+            "--baixar-em só vale para destino SFTP (a cópia numa pasta é conferida lá mesmo)"
+                .into(),
+        ));
+    }
+    if full && sftp && download_to.is_none() {
+        return Err(eng_err_for(
+            &d,
+            EngineError::Destination(
+                "destination.download_required",
+                "a conferência completa de uma cópia num servidor SFTP decifra a cópia baixada"
+                    .into(),
+            ),
+        ));
+    }
+    let creds = match (full, sftp) {
+        (false, _) => None,
+        (true, false) => Some(secrets::credentials_for(Path::new(&d.location))?),
+        (true, true) => Some(secrets::credentials_for_encrypted(
+            &d.repository_id,
+            &d.location,
+        )?),
     };
-    let c = destination::verify_copy(cat, &d.id, creds.as_ref()).map_err(eng_err)?;
+    let access = secrets::destination_access(&d)?;
+    let c = destination::verify_copy_with(cat, &d.id, &access, creds.as_ref(), download_to)
+        .map_err(|e| eng_err_for(&d, e))?;
     if json {
         print_json(&c);
     } else {
@@ -305,6 +695,9 @@ fn verify(json: bool, cat: &Catalog, s: &str, full: bool) -> CmdResult {
 }
 
 fn print_check(c: &CopyCheck) {
+    if let Some(dl) = &c.downloaded {
+        print_download(dl);
+    }
     println!(
         "Cópia em {}: {} snapshot(s).",
         c.location, c.snapshots_on_copy
@@ -339,6 +732,9 @@ fn print_check(c: &CopyCheck) {
         );
     }
     match &c.full {
+        None if c.downloaded.is_some() => println!(
+            "Conferência completa NÃO feita: a cópia não veio inteira (veja os problemas acima)."
+        ),
         None => println!(
             "Conferência sem senha: cada arquivo relido e conferido (BLAKE3), sem decifrar. Use --completo para decifrar tudo."
         ),

@@ -1,4 +1,4 @@
-//! Destinos de armazenamento (Fase 9, ADR-019).
+//! Destinos de armazenamento (Fase 9, ADR-019; SFTP na Fase 9b, ADR-020).
 //!
 //! Um destino guarda uma **cópia** de um repositório (arquivos já cifrados
 //! no formato 3). O contrato [`StorageProvider`] é pequeno de propósito:
@@ -23,9 +23,11 @@
 
 pub mod conformance;
 pub mod folder;
+pub mod sftp;
 
 pub use folder::FolderProvider;
 pub use panda_fs_windows::medium::Medium;
+pub use sftp::{HostKey, SftpAuth, SftpProvider, SftpTarget, Timeouts};
 
 /// Caminho relativo de um arquivo no destino: segmentos separados por `/`,
 /// só `[A-Za-z0-9._-]`, sem `.` nem `..`, até 4 níveis. Recusa qualquer
@@ -89,6 +91,26 @@ pub struct Entry {
     pub size: u64,
 }
 
+/// Falhas injetáveis (testes), aceitas por todos os destinos.
+#[cfg(feature = "fault-injection")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutFault {
+    /// A gravação de número `n` (contando de 1) para no meio, como numa
+    /// desconexão: o temporário parcial fica para trás.
+    DisconnectAt(u32),
+    /// A gravação `n` volta diferente na releitura (mídia corrompendo).
+    CorruptAt(u32),
+    /// O processo morre (código 86) logo depois da gravação `n` completa.
+    CrashAfter(u32),
+    /// Depois de a gravação `n` receber o nome final, o arquivo aparece
+    /// truncado (servidor que confirma o que não gravou).
+    ShrinkAfterPublish(u32),
+    /// Logo antes de a gravação `n` receber o nome final, outro arquivo
+    /// (conteúdo diferente) aparece com esse nome: corrida com outro envio
+    /// ou outro programa. Nada pode ser sobrescrito.
+    PlantBeforePublish(u32),
+}
+
 /// Resultado de [`StorageProvider::put_new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutOutcome {
@@ -125,6 +147,21 @@ pub enum StorageError {
     ReparsePoint(String),
     #[error("{op}: {detail}")]
     Io { op: &'static str, detail: String },
+    /// Endereço do destino mal escrito.
+    #[error("endereço do destino inválido: {0}")]
+    InvalidLocation(String),
+    /// A chave do servidor não é a confirmada no cadastro: pode ser outro
+    /// servidor se passando pelo verdadeiro. Nada foi enviado.
+    #[error(
+        "a chave do servidor mudou (cadastrada {expected}, apresentada {found}); pode ser outro servidor se passando pelo verdadeiro. Nada foi enviado. Se a troca for legítima, confirme a nova com `destino confiar`"
+    )]
+    HostKeyMismatch { expected: String, found: String },
+    /// Usuário, senha ou chave SSH recusados (ou chave ilegível).
+    #[error("autenticação recusada: {0}")]
+    AuthFailed(String),
+    /// O servidor não oferece o que a gravação segura exige.
+    #[error("servidor não suportado: {0}")]
+    Unsupported(String),
 }
 
 impl StorageError {
@@ -140,6 +177,10 @@ impl StorageError {
             Self::Busy => "destination.busy",
             Self::ReparsePoint(_) => "destination.reparse_point",
             Self::Io { .. } => "destination.io",
+            Self::InvalidLocation(_) => "destination.invalid_location",
+            Self::HostKeyMismatch { .. } => "destination.host_key_changed",
+            Self::AuthFailed(_) => "destination.auth_failed",
+            Self::Unsupported(_) => "destination.server_unsupported",
         }
     }
 
@@ -199,4 +240,15 @@ pub trait StorageProvider: std::fmt::Debug + Send {
 
     /// Apaga temporários de envios interrompidos (só os do PANDA BACKUP).
     fn clean_temp(&self) -> Result<u32, StorageError>;
+
+    /// O arquivo `<pasta de temporários>/<name>` aparece na raiz do destino
+    /// (resposta `Some(0)`) ou, com `ancestors`, na pasta `i` níveis acima
+    /// dela (`Some(i)`)? Serve para descobrir se o destino é o próprio
+    /// repositório por outro nome: a marca é gravada no repositório e
+    /// procurada aqui.
+    fn marker_seen(&self, name: &str, ancestors: bool) -> Result<Option<usize>, StorageError>;
+
+    /// Liga uma falha injetada (testes).
+    #[cfg(feature = "fault-injection")]
+    fn set_fault(&self, fault: Option<PutFault>);
 }

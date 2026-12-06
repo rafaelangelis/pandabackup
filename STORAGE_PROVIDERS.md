@@ -98,3 +98,42 @@ leitura, falta de espaço e remoção durante job.
   SFTP (9b) e S3 (9c) vão guardar credenciais protegidas pelo Windows.
 - Pendente (fase do agente): fila de envio, retentativas com espera,
   limite de banda, envio automático depois do backup.
+
+## 10. Implementação atual (Fase 9b: SFTP)
+
+- `panda_storage::SftpProvider` (ADR-020): `russh` + `russh-sftp`, Rust
+  puro. Local no catálogo: `sftp://usuario@servidor:porta/caminho`
+  (servidor em minúsculas, caminho canônico do servidor); mídia `network`
+  (repositório sem criptografia recusado).
+- Exige do servidor `fsync@openssh.com` e `posix-rename@openssh.com`
+  (anunciadas e provadas); sem elas, `destination.server_unsupported`.
+- Consistência: igual à pasta (§9), com `fsync` do servidor antes da
+  releitura e rename do protocolo, que no OpenSSH não sobrescreve. A
+  releitura vem do servidor (não há cache do cliente no meio), mas um
+  servidor pode confirmar o `fsync` sem gravar no disco (mesma ressalva
+  do NAS, R54).
+- Concorrência: reserva com prazo (`repo.lock`, REPOSITORY_FORMAT §13.6)
+  em vez do lock do Windows.
+- Rede: conexão em até 20 s; keepalive 15 s (4 sem resposta = queda);
+  cada pedido em até 60 s. Queda = `destination.unavailable`; a conexão
+  marcada como quebrada não é reaproveitada.
+- Erros novos: `destination.host_key_changed`,
+  `destination.host_key_not_confirmed`, `destination.auth_failed`,
+  `destination.secret_missing`, `destination.server_unsupported`,
+  `destination.invalid_location`, `destination.download_required`,
+  `destination.download_incomplete`, `destination.download_overlaps`,
+  `destination.download_other`, `destination.copy_corrupt`,
+  `destination.copy_empty`, `destination.copy_foreign`.
+- Credenciais: senha do servidor ou frase da chave SSH protegidas por
+  DPAPI fora do catálogo (DATABASE §8.12); a chave SSH fica onde o
+  usuário a guarda (o catálogo só tem o caminho). Atualizar: `destino
+  senha` (confere no servidor antes de guardar). Revogar: `destino
+  remover` apaga o segredo junto.
+- Conformidade: `panda_storage::conformance::run` aprovada no OpenSSH
+  (WSL Ubuntu) e no OpenSSH Server do Windows (CI), mais quedas reais
+  (proxy TCP que corta e que para de responder), servidor desligado,
+  chave do servidor trocada, autenticação errada, links simbólicos e
+  reserva abandonada.
+- Volta (download): `destino baixar`, `destino verificar --completo
+  --baixar-em` e `restore --copia … --baixar-em` trazem a cópia para uma
+  pasta local, conferindo cada arquivo; retomável.

@@ -374,3 +374,36 @@ a partir dos manifests do repositório (o teste
 - Auditoria: `destination.added`, `destination.removed`,
   `destination.send` (resultado e contagens, sem caminhos de arquivos
   nem segredos), `destination.verified`.
+
+### 8.12 Esquema v8 (`0008_destination_sftp.sql`, Fase 9b)
+
+- `destination_sftp` (`STRICT`, FK → `destinations` com `ON DELETE
+  CASCADE`): uma linha por destino `kind = 'sftp'` — `host`, `port`,
+  `username`, `remote_path` (absoluto, começa com `/`), chave do servidor
+  confirmada (`host_key_algorithm`, `host_key_fingerprint` `SHA256:…`,
+  `host_key_confirmed_at`), `auth` (`key`/`password`) e `key_path` (só
+  com `key`; CHECK garante).
+- **Nenhum segredo no catálogo.** A senha do servidor ou a frase da chave
+  SSH ficam em `%LOCALAPPDATA%\PandaBackup\keys\destino-<id>.segredo`:
+  mesmo layout do `catalog.key` (§8.2) com magic `PBDS`, versão 1,
+  proteção DPAPI do usuário atual, entropia adicional
+  `PANDA BACKUP / destination secret / v1 / <id do destino>` (o arquivo
+  não serve para outro destino), segredo de até 1024 bytes; gravação
+  atômica e relida antes de confirmar. Arquivo ausente = pede (`destino
+  senha`); ilegível (outro usuário/computador) = erro, nada apagado.
+  Removido junto com o destino (`destino remover`; falha avisada).
+- Cadastro numa transação (destino + linha SFTP); `destino confiar`
+  atualiza só a chave do servidor (auditoria
+  `destination.host_key_trusted` com a anterior e a nova).
+- Auditoria nova: `destination.downloaded` (contagens, sem caminhos de
+  arquivos), `destination.host_key_trusted`.
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v7-pre-v8-….db`); tabela nova vazia; destinos de pasta
+  intactos. Testes `v7_catalog_migrates_to_v8_keeping_destinations` e
+  `sftp_destinations_keep_connection_data_without_secrets` (nenhum dado
+  de autenticação no banco); checksum congelado em
+  `published_migration_checksums_are_frozen`.
+- Rollback: o binário da Fase 9 recusa o catálogo v8 (esquema mais
+  novo); volta-se pela cópia `catalog-v7-pre-v8-….db` (§8.4), perdendo
+  só os cadastros SFTP feitos depois (as cópias no servidor continuam
+  inteiras).

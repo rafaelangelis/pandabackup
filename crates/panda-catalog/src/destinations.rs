@@ -1,6 +1,7 @@
-//! Destinos no catálogo (migração 0007): onde fica cada cópia do
-//! repositório e como foi o último envio. O conteúdo da cópia é conferido
-//! na própria cópia; esta tabela não decide sozinha o que existe lá.
+//! Destinos no catálogo (migrações 0007 e 0008): onde fica cada cópia do
+//! repositório, como conectar (SFTP) e como foi o último envio. O conteúdo
+//! da cópia é conferido na própria cópia; estas tabelas não decidem
+//! sozinhas o que existe lá. Nenhum segredo fica aqui.
 
 use crate::{Catalog, CatalogError, now_utc};
 use rusqlite::{OptionalExtension, Row, params};
@@ -93,6 +94,23 @@ fn finish(raw: RawRow) -> Result<DestinationRecord, CatalogError> {
     Ok(d)
 }
 
+/// Como conectar a um destino SFTP (migração 0008). Sem segredos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpDetails {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub remote_path: String,
+    pub host_key_algorithm: String,
+    /// `SHA256:<base64>`.
+    pub host_key_fingerprint: String,
+    pub host_key_confirmed_at: String,
+    /// `key` (chave SSH em `key_path`) ou `password`.
+    pub auth: String,
+    pub key_path: Option<String>,
+}
+
 /// Novo destino.
 #[derive(Debug, Clone, Copy)]
 pub struct NewDestination<'a> {
@@ -127,6 +145,78 @@ impl Catalog {
         }
         self.destination(&id)?
             .ok_or_else(|| CatalogError::Sqlite("destino recém-criado não encontrado".into()))
+    }
+
+    /// Cadastra um destino SFTP (destino + dados de conexão, juntos).
+    /// `host_key_confirmed_at` do `s` é ignorado (agora).
+    pub fn add_sftp_destination(
+        &self,
+        d: &NewDestination<'_>,
+        s: &SftpDetails,
+    ) -> Result<DestinationRecord, CatalogError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let rec = self.add_destination(d)?;
+        tx.execute(
+            "INSERT INTO destination_sftp (destination_id, host, port, username, remote_path,
+                 host_key_algorithm, host_key_fingerprint, host_key_confirmed_at, auth, key_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                rec.id,
+                s.host,
+                s.port,
+                s.username,
+                s.remote_path,
+                s.host_key_algorithm,
+                s.host_key_fingerprint,
+                now_utc(),
+                s.auth,
+                s.key_path
+            ],
+        )?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Dados de conexão de um destino SFTP.
+    pub fn sftp_details(&self, id: &str) -> Result<Option<SftpDetails>, CatalogError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT host, port, username, remote_path, host_key_algorithm,
+                     host_key_fingerprint, host_key_confirmed_at, auth, key_path
+                 FROM destination_sftp WHERE destination_id = ?1",
+                [id],
+                |r| {
+                    Ok(SftpDetails {
+                        host: r.get(0)?,
+                        port: r.get(1)?,
+                        username: r.get(2)?,
+                        remote_path: r.get(3)?,
+                        host_key_algorithm: r.get(4)?,
+                        host_key_fingerprint: r.get(5)?,
+                        host_key_confirmed_at: r.get(6)?,
+                        auth: r.get(7)?,
+                        key_path: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Passa a confiar numa nova chave do servidor (troca confirmada pelo
+    /// usuário).
+    pub fn trust_host_key(
+        &self,
+        id: &str,
+        algorithm: &str,
+        fingerprint: &str,
+    ) -> Result<bool, CatalogError> {
+        Ok(self.conn.execute(
+            "UPDATE destination_sftp SET host_key_algorithm = ?2, host_key_fingerprint = ?3,
+                 host_key_confirmed_at = ?4
+             WHERE destination_id = ?1",
+            params![id, algorithm, fingerprint, now_utc()],
+        )? == 1)
     }
 
     pub fn destination(&self, id: &str) -> Result<Option<DestinationRecord>, CatalogError> {

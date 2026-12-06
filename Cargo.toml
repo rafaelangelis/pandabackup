@@ -49,6 +49,13 @@ getrandom = "0.4.3"
 hkdf = "=0.13.0"
 hmac = "=0.13.0"
 regex = "1.13.2"
+# SFTP (Fase 9b, ADR-020): cliente SSH puro Rust; criptografia pelo `ring`
+# (sem o aws-lc, que exige cmake/nasm). Escolhido em spike contra o ssh2
+# (libssh2), que não expõe posix-rename@openssh.com sem FFI unsafe.
+# key-encryption: chave SSH protegida por frase. Sem key-rsa: a crate `rsa`
+# tem alerta sem correção (RUSTSEC-2023-0071); chaves do usuário: ed25519.
+russh = { version = "=0.66.1", default-features = false, features = ["ring", "key-encryption"] }
+russh-sftp = "=4.0.0"
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "backup"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -57,6 +64,7 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 toml = "1.2.3"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "time", "net", "io-util", "sync"] }
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter", "fmt"] }

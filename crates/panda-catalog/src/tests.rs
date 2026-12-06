@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 7;
-const NEXT: u32 = 8;
+const LATEST: u32 = 8;
+const NEXT: u32 = 9;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -501,6 +501,10 @@ fn published_migration_checksums_are_frozen() {
             7,
             "7f8cbbf0132e2f1cc982a0d214e032d7dfda02f2be71fa0ffe05de5c4534e09d",
         ),
+        (
+            8,
+            "ef54ca541a8795e4457138df167b3412bae6887bc07b59cd4f8db585aa4fb9a2",
+        ),
     ];
     for (version, expected) in frozen {
         let m = MIGRATIONS.iter().find(|m| m.version == *version).unwrap();
@@ -552,11 +556,11 @@ fn v1_catalog_migrates_to_latest_with_backup_and_keeps_data() {
     let id = cat.info().catalog_id.clone();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![2, 3, 4, 5, 6, 7]);
+    assert_eq!(rep.migrations_applied, (2..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v1-pre-v7-")
+            .starts_with(&format!("catalog-v1-pre-v{LATEST}-"))
     );
     assert_eq!(cat.info().catalog_id, id);
     assert!(audit_kinds(&cat).contains(&"teste.antes".to_owned()));
@@ -582,11 +586,11 @@ fn v2_catalog_migrates_to_latest_keeping_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![3, 4, 5, 6, 7]);
+    assert_eq!(rep.migrations_applied, (3..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v2-pre-v7-")
+            .starts_with(&format!("catalog-v2-pre-v{LATEST}-"))
     );
     let got = cat.snapshot(a).unwrap().unwrap();
     assert_eq!(got.status, SnapshotStatus::Committed);
@@ -713,11 +717,11 @@ fn v3_catalog_migrates_to_latest_keeping_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![4, 5, 6, 7]);
+    assert_eq!(rep.migrations_applied, (4..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v3-pre-v7-")
+            .starts_with(&format!("catalog-v3-pre-v{LATEST}-"))
     );
     assert_eq!(
         cat.snapshot(a).unwrap().unwrap(),
@@ -888,11 +892,11 @@ fn v4_catalog_migrates_to_latest_with_an_empty_history() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![5, 6, 7]);
+    assert_eq!(rep.migrations_applied, (5..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v4-pre-v7-")
+            .starts_with(&format!("catalog-v4-pre-v{LATEST}-"))
     );
     assert_eq!(
         cat.snapshot(a).unwrap().unwrap(),
@@ -1132,11 +1136,11 @@ fn v5_catalog_migrates_to_v6_keeping_history_and_empty_chunk_index() {
     .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![6, 7]);
+    assert_eq!(rep.migrations_applied, (6..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v5-pre-v7-")
+            .starts_with(&format!("catalog-v5-pre-v{LATEST}-"))
     );
     // O índice de versões fica; o de pedaços começa vazio, por indexar.
     assert_eq!(cat.history_lines(REPO).unwrap().len(), 1);
@@ -1217,11 +1221,11 @@ fn v6_catalog_migrates_to_v7_keeping_data_and_without_destinations() {
     cat.upsert_repository(REPO, "x", 3, "t").unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![7]);
+    assert_eq!(rep.migrations_applied, (7..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v6-pre-v7-")
+            .starts_with(&format!("catalog-v6-pre-v{LATEST}-"))
     );
     assert_eq!(cat.repositories().unwrap().len(), 1);
     assert!(cat.destinations(None).unwrap().is_empty());
@@ -1283,4 +1287,109 @@ fn destinations_roundtrip_and_one_location_serves_one_repository() {
     assert!(cat.remove_destination(&d.id).unwrap());
     assert!(!cat.remove_destination(&d.id).unwrap());
     assert!(cat.destinations(None).unwrap().is_empty());
+}
+
+#[test]
+fn v7_catalog_migrates_to_v8_keeping_destinations() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..7]).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    let d = cat
+        .add_destination(&NewDestination {
+            repository_id: REPO,
+            kind: "folder",
+            location: r"E:\Copia",
+            medium: "removable",
+        })
+        .unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![8]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v7-pre-v8-")
+    );
+    assert_eq!(
+        cat.destination(&d.id).unwrap().unwrap().location,
+        r"E:\Copia"
+    );
+    assert_eq!(cat.sftp_details(&d.id).unwrap(), None);
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+fn sftp(auth: &str, key_path: Option<&str>) -> SftpDetails {
+    SftpDetails {
+        host: "nas.local".into(),
+        port: 2222,
+        username: "ana".into(),
+        remote_path: "/srv/copia".into(),
+        host_key_algorithm: "ssh-ed25519".into(),
+        host_key_fingerprint: "SHA256:abc".into(),
+        host_key_confirmed_at: String::new(),
+        auth: auth.into(),
+        key_path: key_path.map(str::to_owned),
+    }
+}
+
+#[test]
+fn sftp_destinations_keep_connection_data_without_secrets() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    let new = |loc: &'static str| NewDestination {
+        repository_id: REPO,
+        kind: "sftp",
+        location: loc,
+        medium: "network",
+    };
+    let d = cat
+        .add_sftp_destination(
+            &new("sftp://ana@nas.local:2222/srv/copia"),
+            &sftp("key", Some(r"C:\Users\ana\.ssh\id_ed25519")),
+        )
+        .unwrap();
+    let got = cat.sftp_details(&d.id).unwrap().unwrap();
+    assert_eq!(got.port, 2222);
+    assert_eq!(got.auth, "key");
+    assert!(!got.host_key_confirmed_at.is_empty());
+    // Troca de chave confirmada.
+    assert!(cat.trust_host_key(&d.id, "ssh-rsa", "SHA256:novo").unwrap());
+    let got = cat.sftp_details(&d.id).unwrap().unwrap();
+    assert_eq!(
+        (
+            got.host_key_algorithm.as_str(),
+            got.host_key_fingerprint.as_str()
+        ),
+        ("ssh-rsa", "SHA256:novo")
+    );
+    // Dados inválidos: nada fica pela metade (nem o destino).
+    for bad in [
+        sftp("key", None),
+        sftp("password", Some("x")),
+        sftp("certificado", None),
+        SftpDetails {
+            host_key_fingerprint: "MD5:aa".into(),
+            ..sftp("password", None)
+        },
+        SftpDetails {
+            remote_path: "relativo".into(),
+            ..sftp("password", None)
+        },
+    ] {
+        assert!(
+            cat.add_sftp_destination(&new("sftp://ana@nas.local:2222/outra"), &bad)
+                .is_err(),
+            "{bad:?}"
+        );
+        assert!(
+            cat.destination_at("sftp://ana@nas.local:2222/outra")
+                .unwrap()
+                .is_none()
+        );
+    }
+    // Remover o destino remove os dados de conexão.
+    assert!(cat.remove_destination(&d.id).unwrap());
+    assert_eq!(cat.sftp_details(&d.id).unwrap(), None);
+    assert!(cat.verify().unwrap().is_ok());
 }

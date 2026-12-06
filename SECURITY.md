@@ -126,6 +126,45 @@ controlada por credenciais separadas no destino remoto.
   a senha antiga, e uma cópia antiga guardada continua abrindo com ela
   (R46).
 
+## 8.2 Destino SFTP (Fase 9b)
+
+- **Identidade do servidor**: confirmada pelo usuário na primeira
+  conexão (impressão SHA256 mostrada; só "sim" ou `--impressao` igual).
+  Com `--senha-stdin` a impressão é obrigatória (não há como perguntar).
+  Chave diferente depois = nada é enviado, conferido nem baixado, e
+  nenhum segredo é enviado (a chave é conferida antes da autenticação),
+  até `destino confiar` com nova confirmação.
+- **Segredos**: senha do servidor e frase da chave SSH lidas só do
+  console sem eco ou da entrada padrão (`--senha-stdin`), nunca de
+  argumento ou variável de ambiente; guardadas com DPAPI fora do catálogo
+  (DATABASE §8.12), em memória que é zerada (`Zeroizing`, com a ressalva
+  da cópia entregue ao SSH, abaixo), redigidas em
+  `Debug`. Teste ponta a ponta confere que a senha não aparece em nenhum
+  arquivo do aplicativo (catálogo, logs, configuração).
+- Qualquer programa rodando como o mesmo usuário consegue usar o segredo
+  guardado (como a chave lembrada, R42) e entrar no servidor (R61).
+- O servidor só vê arquivos cifrados (o envio não usa a senha do
+  repositório); repositório sem criptografia nunca vai para SFTP.
+- Quem controla o servidor pode apagar, trocar ou reter arquivos da
+  cópia (R57). A conferência detecta (a completa relê o servidor mesmo
+  quando a pasta baixada já existe). Arquivo alterado: o download recusa
+  e não grava nenhum commit. Arquivo **apagado**: sem a senha não se sabe
+  quem dependia dele, então o download traz o resto; ao abrir a pasta
+  baixada com a senha (restauração, conferência completa) os snapshots
+  sem algum arquivo são apontados, e restaurar um deles falha no arquivo
+  que falta (nunca restaura errado em silêncio).
+- O download nunca substitui chaves da pasta local que sejam diferentes
+  das da cópia (podem ser mais novas): acusa
+  `destination.download_keys_differ` e pede pasta vazia.
+- Links simbólicos no caminho da cópia são recusados, para gravar e para
+  ler (desviariam gravações ou leituras para fora da pasta).
+- A senha do servidor é zerada na memória do aplicativo; a biblioteca SSH
+  (`russh`) recebe uma cópia dela para autenticar que não é zerada ao ser
+  liberada (fica na memória do processo até ser reaproveitada).
+- Criptografia do SSH: `ring` (troca de chaves curve25519, cifras
+  ChaCha20-Poly1305/AES-GCM). Sem RSA (alerta RUSTSEC-2023-0071 da crate
+  `rsa`).
+
 ## 9. Auditoria e privacidade
 
 Registrar alterações de configuração, restaurações, exclusões e falhas.

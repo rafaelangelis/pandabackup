@@ -18,6 +18,7 @@ panda-fs-windows.workspace = true
 panda-repository.workspace = true
 panda-restore.workspace = true
 panda-storage.workspace = true
+zeroize.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

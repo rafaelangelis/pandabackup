@@ -169,6 +169,81 @@ pub fn load_repo_key(
     Ok(Zeroizing::new(key))
 }
 
+// ------------------------------------------------ segredo de um destino
+
+const DEST_SECRET_MAGIC: &[u8; 4] = b"PBDS";
+const DEST_SECRET_ENTROPY: &[u8] = b"PANDA BACKUP / destination secret / v1 / ";
+const DEST_SECRET_DESCRIPTION: &str = "PANDA BACKUP - segredo de destino";
+/// Senha SFTP ou frase de chave SSH (bem acima de qualquer uso real).
+pub const MAX_DESTINATION_SECRET_LEN: usize = 1024;
+
+fn dest_entropy(destination_id: &str) -> Vec<u8> {
+    let mut e = DEST_SECRET_ENTROPY.to_vec();
+    e.extend_from_slice(destination_id.as_bytes());
+    e
+}
+
+/// Segredo de um destino (Fase 9b: senha SFTP ou frase da chave SSH),
+/// protegido por DPAPI (usuário atual) com entropia ligada ao id do
+/// destino. Mesmo layout de `catalog.key`, magic `PBDS`. Substitui o
+/// anterior do mesmo destino.
+pub fn remember_destination_secret(
+    path: &Path,
+    destination_id: &str,
+    secret: &str,
+) -> Result<(), KeyStoreError> {
+    if secret.is_empty() || secret.len() > MAX_DESTINATION_SECRET_LEN {
+        return Err(KeyStoreError::Corrupt("segredo vazio ou grande demais"));
+    }
+    let blob = dpapi::protect(
+        secret.as_bytes(),
+        &dest_entropy(destination_id),
+        DEST_SECRET_DESCRIPTION,
+    )?;
+    let blob_len =
+        u32::try_from(blob.len()).map_err(|_| KeyStoreError::Corrupt("blob grande demais"))?;
+    let mut file = Vec::with_capacity(HEADER_LEN + blob.len());
+    file.extend_from_slice(DEST_SECRET_MAGIC);
+    file.push(FORMAT_VERSION);
+    file.push(PROTECTION_DPAPI_USER);
+    file.extend_from_slice(&[0, 0]);
+    file.extend_from_slice(&blob_len.to_le_bytes());
+    file.extend_from_slice(&blob);
+    panda_fs_windows::atomic::write_replace(path, &file)?;
+    if load_destination_secret(path, destination_id)?.as_str() != secret {
+        return Err(KeyStoreError::Corrupt("releitura não confere"));
+    }
+    Ok(())
+}
+
+/// Lê o segredo de um destino.
+pub fn load_destination_secret(
+    path: &Path,
+    destination_id: &str,
+) -> Result<Zeroizing<String>, KeyStoreError> {
+    if !path.exists() {
+        return Err(KeyStoreError::NotFound);
+    }
+    let data = panda_fs_windows::atomic::read_limited(path, MAX_FILE_LEN)?;
+    if data.len() < HEADER_LEN || &data[0..4] != DEST_SECRET_MAGIC {
+        return Err(KeyStoreError::Corrupt("assinatura desconhecida"));
+    }
+    if data[4] != FORMAT_VERSION {
+        return Err(KeyStoreError::UnsupportedVersion(data[4]));
+    }
+    if data[5] != PROTECTION_DPAPI_USER || data[6..8] != [0, 0] {
+        return Err(KeyStoreError::Corrupt("cabeçalho inválido"));
+    }
+    let len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    if data.len() != HEADER_LEN + len {
+        return Err(KeyStoreError::Corrupt("tamanho do blob não confere"));
+    }
+    let plain = dpapi::unprotect(&data[HEADER_LEN..], &dest_entropy(destination_id))?;
+    let text =
+        std::str::from_utf8(&plain).map_err(|_| KeyStoreError::Corrupt("segredo não é texto"))?;
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
 /// Gera uma chave nova e grava `path` atomicamente. Falha com
 /// [`KeyStoreError::AlreadyExists`] se o arquivo já existir.
 pub fn create_new(path: &Path) -> Result<CatalogKey, KeyStoreError> {
@@ -268,6 +343,44 @@ mod tests {
             load_repo_key(&dir.path().join("nao"), "repo-a"),
             Err(KeyStoreError::NotFound)
         ));
+    }
+
+    #[test]
+    fn destination_secret_roundtrip_bound_to_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("d.segredo");
+        let secret = "senha-SFTP-çã-123";
+        remember_destination_secret(&p, "dest-a", secret).unwrap();
+        assert_eq!(
+            load_destination_secret(&p, "dest-a").unwrap().as_str(),
+            secret
+        );
+        assert!(matches!(
+            load_destination_secret(&p, "dest-b"),
+            Err(KeyStoreError::DpapiUnprotect(_))
+        ));
+        let raw = std::fs::read(&p).unwrap();
+        assert!(!raw.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        // Uma chave de repositório lembrada não é lida como segredo de
+        // destino (e vice-versa).
+        let r = dir.path().join("r.key");
+        remember_repo_key(&r, "dest-a", &[1; KEY_LEN]).unwrap();
+        assert!(load_destination_secret(&r, "dest-a").is_err());
+        assert!(load_repo_key(&p, "dest-a").is_err());
+        remember_destination_secret(&p, "dest-a", "outra").unwrap();
+        assert_eq!(
+            load_destination_secret(&p, "dest-a").unwrap().as_str(),
+            "outra"
+        );
+        assert!(remember_destination_secret(&p, "dest-a", "").is_err());
+        assert!(
+            remember_destination_secret(&p, "dest-a", &"x".repeat(MAX_DESTINATION_SECRET_LEN + 1))
+                .is_err()
+        );
+        assert_eq!(
+            load_destination_secret(&p, "dest-a").unwrap().as_str(),
+            "outra"
+        );
     }
 
     #[test]

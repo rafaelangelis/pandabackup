@@ -1,0 +1,12 @@
+[package]
+name = "sftp-russh-poc"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+russh = { version = "0.66.1", default-features = false, features = ["ring"] }
+russh-sftp = "4.0.0"
+tokio = { version = "1", features = ["rt", "net", "time", "io-util", "macros"] }

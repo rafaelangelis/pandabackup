@@ -218,3 +218,21 @@ fn links_planted_in_the_copy_are_refused() {
     let p = FolderProvider::new(&link, "tmp").unwrap();
     assert!(matches!(p.check(), Err(StorageError::ReparsePoint(_))));
 }
+
+/// Outro arquivo aparece com o nome final logo antes da publicação (corrida
+/// com outro envio): conflito, nada sobrescrito, temporário apagado.
+#[test]
+fn a_file_that_appears_just_before_publishing_is_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = FolderProvider::new(dir.path(), "tmp").unwrap();
+    p.set_fault(Some(PutFault::PlantBeforePublish(1)));
+    match p.put_new(&key("objects/ab/obj"), b"conteudo") {
+        Err(e @ StorageError::Conflict(_)) => assert_eq!(e.code(), "destination.conflict"),
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(
+        p.get(&key("objects/ab/obj"), 100).unwrap(),
+        b"conteudo\xff".to_vec()
+    );
+    assert!(p.list(&key("tmp")).unwrap().is_empty());
+}

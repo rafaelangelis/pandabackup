@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–9)
+## 10. Cobertura atual (Fases 1–9b)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -137,6 +137,10 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Destinos: motor (Fase 9) | envio completo e restauração da cópia igual à do original, sem mudar o local no catálogo; reenvio sem nada novo; conferência sem senha (relê o BLAKE3 de cada arquivo, compara chaves) e completa; queda da conexão no meio (parcial, retomada limpa o temporário e manda só o que falta, nenhum commit antes dos dados); **processo morto depois de cada gravação** (todo commit presente na cópia tem tudo de que precisa; retomada completa); conteúdo que volta diferente retém os commits; arquivo local corrompido, item estranho e manifest renomeado não vão e retêm os commits; arquivo alterado na cópia nunca sobrescrito (conflito); troca de senha chega à cópia (a antiga deixa de abrir); falha ao substituir a fatia de chave interrompe e a anterior fica íntegra; cabeçalho que falha interrompe antes de tudo; outro repositório no mesmo caminho e pasta sumida não alteram nada; snapshots só da cópia mantidos; reserva ocupada por outro envio; backup publicando um commit **entre** as duas fases da listagem; destino sobreposto ao repositório, pasta com arquivos (também em `tmp`), repositório desconhecido, repositório sem criptografia em rede; repositório informado por outro caminho (cópia no lugar dele); barra final; abrir a cópia como repositório recusado. Com administrador: tudo por `\\localhost\C$` (cópia, conferência, restauração), a mesma pasta pelo disco local = destino já cadastrado, abrir por esse outro nome recusado, o repositório e uma pasta dentro dele pela rede recusados como destino, destino cadastrado direto no catálogo apontando para o repositório pela rede recusado no envio e na conferência, link simbólico acima da pasta apontando para a rede = rede |
 | CLI destinos (Fase 9) | `destino adicionar/listar/enviar/verificar/remover` e `restore --copia` ponta a ponta (texto e JSON; envio sem senha, pelo começo do identificador e pela pasta; cópia aberta como repositório → `engine.repository_is_a_copy`; restauração da cópia com o original sumido; remover não apaga a cópia); destino desconectado (`destination.root_missing` no stderr e em `listar`) e envio seguinte completo; destino desconhecido; BOM do PowerShell na senha por `--senha-stdin` ignorado |
 | Catálogo v7 (Fase 9) | migração v6 → v7 com dados preservados e sem destinos; destinos ida e volta; um local serve um único destino; resultado do envio só atualiza "último sucesso" quando completo |
+| Destinos SFTP: armazenamento (Fase 9b) | contra OpenSSH de verdade (WSL Ubuntu localmente; OpenSSH Server do Windows no CI, obrigatório com `PANDA_REQUIRE_SFTP_TESTS=1`): a mesma suíte de conformidade da pasta; senha certa, errada e usuário desconhecido; chave do servidor diferente recusada **antes** de autenticar; servidor desligado = indisponível em segundos; conexão cortada no meio (proxy TCP) e envio seguinte completo; rede que para de responder vira erro (sem travar); conteúdo que volta diferente, nome final truncado e **arquivo que aparece com o nome final logo antes da publicação** (nada sobrescrito; também na pasta); links simbólicos nas pastas e na própria raiz recusados, para gravar e para ler (`get`/`head`/`list`); reserva abandonada vence pelo prazo e o dono antigo percebe e não publica; renovação mantém a reserva inteira (nunca vazia) e com data nova (outro não assume); reserva perdida impede na hora a substituição de fatia de chave (sem esperar a renovação); identidade do computador (`MachineGuid`) lida do registro; marca de identidade achada na raiz e acima; chave SSH com frase reconhecida e aberta só com ela |
+| Destinos SFTP: motor (Fase 9b) | cadastro com confirmação da chave do servidor (recusada = nada cadastrado nem criado), envio, reenvio sem nada novo, conferência sem senha, completa só baixando (sem pasta = `destination.download_required`), download retomado, restauração da cópia baixada = do original; backup novo e só ele enviado; queda no meio sem snapshot falso e retomada; **processo morto no meio do envio** (depois do cabeçalho, no meio dos dados, depois do 1º commit): nenhum commit sem o que precisa e o próximo envio assume a reserva na hora; repositório sem cifra recusado; chave do servidor trocada para tudo até `confiar` (recusa, confirma, sem troca nada pergunta); destino com senha: sem segredo, senha errada (não aparece no erro) e certa; objeto alterado no servidor acusado pela conferência, não baixado, commits não gravados na pasta local, cópia não aberta; original perdido e restauração pela cópia baixada; pasta do download com arquivos, dentro do repositório ou acima dele recusada; mesma pasta do servidor por link e pelo outro nome da máquina (`localhost` × `127.0.0.1`) = já cadastrada (marca do destino); **conferência completa com pasta baixada reaproveitada relê o servidor** (objeto estragado depois do download é acusado); objeto apagado no servidor: conferência aponta, download traz o resto e os snapshots afetados são apontados ao abrir; chave da pasta local diferente da cópia nunca substituída (`destination.download_keys_differ`); caminho do servidor que é o repositório (ou dentro dele) recusado (WSL: `/mnt/<letra>`) |
+| CLI destinos SFTP (Fase 9b) | `--senha-stdin` sem `--impressao` recusado; impressão errada (a verdadeira aparece) e senha errada não cadastram nada; cadastro com senha, `listar` (texto e JSON com dados do servidor, sem segredo), enviar e verificar sem digitar nada, verificação completa com `--baixar-em`; **a senha do servidor não aparece em nenhum arquivo do aplicativo**; `destino senha` errada recusada e a guardada continua valendo; restauração com o original sumido baixando a cópia; `remover` apaga o segredo; chave SSH: a impressão é mostrada e só "sim" confirma ("nao" e entrada vazia recusam); `senha` em destino de chave sem frase recusada; `confiar` sem troca; destino pela localização; `--baixar-em` em destino de pasta recusado |
+| Catálogo v8 (Fase 9b) | migração v7 → v8 com destinos preservados; dados de conexão SFTP ida e volta sem nenhum segredo no banco; apagar o destino apaga os dados SFTP; segredo do destino (DPAPI) ida e volta, ligado ao id do destino |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
@@ -374,3 +378,75 @@ com os 1500 arquivos chegou, mas o teste esperava `files + unchanged ==
 nele). Só aparece quando um ciclo cai no meio da gravação (runner
 lento). Erro do teste, introduzido em 6897cc9; corrigido aqui e no teste
 da fila cheia, que tinha a mesma condição.
+
+Testes de mutação da Fase 9b (mesmo método da Fase 9: cada mutação
+quebra uma proteção, roda os testes que deveriam pegá-la, e o arquivo é
+restaurado):
+
+| Mutação | Resultado |
+|---|---|
+| Chave do servidor não conferida | morta (`a_different_server_key_is_refused_before_authenticating`) |
+| Releitura do temporário ignorada | morta (`faults_on_the_server_are_detected`) |
+| Publicar com `posix-rename` (sobrescreve) | **sobreviveu** na 1ª rodada (o `put_new` confere antes; a proteção só vale numa corrida); criada a falha `PlantBeforePublish` e os testes de corrida: morta |
+| Pasta: publicar substituindo | morta (`a_file_that_appears_just_before_publishing_is_never_overwritten`) |
+| Link no caminho aceito | morta (`symlinks_on_the_server_are_refused`) |
+| Reserva perdida ignorada | morta (`an_abandoned_reservation_expires_and_its_owner_notices`) |
+| Dono da reserva sempre dado como morto | morta (idem) |
+| Repositório sem cifra aceito no SFTP | morta (`an_unencrypted_repository_never_goes_to_a_server`) |
+| Download grava commits mesmo com problema | morta (`a_corrupted_file_on_the_server_is_caught_and_never_downloaded_as_good`) |
+| Download sem conferir o arquivo | morta (idem) |
+| Servidor que é o repositório aceito | morta (`a_server_path_that_is_the_repository_is_refused`) |
+| Download dentro do repositório aceito | morta (`bad_download_folders_are_refused`) |
+| Qualquer resposta confirma a chave (CLI) | morta (`key_destination_asks_to_confirm_the_server_key`) |
+| Conferência completa SFTP sem reler o servidor (achado da revisão) | morta (`a_full_check_rereads_the_server_even_with_a_reused_download_folder`) |
+| Sem procurar a marca do destino no cadastro | morta (`the_same_server_folder_by_another_name_cannot_be_registered_twice`) |
+| Substituir fatia de chave sem reler a reserva | morta (`a_lost_reservation_stops_key_replacement_at_once`) |
+| Download substitui chave local diferente | morta (`different_local_keys_are_never_replaced_by_a_download`) |
+| Sem apontar snapshots incompletos na pasta baixada | morta (`a_file_missing_on_the_server_is_reported_after_downloading`) |
+| Leitura atravessa link | morta (`symlinks_on_the_server_are_refused`) |
+| Renovação não muda a data da reserva | morta (`renewing_keeps_the_reservation_whole_and_fresh`) |
+| Sem conferir as capacidades do servidor no cadastro | **sobreviveu**: os servidores de teste têm as capacidades; pegar essa mutação exige um servidor sem elas (ex.: `sftp-server -P posix-rename@openssh.com`), não montado nesta fase |
+
+Revisão independente da Fase 9b (2026-12-05, um revisor sem o contexto
+da implementação, lendo o código): 1 achado alto (conferência completa
+com pasta baixada reaproveitada dava "OK" sem reler o servidor), 4
+médios (arquivo apagado no servidor não apontado; download podia trocar
+chave local mais nova pela da cópia; renovação da reserva truncava o
+arquivo e a liberação não esperava a renovação, podendo deixar a reserva
+vazia; computador identificado só pelo nome) e 6 baixos (janela do
+`put_replace` depois de perder a reserva; tomada de reserva tratando
+qualquer erro como ocupado e podendo levar uma reserva nova; leitura
+seguindo link; "no file" do servidor tratado como queda e dica de frase
+errada para chave RSA; senha copiada para a memória do SSH sem zerar;
+sem `fsync` da pasta depois do rename). Todos corrigidos com teste,
+menos os dois últimos, documentados: a cópia da senha dentro da `russh`
+(SECURITY §8.2) e o `fsync` da pasta, que o protocolo SFTP não oferece
+(R60). Também corrigida a falha do CI no OpenSSH do Windows (o
+`realpath` dele não resolve links: a mesma pasta por link foi aceita) com
+a marca do destino.
+
+Medições da Fase 9b (esta máquina, Windows 10; binário release;
+repositório e pasta de referência no D:; servidor OpenSSH no WSL
+Ubuntu 24.04 pela interface local 127.0.0.1, autenticação por chave):
+origem com 1546 arquivos, 555 MiB (40 de 8 MiB e 3 de 25 MiB
+aleatórios, 3 de 25 MiB e 750 pequenos comprimíveis, 750 pequenos
+aleatórios).
+
+| Operação | Tempo |
+|---|---|
+| Backup (referência) | 11,7 s |
+| Cadastro do destino SFTP (conexão, provas do servidor, marca) | 0,2 s |
+| 1º envio SFTP: 1857 arquivos, 438,4 MiB | 56,7 s (7,7 MiB/s) |
+| 1º envio da mesma cópia para uma pasta no D: (referência) | 10,9 s (≈ 40 MiB/s) |
+| Envio sem nada novo (SFTP) | 0,8 s |
+| Conferência sem senha (relê cada arquivo pelo SFTP) | 12,8 s |
+| Conferência completa (baixa a cópia e decifra tudo) | 25,2 s |
+| Restauração baixando a cópia para pasta nova | 29,6 s; SHA-256 dos 1546 arquivos igual à origem |
+
+O envio SFTP é ~5× mais lento que o envio para pasta: cada arquivo
+custa várias idas e voltas (criar, gravar, `fsync`, reler inteiro,
+renomear, conferir o tamanho) em série, numa conexão só. Otimizar
+(pedidos em paralelo, releitura por hash do servidor quando houver) ficou
+fora desta fase (decisão 8 do ADR-020). Pela interface local não há
+latência de rede: numa rede real, com dezenas de ms por ida e volta, o
+custo por arquivo cresce.

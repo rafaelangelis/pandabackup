@@ -287,6 +287,11 @@ pub struct RestoreArgs {
     /// começo dele ou a pasta.
     #[arg(long, value_name = "DESTINO")]
     copia: Option<String>,
+    /// Cópia num servidor SFTP: baixa a cópia para esta pasta local
+    /// (vazia, inexistente ou de um download anterior da mesma cópia) e
+    /// restaura dela.
+    #[arg(long, value_name = "PASTA", requires = "copia")]
+    baixar_em: Option<PathBuf>,
 }
 
 fn eng_err(e: EngineError) -> (&'static str, String) {
@@ -1099,8 +1104,44 @@ fn restore_source(
             "o destino informado é cópia de outro repositório".to_owned(),
         ));
     }
-    let creds = crate::secrets::credentials_for(Path::new(&d.location))?;
-    let repo = panda_engine::destination::open_copy(cat, &d.id, &creds).map_err(eng_err)?;
+    let sftp = d.kind == panda_engine::destination::KIND_SFTP;
+    if args.baixar_em.is_some() && !sftp {
+        return Err((
+            "cli.args",
+            "--baixar-em só vale para cópia num servidor SFTP".to_owned(),
+        ));
+    }
+    let creds = if sftp {
+        crate::secrets::credentials_for_encrypted(&d.repository_id, &d.location)?
+    } else {
+        crate::secrets::credentials_for(Path::new(&d.location))?
+    };
+    let access = crate::secrets::destination_access(&d)?;
+    let (repo, downloaded) = panda_engine::destination::open_copy_with(
+        cat,
+        &d.id,
+        &access,
+        &creds,
+        args.baixar_em.as_deref(),
+    )
+    .map_err(|e| crate::dest_cmds::eng_err_for(&d, e))?;
+    if !json && let Some(dl) = &downloaded {
+        println!(
+            "Cópia baixada e conferida em {}: {} arquivo(s) baixado(s), {} já estavam lá.",
+            dl.target, dl.files_downloaded, dl.files_already_there
+        );
+    }
+    if let Some(dl) = &downloaded
+        && !dl.incomplete_snapshots.is_empty()
+    {
+        // Mesmo em JSON (vai para stderr): restaurar um destes falha no
+        // arquivo que falta.
+        eprintln!(
+            "Aviso: na cópia baixada falta arquivo de que dependem {} snapshot(s): {} (sumiram ou nunca chegaram ao servidor; confira com \"destino verificar\").",
+            dl.incomplete_snapshots.len(),
+            dl.incomplete_snapshots.join(", ")
+        );
+    }
     if !json {
         println!("Restaurando da cópia em {}.", d.location);
     }

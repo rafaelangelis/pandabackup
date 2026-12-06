@@ -23,6 +23,7 @@ pub mod identity;
 pub mod localtime;
 pub mod lock;
 pub mod medium;
+pub mod process;
 pub mod reparse;
 pub mod vss;
 pub mod watch;

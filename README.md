@@ -55,7 +55,7 @@ crates/panda-repository    repositório (formatos 1 e 2: pedaços por conteúdo 
 crates/panda-restore       restauração verificada em pasta nova
 crates/panda-engine        backup de pasta (completo e incremental), restauração, sincronização, versões, linha do tempo e índice de pedaços
 crates/panda-monitor       monitoramento contínuo: vigia, fila persistente, ciclos, lacunas
-crates/panda-storage       destinos (Fase 9): contrato StorageProvider, pasta local/removível/rede, suíte de conformidade
+crates/panda-storage       destinos (Fases 9 e 9b): contrato StorageProvider, pasta local/removível/rede, servidor SFTP, suíte de conformidade
 apps/panda-cli             pandabackup-cli: paths, catalog, repo, snapshot, restore, monitor, history, destino
 apps/desktop               Tauri 2 + React + TypeScript (tela de diagnóstico)
 tools/cdc-poc              prova de conceito da Fase 6 (medição dos tamanhos de pedaço; fora do app)
@@ -94,6 +94,12 @@ cargo run -p panda-cli -- destino adicionar D:\teste\repo --pasta E:\PandaCopia 
 cargo run -p panda-cli -- destino enviar E:\PandaCopia          # envia o que falta (retoma envio interrompido)
 cargo run -p panda-cli -- destino listar
 cargo run -p panda-cli -- destino verificar E:\PandaCopia --completo
+cargo run -p panda-cli -- destino adicionar D:\teste\repo --sftp usuario@servidor:22/backup/panda   # pede a senha do servidor e mostra a chave dele para confirmar
+cargo run -p panda-cli -- destino adicionar D:\teste\repo --sftp usuario@servidor/backup/panda --chave C:\Users\eu\.ssh\id_ed25519
+cargo run -p panda-cli -- destino verificar <destino> --completo --baixar-em D:\conferencia   # SFTP: baixa e decifra tudo
+cargo run -p panda-cli -- restore D:\teste\repo <snapshot> --to D:\volta --copia <destino> --baixar-em D:\resgate
+cargo run -p panda-cli -- destino confiar <destino>   # depois de troca da chave do servidor confirmada com o administrador
+cargo run -p panda-cli -- destino senha <destino>     # senha do servidor mudou
 cargo run -p panda-cli -- restore D:\teste\repo <snapshot> --to D:\teste\r --copia E:\PandaCopia   # restaura da cópia
 powershell -ExecutionPolicy Bypass -File scripts\ci-local.ps1   # tudo que o CI roda
 ```

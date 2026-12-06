@@ -108,6 +108,27 @@ fn is_snapshot_id(s: &str) -> bool {
     uuid::Uuid::parse_str(s).is_ok_and(|u| u.hyphenated().to_string() == s)
 }
 
+/// Classe de um arquivo pelo caminho relativo (`/`), com as mesmas regras
+/// de nome do [`inventory`]: para conferir uma cópia remota sem o disco
+/// local. `None`: não é arquivo do repositório (ex.: a reserva, um item
+/// estranho).
+pub fn classify(rel: &str) -> Option<FileClass> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    match parts.as_slice() {
+        [HEADER_FILE] => Some(FileClass::Header),
+        [KEY_FILE] => Some(FileClass::IndexKey),
+        [KEYS_DIR, KEYSET_FILE] => Some(FileClass::Keyset),
+        [KEYS_DIR, PASSWORD_FILE] => Some(FileClass::PasswordSlot),
+        [KEYS_DIR, RECOVERY_FILE] => Some(FileClass::RecoverySlot),
+        [MANIFESTS_DIR, n] if is_hex(n, 64) => Some(FileClass::Manifest),
+        [COMMITS_DIR, n] if is_snapshot_id(n) => Some(FileClass::Commit),
+        [OBJECTS_DIR, d, n] if is_hex(d, 2) && is_hex(n, 64) && n.starts_with(d) => {
+            Some(FileClass::Object)
+        }
+        _ => None,
+    }
+}
+
 /// Lista o repositório em `root` sem abri-lo (sem lock, sem chave).
 pub fn inventory(root: &Path) -> Result<Inventory, RepoError> {
     inventory_observed(root, || {})
@@ -260,4 +281,40 @@ pub fn check_file(header: &RepoHeader, file: &RepoFile, bytes: &[u8]) -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_paths_are_classified_with_the_local_name_rules() {
+        let h = "ab".to_owned() + &"0".repeat(62);
+        let snap = "0f9e8d7c-6b5a-4f3e-9d2c-1b0a9f8e7d6c";
+        for (rel, class) in [
+            (HEADER_FILE.to_owned(), Some(FileClass::Header)),
+            (KEY_FILE.to_owned(), Some(FileClass::IndexKey)),
+            ("keys/keyset".to_owned(), Some(FileClass::Keyset)),
+            ("keys/password".to_owned(), Some(FileClass::PasswordSlot)),
+            ("keys/recovery".to_owned(), Some(FileClass::RecoverySlot)),
+            (format!("manifests/{h}"), Some(FileClass::Manifest)),
+            (format!("commits/{snap}"), Some(FileClass::Commit)),
+            (format!("objects/ab/{h}"), Some(FileClass::Object)),
+            // Fora do padrão.
+            (format!("objects/cd/{h}"), None),
+            (format!("objects/AB/{h}"), None),
+            (format!("objects/ab/{}", h.to_uppercase()), None),
+            (format!("manifests/{}", &h[1..]), None),
+            (format!("commits/{}", snap.to_uppercase()), None),
+            (format!("commits/{snap}.tmp"), None),
+            ("keys/outra".to_owned(), None),
+            ("repo.lock".to_owned(), None),
+            (format!("tmp/{h}"), None),
+            (format!("x/{HEADER_FILE}"), None),
+            (format!("objects/ab/{h}/x"), None),
+            (String::new(), None),
+        ] {
+            assert_eq!(classify(&rel), class, "{rel}");
+        }
+    }
 }

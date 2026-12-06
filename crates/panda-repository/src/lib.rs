@@ -820,6 +820,15 @@ impl Repository {
         Ok(header)
     }
 
+    /// Cabeçalho a partir do conteúdo do arquivo (cópia remota: conferir de
+    /// qual repositório é sem precisar do original).
+    pub fn header_from_bytes(bytes: &[u8]) -> Result<RepoHeader, RepoError> {
+        let (payload, _) = envelope::open(Kind::RepoHeader, bytes)?;
+        let header: RepoHeader = parse_json(payload, "cabeçalho")?;
+        header.validate()?;
+        Ok(header)
+    }
+
     /// Abre o repositório (lock exclusivo) e executa a recuperação de
     /// operações interrompidas. Formato 3 sem credenciais → [`RepoError::Locked`].
     pub fn open(root: &Path) -> Result<(Self, RecoveryReport), RepoError> {

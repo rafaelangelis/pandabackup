@@ -771,6 +771,109 @@ nome; (5) o repositório só pelo caminho registrado no catálogo.
 
 **Testes.** Ver TESTING.md (Fase 9).
 
+## ADR-020 --- Destino SFTP (Fase 9b, aceito)
+
+**Contexto.** A Fase 9b acrescenta servidor SFTP aos destinos de cópia
+(ADR-019): mesma cópia byte a byte, mesmo contrato `StorageProvider`,
+mesma suíte de conformidade. Diferente da pasta, o SFTP exige
+autenticação, conferência da identidade do servidor e operações de rede
+que podem cair no meio.
+
+**Opções (biblioteca).** (a) `ssh2` (libssh2 em C, com OpenSSL);
+(b) `russh` + `russh-sftp` (Rust puro). Spike contra um `sshd` real
+(`spikes/sftp-ssh2`, `spikes/sftp-russh`): o `ssh2` não expõe
+`posix-rename@openssh.com` sem FFI `unsafe` própria (o rename dele com
+`OVERWRITE` não é a extensão) e compila C por ~10 min; o `russh` passou
+em todos os critérios (chave do servidor, chave ed25519 e senha,
+`fsync@openssh.com`, criação exclusiva, rename que não sobrescreve,
+`posix-rename`, queda da conexão vira erro em segundos).
+
+**Escolha** (plano aprovado pelo usuário em 2026-12-05, 8 decisões):
+1. `russh =0.66.1` (sem as features padrão; `ring` para a criptografia,
+   sem o `aws-lc`, que exige cmake/nasm; `key-encryption` para chave SSH
+   com frase) + `russh-sftp =4.0.0` + `tokio` (uma runtime de 1 thread
+   dentro do provider; a API do contrato continua síncrona). Licença ISC
+   do `ring`/`untrusted` aceita como exceção nomeada no `deny.toml`.
+2. Autenticação por **chave SSH** (ed25519, com ou sem frase) ou
+   **senha**. A senha (ou a frase) fica protegida por DPAPI (usuário
+   atual) num arquivo fora do catálogo (`keys\destino-<id>.segredo`,
+   DATABASE §8.12); nunca em catálogo, logs, mensagens ou argumentos.
+   Sem `ssh-agent`.
+3. **Chave do servidor**: na primeira conexão a impressão SHA256 é
+   mostrada e só "sim" (ou `--impressao` igual) confirma; ela fica no
+   catálogo. Chave diferente depois: tudo recusado
+   (`destination.host_key_changed`) até `destino confiar`, que mostra a
+   anterior e a nova e pede confirmação de novo.
+4. Servidor sem `fsync@openssh.com` **e** `posix-rename@openssh.com`
+   recusado no cadastro (`destination.server_unsupported`). Além de
+   anunciadas, as duas são provadas de verdade no cadastro e no começo de
+   cada envio: rename comum **não** sobrescreve e `posix-rename`
+   substitui (`check_capabilities`).
+5. **Reserva com prazo** em vez do lock por handle: arquivo `repo.lock`
+   criado com exclusividade, renovado a cada 30 s, abandonado depois de
+   10 min sem renovação **pela hora do servidor** (REPOSITORY_FORMAT
+   §13.6). Quem perde a reserva (ficou parado mais que o prazo e outro
+   assumiu) não publica mais nada.
+6. Testes contra servidores reais: OpenSSH no WSL (Ubuntu) local e
+   OpenSSH Server do Windows no CI (obrigatórios lá:
+   `PANDA_REQUIRE_SFTP_TESTS=1`); quedas reais por um proxy TCP que corta
+   ou "engole" a conexão.
+7. Demonstração no servidor de produção do usuário só se ele pedir.
+8. Fora desta fase: envio automático, S3, `ssh-agent`, otimização de
+   velocidade.
+
+**Gravação de cada arquivo** (`put_new`): `tmp/<uuid>.panda-envio.tmp`
+criado com exclusividade → dados → `fsync@openssh.com` → releitura
+conferida (BLAKE3) → `SSH_FXP_RENAME` para o nome final (o OpenSSH
+**não** sobrescreve: nome já existente = conferir se é idêntico) →
+tamanho do nome final conferido. Fatias de chave (`put_replace`):
+`posix-rename` sobre a anterior, depois de conferido o temporário.
+Links simbólicos no caminho (inclusive a própria raiz, resolvida pelo
+`realpath` do servidor) são recusados.
+
+**Conferência completa e restauração de uma cópia SFTP**: a cópia é
+**baixada** para uma pasta local (`--baixar-em`) com as mesmas regras do
+envio, ao contrário (cada arquivo conferido sem chave antes de ser
+gravado; commits por último e só se nada antes deu problema; retomável)
+e aberta de lá. Nada é decifrado nem aberto direto no servidor.
+
+**Consequências.**
+- A conferência completa e a restauração de uma cópia SFTP ocupam, no
+  disco local, o tamanho da cópia, e levam o tempo de baixá-la.
+- Quedas: a conexão tem keepalive (15 s, 4 sem resposta) e cada pedido
+  tem limite de 60 s; queda = `destination.unavailable`, o envio é
+  interrompido e o próximo continua de onde parou (temporários parciais
+  apagados).
+- A mesma pasta física alcançada por **nomes de servidor diferentes**
+  (IP × nome, dois apelidos) ou por link que o servidor não resolve (o
+  `realpath` do OpenSSH do Windows não resolve links) é reconhecida pela
+  **marca do destino** gravada no servidor no cadastro
+  (`tmp/<id>.panda-destino`, REPOSITORY_FORMAT §13.6), além de servidor +
+  porta + caminho canônico.
+- Revisão independente da fase (2026-12-05) corrigida: conferência
+  completa sempre relê o servidor; download nunca substitui chave local
+  diferente; snapshots sem arquivo apontados ao abrir a pasta baixada;
+  renovação da reserva só muda a data (`SETSTAT`) e é esperada ao
+  liberar; identidade do computador = nome + `MachineGuid`; `put_replace`
+  relê a reserva antes; leituras também recusam link no caminho.
+- A trava "abrir a cópia como repositório" (ADR-019) vale para pastas;
+  a cópia SFTP nunca é aberta direto. Uma pasta baixada é um repositório
+  completo: aberta como repositório (sem `--copia`), ela passa a ser o
+  local do repositório no catálogo, como qualquer repositório movido.
+- Chaves SSH do usuário só ed25519: a feature `key-rsa` puxaria a crate
+  `rsa`, que tem alerta sem correção (RUSTSEC-2023-0071).
+
+**Aceite.** Fase 9b aprovada pelo usuário em 2026-12-06, com as decisões
+do relatório final: exceção ISC (`ring`/`untrusted`); conferência
+completa e restauração de SFTP só baixando a cópia; chaves SSH só
+ed25519; reserva de processo morto neste computador assumida na hora;
+pasta baixada aberta como repositório vira o local dele (R65); marca do
+destino no servidor (REPOSITORY_FORMAT §13.6); recusa de servidor sem
+capacidades sem teste de mutação (M13); ramo `fase9b-wip` unido ao
+`main`.
+
+**Testes.** Ver TESTING.md (Fase 9b).
+
 ## ADRs pendentes
 
 -   Limites de concorrência.

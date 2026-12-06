@@ -263,6 +263,7 @@ fn an_interrupted_send_resumes_and_never_publishes_a_commit_early() {
         &d.id,
         &SendOptions {
             fault: Some(PutFault::DisconnectAt(6)),
+            ..Default::default()
         },
     )
     .unwrap_err();
@@ -307,6 +308,7 @@ fn content_that_comes_back_different_is_reported_and_holds_back_the_commits() {
         &d.id,
         &SendOptions {
             fault: Some(PutFault::CorruptAt(7)),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -469,6 +471,7 @@ fn send_crash_child() {
         &id,
         &SendOptions {
             fault: Some(PutFault::CrashAfter(n.parse().unwrap())),
+            ..Default::default()
         },
     );
     std::process::exit(0);
@@ -707,6 +710,7 @@ fn a_header_that_fails_stops_the_send_before_anything_else() {
         &d.id,
         &SendOptions {
             fault: Some(PutFault::CorruptAt(1)),
+            ..Default::default()
         },
     )
     .unwrap_err();
@@ -740,6 +744,7 @@ fn a_key_slot_that_fails_to_be_replaced_stops_the_send() {
         &d.id,
         &SendOptions {
             fault: Some(PutFault::CorruptAt(1)),
+            ..Default::default()
         },
     )
     .unwrap_err();

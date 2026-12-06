@@ -74,21 +74,8 @@ fn fs_err(op: &'static str, key: &Key, e: FsError) -> StorageError {
     }
 }
 
-/// Falhas injetáveis (testes).
 #[cfg(feature = "fault-injection")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PutFault {
-    /// A gravação de número `n` (contando de 1) para no meio, como numa
-    /// desconexão: o temporário parcial fica para trás.
-    DisconnectAt(u32),
-    /// A gravação `n` volta diferente na releitura (mídia corrompendo).
-    CorruptAt(u32),
-    /// O processo morre (código 86) logo depois da gravação `n` completa.
-    CrashAfter(u32),
-    /// Depois de a gravação `n` receber o nome final, o arquivo aparece
-    /// truncado (servidor que confirma o que não gravou).
-    ShrinkAfterPublish(u32),
-}
+pub use crate::PutFault;
 
 #[derive(Debug)]
 pub struct FolderProvider {
@@ -111,13 +98,6 @@ impl FolderProvider {
 
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    #[cfg(feature = "fault-injection")]
-    pub fn set_fault(&self, fault: Option<PutFault>) {
-        if let Ok(mut f) = self.faults.lock() {
-            *f = (fault, 0);
-        }
     }
 
     fn path_of(&self, key: &Key) -> PathBuf {
@@ -396,6 +376,12 @@ impl StorageProvider for FolderProvider {
         let mut tmp = self.write_temp(data)?;
         #[cfg(feature = "fault-injection")]
         let n = self.puts_done();
+        #[cfg(feature = "fault-injection")]
+        if self.fault() == Some(PutFault::PlantBeforePublish(n)) {
+            let mut other = data.to_vec();
+            other.push(0xff);
+            let _ = std::fs::write(&dest, &other);
+        }
         match panda_fs_windows::atomic::rename_no_replace(&tmp.path, &dest) {
             Ok(()) => tmp.armed = false,
             Err(FsError::AlreadyExists) => {
@@ -466,6 +452,28 @@ impl StorageProvider for FolderProvider {
             );
         }
         Ok(removed)
+    }
+
+    fn marker_seen(&self, name: &str, ancestors: bool) -> Result<Option<usize>, StorageError> {
+        let places: Vec<&Path> = if ancestors {
+            self.root
+                .ancestors()
+                .filter(|a| !a.as_os_str().is_empty())
+                .collect()
+        } else {
+            vec![self.root.as_path()]
+        };
+        let tmp = self.temp_dir.as_str();
+        Ok(places
+            .iter()
+            .position(|p| std::fs::symlink_metadata(p.join(tmp).join(name)).is_ok()))
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn set_fault(&self, fault: Option<PutFault>) {
+        if let Ok(mut f) = self.faults.lock() {
+            *f = (fault, 0);
+        }
     }
 }
 

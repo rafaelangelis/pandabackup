@@ -15,20 +15,65 @@
 //! (estrutura e BLAKE3 do envelope), gravado com nome temporário, relido e
 //! comparado, e só então recebe o nome final, sem nunca sobrescrever.
 //! Nada é apagado na cópia, exceto temporários de envios interrompidos.
-//! O envio não precisa da senha: os arquivos vão como estão (cifrados no
-//! formato 3).
+//! O envio não precisa da senha do repositório: os arquivos vão como estão
+//! (cifrados no formato 3).
+//!
+//! Tipos de destino: pasta (disco local, removível, rede SMB; Fase 9) e
+//! servidor SFTP (Fase 9b). A cópia num servidor SFTP não é aberta direto:
+//! para restaurar ou verificar com a senha, ela é **baixada** antes para
+//! uma pasta local ([`download_copy`]), conferida arquivo a arquivo.
 
 use crate::{EngineError, refuse_downgrade};
-use panda_catalog::{Catalog, DestinationRecord, NewDestination, SendResult};
+use panda_catalog::{Catalog, DestinationRecord, NewDestination, SendResult, SftpDetails};
 use panda_fs_windows::medium::Medium;
 use panda_repository::inventory::{self, FileClass, Inventory, RepoFile};
 use panda_repository::{
     Credentials, HEADER_FILE, LOCK_FILE, RepoHeader, Repository, VerifyLevel, VerifyReport,
 };
-use panda_storage::{FolderProvider, Key, PutOutcome, StorageError, StorageProvider};
+use panda_storage::{
+    FolderProvider, HostKey, Key, PutOutcome, SftpAuth, SftpProvider, SftpTarget, StorageError,
+    StorageProvider,
+};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+/// Tipo "pasta" no catálogo.
+pub const KIND_FOLDER: &str = "folder";
+/// Tipo "servidor SFTP" no catálogo.
+pub const KIND_SFTP: &str = "sftp";
+
+/// Credencial de um destino que pede (SFTP): a senha do servidor ou a frase
+/// da chave SSH. O aplicativo carrega (DPAPI) ou pede ao usuário; nunca vai
+/// para o catálogo, mensagens ou logs.
+#[derive(Clone, Default)]
+pub struct DestAccess {
+    pub secret: Option<Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for DestAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DestAccess")
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Destino aberto.
+enum Dest {
+    Folder(FolderProvider),
+    Sftp(Box<SftpProvider>),
+}
+
+impl Dest {
+    fn p(&self) -> &dyn StorageProvider {
+        match self {
+            Self::Folder(f) => f,
+            Self::Sftp(s) => s.as_ref(),
+        }
+    }
+}
 
 /// Pastas que formam um repositório na cópia (o motor exige todas ao
 /// abrir a cópia para restaurar).
@@ -91,12 +136,39 @@ fn inside(a: &str, b: &str) -> bool {
 
 /// Sufixo da marca de identidade (ver [`marker_visible`]).
 const MARKER_SUFFIX: &str = ".panda-identidade";
+/// Marca permanente de um destino SFTP na pasta do servidor
+/// (`tmp/<id do destino>.panda-destino`): a mesma pasta por outro nome
+/// (outro nome do servidor, link que o servidor não resolve) é reconhecida.
+const DEST_MARK_SUFFIX: &str = ".panda-destino";
 
 /// Mesma pasta física por outro nome? Grava uma marca em `origin\tmp` e
 /// diz qual das `places` a enxerga em `<place>\tmp`. Pega o que comparar
 /// caminhos não pega: `\\servidor\c$\x` × `C:\x`, IP × nome, letra
 /// mapeada × compartilhamento. A marca é apagada em seguida.
 fn marker_visible(origin: &Path, places: &[PathBuf]) -> Result<Option<usize>, EngineError> {
+    marker_check(origin, |name| {
+        Ok(places
+            .iter()
+            .position(|p| std::fs::symlink_metadata(p.join(TEMP_DIR).join(name)).is_ok()))
+    })
+}
+
+/// O destino `p` (ou, com `ancestors`, uma pasta acima dele) é a pasta
+/// local `origin` por outro nome? Mesma marca de [`marker_visible`],
+/// procurada pelo próprio destino (funciona também num servidor SFTP que
+/// enxerga esta máquina).
+fn marker_seen_by(
+    origin: &Path,
+    p: &dyn StorageProvider,
+    ancestors: bool,
+) -> Result<Option<usize>, EngineError> {
+    marker_check(origin, |name| Ok(p.marker_seen(name, ancestors)?))
+}
+
+fn marker_check(
+    origin: &Path,
+    seen: impl FnOnce(&str) -> Result<Option<usize>, EngineError>,
+) -> Result<Option<usize>, EngineError> {
     let name = format!("{}{MARKER_SUFFIX}", uuid::Uuid::new_v4());
     let marker = origin.join(TEMP_DIR).join(&name);
     std::fs::OpenOptions::new()
@@ -111,12 +183,12 @@ fn marker_visible(origin: &Path, places: &[PathBuf]) -> Result<Option<usize>, En
                 ),
             )
         })?;
-    let found = places
-        .iter()
-        .position(|p| std::fs::symlink_metadata(p.join(TEMP_DIR).join(&name)).is_ok());
+    let found = seen(&name);
     // A abertura do repositório limpa `tmp`: se a marca sumiu no meio, a
     // resposta não vale.
-    match std::fs::remove_file(&marker) {
+    let removed = std::fs::remove_file(&marker);
+    let found = found?;
+    match removed {
         Ok(()) => Ok(found),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && found.is_none() => Err(dest_err(
             "destination.busy",
@@ -156,17 +228,71 @@ fn load(catalog: &Catalog, id: &str) -> Result<(DestinationRecord, PathBuf), Eng
     Ok((d, PathBuf::from(repo.location)))
 }
 
-fn provider(d: &DestinationRecord) -> Result<FolderProvider, EngineError> {
-    if d.kind != "folder" {
-        return Err(dest_err(
+/// Conecta ao destino (SFTP: com a chave do servidor confirmada no
+/// cadastro e a credencial de `access`).
+fn open_dest(
+    catalog: &Catalog,
+    d: &DestinationRecord,
+    access: &DestAccess,
+) -> Result<Dest, EngineError> {
+    match d.kind.as_str() {
+        KIND_FOLDER => Ok(Dest::Folder(FolderProvider::new(&d.location, TEMP_DIR)?)),
+        KIND_SFTP => {
+            let s = sftp_details(catalog, &d.id)?;
+            let target = SftpTarget::new(&s.username, &s.host, s.port, &s.remote_path)?;
+            let auth = sftp_auth(&s, access)?;
+            Ok(Dest::Sftp(Box::new(SftpProvider::connect(
+                target,
+                &s.host_key_fingerprint,
+                &auth,
+                TEMP_DIR,
+            )?)))
+        }
+        other => Err(dest_err(
             "destination.kind_unsupported",
-            format!(
-                "tipo de destino \"{}\" não é suportado por esta versão",
-                d.kind
-            ),
-        ));
+            format!("tipo de destino \"{other}\" não é suportado por esta versão"),
+        )),
     }
-    Ok(FolderProvider::new(&d.location, TEMP_DIR)?)
+}
+
+fn sftp_details(catalog: &Catalog, id: &str) -> Result<SftpDetails, EngineError> {
+    catalog.sftp_details(id)?.ok_or_else(|| {
+        dest_err(
+            "destination.sftp_details_missing",
+            "os dados de conexão deste destino SFTP não estão no catálogo",
+        )
+    })
+}
+
+/// O destino precisa de uma credencial (senha ou frase da chave SSH)?
+pub fn needs_secret(catalog: &Catalog, d: &DestinationRecord) -> Result<bool, EngineError> {
+    if d.kind != KIND_SFTP {
+        return Ok(false);
+    }
+    Ok(sftp_details(catalog, &d.id)?.auth == "password")
+}
+
+fn sftp_auth(s: &SftpDetails, access: &DestAccess) -> Result<SftpAuth, EngineError> {
+    match (s.auth.as_str(), &s.key_path) {
+        ("key", Some(path)) => Ok(SftpAuth::Key {
+            path: PathBuf::from(path),
+            passphrase: access.secret.clone(),
+        }),
+        ("password", _) => access
+            .secret
+            .clone()
+            .map(SftpAuth::Password)
+            .ok_or_else(|| {
+                dest_err(
+                    "destination.secret_missing",
+                    "falta a senha do servidor SFTP deste destino",
+                )
+            }),
+        _ => Err(dest_err(
+            "destination.sftp_details_missing",
+            "forma de autenticação do destino SFTP desconhecida",
+        )),
+    }
 }
 
 /// Repositório sem criptografia (formatos 1 e 2) não vai para a rede.
@@ -200,18 +326,16 @@ fn is_empty_copy_dir(p: &dyn StorageProvider, d: &str) -> bool {
                 f.iter().all(|e| {
                     d == TEMP_DIR
                         && (e.name.ends_with(panda_storage::folder::TEMP_SUFFIX)
-                            || e.name.ends_with(MARKER_SUFFIX))
+                            || e.name.ends_with(MARKER_SUFFIX)
+                            || e.name.ends_with(DEST_MARK_SUFFIX))
                 })
             }) && p.list_dirs(&k).is_ok_and(|s| s.is_empty())
         })
 }
 
-/// Cadastra uma pasta como destino do repositório em `repo_path`.
-pub fn add_destination(
-    catalog: &Catalog,
-    repo_path: &Path,
-    location: &Path,
-) -> Result<DestinationRecord, EngineError> {
+/// Cabeçalho do repositório em `repo_path`, que precisa estar no catálogo
+/// **por esse caminho**.
+fn registered_repository(catalog: &Catalog, repo_path: &Path) -> Result<RepoHeader, EngineError> {
     let header = Repository::probe(repo_path)?;
     let Some(registered) = catalog
         .repositories()?
@@ -234,6 +358,16 @@ pub fn add_destination(
             ),
         ));
     }
+    Ok(header)
+}
+
+/// Cadastra uma pasta como destino do repositório em `repo_path`.
+pub fn add_destination(
+    catalog: &Catalog,
+    repo_path: &Path,
+    location: &Path,
+) -> Result<DestinationRecord, EngineError> {
+    let header = registered_repository(catalog, repo_path)?;
     let (abs, text) = absolute_text(location)?;
     let (repo_cmp, dest_cmp) = (comparable(repo_path), comparable(&abs));
     let overlap = || {
@@ -293,7 +427,7 @@ pub fn add_destination(
     }
     let d = catalog.add_destination(&NewDestination {
         repository_id: &header.repository_id,
-        kind: "folder",
+        kind: KIND_FOLDER,
         location: &text,
         medium: medium.as_str(),
     })?;
@@ -305,7 +439,211 @@ pub fn add_destination(
     Ok(d)
 }
 
+/// Cadastra uma pasta num servidor SFTP como destino do repositório em
+/// `repo_path`. `confirm` recebe a chave que o servidor apresentou e diz se
+/// o usuário a confirma (nada de segredo é enviado antes disso). Confere de
+/// verdade o que a gravação segura exige no servidor
+/// ([`SftpProvider::check_capabilities`]). Registra o caminho real (sem
+/// links nas pastas acima). Nada é enviado no cadastro.
+pub fn add_sftp_destination(
+    catalog: &Catalog,
+    repo_path: &Path,
+    target: &SftpTarget,
+    auth: &SftpAuth,
+    confirm: impl FnOnce(&HostKey) -> bool,
+) -> Result<DestinationRecord, EngineError> {
+    let header = registered_repository(catalog, repo_path)?;
+    refuse_unencrypted_on_network(&header, Medium::Network)?;
+    let hk = panda_storage::sftp::probe_host_key(target)?;
+    if !confirm(&hk) {
+        return Err(dest_err(
+            "destination.host_key_not_confirmed",
+            "a chave do servidor não foi confirmada; nada foi cadastrado",
+        ));
+    }
+    let p = SftpProvider::connect(target.clone(), &hk.fingerprint, auth, TEMP_DIR)?;
+    // O servidor enxerga esta máquina (ex.: WSL, pasta compartilhada) e o
+    // destino é o repositório, fica dentro dele ou o contém?
+    if marker_seen_by(repo_path, &p, true)?.is_some() {
+        return Err(dest_err(
+            "destination.overlaps_repository",
+            "o destino não pode ser o próprio repositório, ficar dentro dele nem contê-lo",
+        ));
+    }
+    match p.check() {
+        Ok(()) => match p.head(&key(HEADER_FILE)?)? {
+            Some(_) => same_repository(&p, repo_path)?,
+            None if copy_root_is_empty(&p)? => {}
+            None => {
+                return Err(dest_err(
+                    "destination.not_empty",
+                    "a pasta no servidor não está vazia e não é uma cópia deste repositório; escolha uma pasta vazia",
+                ));
+            }
+        },
+        Err(StorageError::RootMissing) => p.create_root()?,
+        Err(e) => return Err(e.into()),
+    }
+    p.check_capabilities()?;
+    let real = p.canonical_root()?;
+    let canon = SftpTarget::new(
+        &target.user,
+        &target.host.to_ascii_lowercase(),
+        target.port,
+        &real,
+    )?;
+    // A mesma pasta já cadastrada por outro nome (marca deixada no cadastro
+    // dela: vale para outro nome do servidor e para link que o servidor
+    // não resolve).
+    for e in p.list(&key(TEMP_DIR)?)? {
+        if let Some(id) = e.name.strip_suffix(DEST_MARK_SUFFIX)
+            && catalog.destination(id)?.is_some()
+        {
+            return Err(dest_err(
+                "destination.already_registered",
+                format!("esta pasta do servidor já é o destino {id} (por outro nome)"),
+            ));
+        }
+    }
+    // A mesma pasta do mesmo servidor (outro usuário, outra grafia).
+    for other in catalog.destinations(None)? {
+        if other.kind != KIND_SFTP {
+            continue;
+        }
+        let o = sftp_details(catalog, &other.id)?;
+        if o.host.eq_ignore_ascii_case(&canon.host)
+            && o.port == canon.port
+            && o.remote_path == canon.root
+        {
+            return Err(dest_err(
+                "destination.already_registered",
+                format!("esta pasta do servidor já é o destino {}", other.id),
+            ));
+        }
+    }
+    let (auth_kind, key_path) = match auth {
+        SftpAuth::Key { path, .. } => (
+            "key",
+            Some(
+                std::path::absolute(path)
+                    .unwrap_or_else(|_| path.clone())
+                    .to_str()
+                    .ok_or(EngineError::LocationNotUnicode)?
+                    .to_owned(),
+            ),
+        ),
+        SftpAuth::Password(_) => ("password", None),
+    };
+    let d = catalog.add_sftp_destination(
+        &NewDestination {
+            repository_id: &header.repository_id,
+            kind: KIND_SFTP,
+            location: &canon.location(),
+            medium: Medium::Network.as_str(),
+        },
+        &SftpDetails {
+            host: canon.host.clone(),
+            port: canon.port,
+            username: canon.user.clone(),
+            remote_path: canon.root.clone(),
+            host_key_algorithm: hk.algorithm.clone(),
+            host_key_fingerprint: hk.fingerprint.clone(),
+            host_key_confirmed_at: String::new(),
+            auth: auth_kind.to_owned(),
+            key_path,
+        },
+    )?;
+    let mark = key(&format!("{TEMP_DIR}/{}{DEST_MARK_SUFFIX}", d.id))?;
+    let body = format!(
+        "PANDA BACKUP destino v1\n{}\n{}\n",
+        d.id, header.repository_id
+    );
+    if let Err(e) = p.put_new(&mark, body.as_bytes()) {
+        // Sem a marca, a mesma pasta poderia ser cadastrada de novo por
+        // outro nome: desfaz o cadastro.
+        catalog.remove_destination(&d.id)?;
+        return Err(e.into());
+    }
+    catalog.record_audit(
+        "destination.added",
+        true,
+        Some(&format!("{} (sftp, {})", d.id, hk.fingerprint)),
+    )?;
+    Ok(d)
+}
+
+/// Resultado de [`trust_server_key`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustOutcome {
+    pub destination_id: String,
+    /// Impressão digital confirmada antes.
+    pub previous: String,
+    /// A que o servidor apresenta agora.
+    pub current: String,
+    pub changed: bool,
+}
+
+/// O servidor de um destino SFTP trocou de chave (reinstalação, servidor
+/// novo)? Lê a chave atual e, se for diferente, só passa a confiar nela se
+/// `confirm(anterior, atual)` disser sim.
+pub fn trust_server_key(
+    catalog: &Catalog,
+    destination_id: &str,
+    confirm: impl FnOnce(&str, &HostKey) -> bool,
+) -> Result<TrustOutcome, EngineError> {
+    let (d, _) = load(catalog, destination_id)?;
+    if d.kind != KIND_SFTP {
+        return Err(dest_err(
+            "destination.not_sftp",
+            "só destinos SFTP têm chave de servidor",
+        ));
+    }
+    let s = sftp_details(catalog, &d.id)?;
+    let target = SftpTarget::new(&s.username, &s.host, s.port, &s.remote_path)?;
+    let hk = panda_storage::sftp::probe_host_key(&target)?;
+    let mut out = TrustOutcome {
+        destination_id: d.id.clone(),
+        previous: s.host_key_fingerprint.clone(),
+        current: hk.fingerprint.clone(),
+        changed: false,
+    };
+    if hk.fingerprint == s.host_key_fingerprint {
+        return Ok(out);
+    }
+    if !confirm(&s.host_key_fingerprint, &hk) {
+        return Err(dest_err(
+            "destination.host_key_not_confirmed",
+            "a nova chave do servidor não foi confirmada; nada mudou",
+        ));
+    }
+    catalog.trust_host_key(&d.id, &hk.algorithm, &hk.fingerprint)?;
+    catalog.record_audit(
+        "destination.host_key_trusted",
+        true,
+        Some(&format!(
+            "{}: {} -> {}",
+            d.id, s.host_key_fingerprint, hk.fingerprint
+        )),
+    )?;
+    out.changed = true;
+    Ok(out)
+}
+
 /// Remove só o cadastro; a cópia no destino continua lá.
+/// Conecta ao destino e confere que ele responde (pasta existe; servidor
+/// aceita a chave e a credencial). Nada é gravado.
+pub fn check_access(
+    catalog: &Catalog,
+    destination_id: &str,
+    access: &DestAccess,
+) -> Result<(), EngineError> {
+    let (d, _) = load(catalog, destination_id)?;
+    let dest = open_dest(catalog, &d, access)?;
+    dest.p().check()?;
+    Ok(())
+}
+
 pub fn remove_destination(catalog: &Catalog, id: &str) -> Result<bool, EngineError> {
     let removed = catalog.remove_destination(id)?;
     if removed {
@@ -378,11 +716,13 @@ pub struct SendFailure {
     pub report: Box<SendReport>,
 }
 
-/// Opções do envio (falhas injetadas nos testes).
+/// Opções do envio: credencial do destino (SFTP) e falhas injetadas nos
+/// testes.
 #[derive(Debug, Default, Clone)]
 pub struct SendOptions {
+    pub access: DestAccess,
     #[cfg(feature = "fault-injection")]
-    pub fault: Option<panda_storage::folder::PutFault>,
+    pub fault: Option<panda_storage::PutFault>,
 }
 
 pub fn send(catalog: &Catalog, destination_id: &str) -> Result<SendReport, SendFailure> {
@@ -480,7 +820,8 @@ fn run_send(
 ) -> Result<(), EngineError> {
     let (d, repo_path) = load(catalog, destination_id)?;
     report.location.clone_from(&d.location);
-    let p = provider(&d)?;
+    let dest = open_dest(catalog, &d, &opts.access)?;
+    let p = dest.p();
     #[cfg(feature = "fault-injection")]
     p.set_fault(opts.fault);
     let medium = p.medium();
@@ -498,17 +839,17 @@ fn run_send(
     let _lock = p.lock(&key(LOCK_FILE)?)?;
     match p.head(&key(HEADER_FILE)?)? {
         Some(_) => {
-            same_repository(&p, &repo_path)?;
+            same_repository(p, &repo_path)?;
             // O destino é o próprio repositório por outro nome? (Enviar
             // "para ele mesmo" diria "cópia completa" sem haver cópia.)
-            if marker_visible(&repo_path, &[PathBuf::from(&d.location)])?.is_some() {
+            if marker_seen_by(&repo_path, p, false)?.is_some() {
                 return Err(dest_err(
                     "destination.is_the_repository",
                     "o destino é a própria pasta do repositório (com outro nome de caminho); não há cópia. Remova este destino",
                 ));
             }
         }
-        None if copy_root_is_empty(&p)? => {}
+        None if copy_root_is_empty(p)? => {}
         None => {
             return Err(dest_err(
                 "destination.not_empty",
@@ -517,6 +858,10 @@ fn run_send(
         }
     }
     report.temps_cleaned = p.clean_temp()?;
+    // O servidor pode ter mudado desde o cadastro.
+    if let Dest::Sftp(s) = &dest {
+        s.check_capabilities()?;
+    }
     let inv = inventory::inventory(&repo_path)?;
     report.foreign_local.clone_from(&inv.foreign);
     // Item estranho dentro das pastas de dados: o repositório não o grava,
@@ -536,7 +881,7 @@ fn run_send(
             });
         }
     }
-    let remote = remote_files(&p)?;
+    let remote = remote_files(p)?;
 
     // 1. Cabeçalho e estrutura.
     let header_file = inv
@@ -544,7 +889,7 @@ fn run_send(
         .clone()
         .ok_or_else(|| dest_err("destination.local_unreadable", "repositório sem cabeçalho"))?;
     let problems_before = report.problems.len();
-    send_file(&p, &header, &header_file, &remote, report)?;
+    send_file(p, &header, &header_file, &remote, report)?;
     // Sem cabeçalho, a pasta não é reconhecida como cópia no próximo envio:
     // nada mais é gravado.
     if let Some(first) = report.problems.get(problems_before) {
@@ -562,25 +907,25 @@ fn run_send(
     // 2. Chaves.
     for f in &inv.keys {
         if f.class.is_mutable() {
-            send_mutable(&p, &header, f, report)?;
+            send_mutable(p, &header, f, report)?;
         } else {
-            send_file(&p, &header, f, &remote, report)?;
+            send_file(p, &header, f, &remote, report)?;
         }
     }
     // 3. Objetos e manifests.
     for f in inv.objects.iter().chain(&inv.manifests) {
-        send_file(&p, &header, f, &remote, report)?;
+        send_file(p, &header, f, &remote, report)?;
     }
     // 4. Commits: só se nada antes deu problema (um commit na cópia sem um
     // arquivo de que ele depende seria um snapshot falso).
     if report.problems.is_empty() {
         for f in &inv.commits {
             let before = report.files_sent;
-            send_file(&p, &header, f, &remote, report)?;
+            send_file(p, &header, f, &remote, report)?;
             report.commits_sent += report.files_sent - before;
         }
     }
-    finish_counts(&p, &inv, report)
+    finish_counts(p, &inv, report)
 }
 
 fn finish_counts(
@@ -762,6 +1107,8 @@ pub struct CopyCheck {
     pub snapshots_on_copy: u64,
     /// Verificação completa (abrindo a cópia com a chave), se pedida.
     pub full: Option<VerifyReport>,
+    /// Cópia SFTP na verificação completa: o download feito antes.
+    pub downloaded: Option<DownloadReport>,
 }
 
 impl CopyCheck {
@@ -770,6 +1117,7 @@ impl CopyCheck {
         self.size_mismatch.is_empty()
             && self.corrupt.is_empty()
             && self.full.as_ref().is_none_or(VerifyReport::is_ok)
+            && self.downloaded.as_ref().is_none_or(|d| d.complete)
     }
 }
 
@@ -781,13 +1129,30 @@ pub fn verify_copy(
     destination_id: &str,
     full: Option<&Credentials>,
 ) -> Result<CopyCheck, EngineError> {
+    verify_copy_with(catalog, destination_id, &DestAccess::default(), full, None)
+}
+
+/// Como [`verify_copy`], com a credencial do destino. Cópia SFTP com
+/// verificação completa: é baixada antes para `download_to` (ver
+/// [`download_copy`]), que fica lá.
+pub fn verify_copy_with(
+    catalog: &Catalog,
+    destination_id: &str,
+    access: &DestAccess,
+    full: Option<&Credentials>,
+    download_to: Option<&Path>,
+) -> Result<CopyCheck, EngineError> {
     let (d, repo_path) = load(catalog, destination_id)?;
-    let p = provider(&d)?;
+    if full.is_some() && d.kind == KIND_SFTP && download_to.is_none() {
+        return Err(download_required());
+    }
+    let dest = open_dest(catalog, &d, access)?;
+    let p = dest.p();
     p.check()?;
     let check = {
         let _lock = p.lock(&key(LOCK_FILE)?)?;
-        same_repository(&p, &repo_path)?;
-        if marker_visible(&repo_path, &[PathBuf::from(&d.location)])?.is_some() {
+        same_repository(p, &repo_path)?;
+        if marker_seen_by(&repo_path, p, false)?.is_some() {
             return Err(dest_err(
                 "destination.is_the_repository",
                 "o destino é a própria pasta do repositório (com outro nome de caminho); não há cópia",
@@ -795,7 +1160,7 @@ pub fn verify_copy(
         }
         let header = Repository::probe(&repo_path)?;
         let inv = inventory::inventory(&repo_path)?;
-        let remote = remote_files(&p)?;
+        let remote = remote_files(p)?;
         let mut check = CopyCheck {
             destination_id: d.id.clone(),
             location: d.location.clone(),
@@ -806,6 +1171,7 @@ pub fn verify_copy(
             snapshots_only_on_copy: Vec::new(),
             snapshots_on_copy: 0,
             full: None,
+            downloaded: None,
         };
         let all = inv
             .header
@@ -828,9 +1194,12 @@ pub fn verify_copy(
                     }
                 }
                 Some(&s) if s != f.size => check.size_mismatch.push(f.rel.clone()),
-                // Com a chave, a verificação completa relê e decifra tudo
-                // o que os snapshots usam (e confere mais): não lê duas vezes.
-                Some(_) if full.is_some() => {}
+                // Com a chave, a verificação completa de uma pasta relê e
+                // decifra tudo o que os snapshots usam na própria cópia: não
+                // lê duas vezes. No SFTP quem é decifrada é a pasta baixada
+                // (que pode vir de um download anterior): o servidor é
+                // relido e conferido aqui de qualquer forma.
+                Some(_) if full.is_some() && d.kind != KIND_SFTP => {}
                 Some(_) => {
                     let theirs = p.get(&key(&f.rel)?, f.class.limit())?;
                     let on_copy = RepoFile {
@@ -859,15 +1228,38 @@ pub fn verify_copy(
             foreign_local: Vec::new(),
             problems: Vec::new(),
         };
-        finish_counts(&p, &inv, &mut counts)?;
+        finish_counts(p, &inv, &mut counts)?;
         check.snapshots_on_copy = counts.snapshots_on_copy;
         check.snapshots_only_on_copy = counts.snapshots_only_on_copy;
         check
     };
     let mut check = check;
+    drop(dest);
     if let Some(creds) = full {
-        let repo = open_copy_at(catalog, &d, creds)?;
-        check.full = Some(repo.verify(VerifyLevel::Full)?);
+        let repo = if d.kind == KIND_SFTP {
+            // Baixada antes; uma cópia que não veio inteira não é aberta
+            // (o relatório mostra o que faltou).
+            let dir = download_to.ok_or_else(download_required)?;
+            let dl = download_copy(catalog, &d.id, access, dir)?;
+            check.corrupt.extend(
+                dl.problems
+                    .iter()
+                    .filter(|p| p.code == "destination.copy_corrupt")
+                    .map(|p| p.file.clone()),
+            );
+            let complete = dl.complete;
+            check.downloaded = Some(dl);
+            if complete {
+                Some(open_copy_path(catalog, &d.repository_id, dir, creds)?)
+            } else {
+                None
+            }
+        } else {
+            Some(open_copy_at(catalog, &d, creds)?)
+        };
+        if let Some(repo) = repo {
+            check.full = Some(repo.verify(VerifyLevel::Full)?);
+        }
     }
     let ok = check.is_ok();
     catalog.record_audit(
@@ -885,15 +1277,352 @@ pub fn verify_copy(
     Ok(check)
 }
 
+/// O que um download da cópia fez.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadReport {
+    pub destination_id: String,
+    pub source: String,
+    /// Pasta local que recebeu a cópia.
+    pub target: String,
+    pub files_downloaded: u64,
+    pub bytes_downloaded: u64,
+    /// Já estavam na pasta local (download retomado).
+    pub files_already_there: u64,
+    /// Snapshots com commit na pasta local ao fim.
+    pub snapshots: u64,
+    /// Snapshots da pasta baixada a que falta algum arquivo de que
+    /// dependem (sumiu ou nunca chegou ao servidor). Só se sabe abrindo
+    /// com a senha: preenchido ao restaurar ou conferir a cópia baixada.
+    pub incomplete_snapshots: Vec<String>,
+    pub problems: Vec<SendProblem>,
+    /// Tudo baixado e conferido, commits incluídos.
+    pub complete: bool,
+}
+
+/// Baixa a cópia de um destino para uma pasta local `target_dir` (vazia,
+/// inexistente ou com um download anterior da mesma cópia, que é
+/// retomado). É o envio ao contrário, com as mesmas regras: cada arquivo é
+/// conferido sem chave (estrutura e BLAKE3) antes de ser gravado; gravação
+/// com temporário, flush, releitura e nome final sem sobrescrever; commits
+/// por último e só se nada antes deu problema. Não precisa do repositório
+/// original (serve justamente quando ele se perdeu): a cópia é reconhecida
+/// pelo identificador do repositório registrado no destino.
+///
+/// A pasta baixada é um repositório completo. Aberta como repositório (sem
+/// `--copia`), ela passa a ser o repositório principal no catálogo.
+pub fn download_copy(
+    catalog: &Catalog,
+    destination_id: &str,
+    access: &DestAccess,
+    target_dir: &Path,
+) -> Result<DownloadReport, EngineError> {
+    let (d, repo_path) = load(catalog, destination_id)?;
+    let (abs, text) = absolute_text(target_dir)?;
+    let overlap = |what: &str| {
+        dest_err(
+            "destination.download_overlaps",
+            format!("a pasta do download não pode ser {what}, ficar dentro dele nem contê-lo"),
+        )
+    };
+    let target_cmp = comparable(&abs);
+    let repo_cmp = comparable(&repo_path);
+    if inside(&target_cmp, &repo_cmp) || inside(&repo_cmp, &target_cmp) {
+        return Err(overlap("o repositório original"));
+    }
+    if d.kind == KIND_FOLDER {
+        let copy_cmp = comparable(Path::new(&d.location));
+        if inside(&target_cmp, &copy_cmp) || inside(&copy_cmp, &target_cmp) {
+            return Err(overlap("a própria cópia"));
+        }
+    }
+    let dest = open_dest(catalog, &d, access)?;
+    let p = dest.p();
+    p.check()?;
+    let _lock = p.lock(&key(LOCK_FILE)?)?;
+    let header_bytes = match p.get(&key(HEADER_FILE)?, FileClass::Header.limit()) {
+        Ok(b) => b,
+        Err(StorageError::NotFound(_)) => {
+            return Err(dest_err(
+                "destination.copy_empty",
+                "a cópia ainda não tem nada (nenhum envio terminou o cabeçalho)",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let header = Repository::header_from_bytes(&header_bytes)?;
+    if header.repository_id != d.repository_id {
+        return Err(dest_err(
+            "destination.other_repository",
+            "o destino tem a cópia de OUTRO repositório; nada foi baixado",
+        ));
+    }
+    refuse_downgrade(catalog, &d.location, &header)?;
+    let t = FolderProvider::new(&abs, TEMP_DIR)?;
+    match t.check() {
+        Ok(()) => match t.head(&key(HEADER_FILE)?)? {
+            Some(_) => {
+                if t.get(&key(HEADER_FILE)?, FileClass::Header.limit())? != header_bytes {
+                    return Err(dest_err(
+                        "destination.download_other",
+                        "a pasta local já tem OUTRO repositório; escolha uma pasta vazia",
+                    ));
+                }
+            }
+            None if copy_root_is_empty(&t)? => {}
+            None => {
+                return Err(dest_err(
+                    "destination.not_empty",
+                    "a pasta local não está vazia e não é um download desta cópia; escolha uma pasta vazia",
+                ));
+            }
+        },
+        Err(StorageError::RootMissing) => {
+            t.create_root()?;
+            if t.medium() != Medium::Network
+                && let Err(e) = panda_fs_windows::acl::restrict_to_current_user(&abs)
+            {
+                tracing::info!(error = %e, "permissão restrita não aplicada na pasta do download");
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    t.ensure_dir(&key(TEMP_DIR)?)?;
+    // A pasta local é a própria cópia, ou o repositório, por outro nome?
+    if marker_seen_by(&abs, p, false)?.is_some() {
+        return Err(overlap("a própria cópia"));
+    }
+    if marker_visible(&abs, &[repo_path])?.is_some() {
+        return Err(overlap("o repositório original"));
+    }
+    let mut rep = DownloadReport {
+        destination_id: d.id.clone(),
+        source: d.location.clone(),
+        target: text,
+        files_downloaded: 0,
+        bytes_downloaded: 0,
+        files_already_there: 0,
+        snapshots: 0,
+        incomplete_snapshots: Vec::new(),
+        problems: Vec::new(),
+        complete: false,
+    };
+    t.clean_temp()?;
+    let remote = remote_files(p)?;
+    let local = remote_files(&t)?;
+    let mut keys = Vec::new();
+    let mut data = Vec::new();
+    let mut commits = Vec::new();
+    let mut names: Vec<(&String, &u64)> = remote.iter().collect();
+    names.sort();
+    for (rel, &size) in names {
+        match inventory::classify(rel) {
+            Some(FileClass::Header) => {}
+            Some(FileClass::Commit) => commits.push((rel.as_str(), size, FileClass::Commit)),
+            Some(c @ (FileClass::Object | FileClass::Manifest)) => {
+                data.push((rel.as_str(), size, c));
+            }
+            Some(c) => keys.push((rel.as_str(), size, c)),
+            // Arquivo na raiz que não é do repositório (a reserva): ignorado.
+            None if !rel.contains('/') => {}
+            None => rep.problems.push(SendProblem {
+                code: "destination.copy_foreign",
+                file: rel.clone(),
+                detail: "item fora do padrão do repositório na cópia; não baixado".into(),
+            }),
+        }
+    }
+    match t.put_new(&key(HEADER_FILE)?, &header_bytes)? {
+        PutOutcome::Created => {
+            rep.files_downloaded += 1;
+            rep.bytes_downloaded += header_bytes.len() as u64;
+        }
+        PutOutcome::AlreadyIdentical => rep.files_already_there += 1,
+    }
+    for dir in COPY_DIRS {
+        t.ensure_dir(&key(dir)?)?;
+    }
+    for &(rel, size, class) in keys.iter().chain(&data) {
+        fetch_file(p, &t, &header, (rel, size, class), &local, &mut rep)?;
+    }
+    // Commits por último: um commit sem um arquivo de que ele depende seria
+    // um snapshot falso na pasta baixada.
+    if rep.problems.is_empty() {
+        for &(rel, size, class) in &commits {
+            fetch_file(p, &t, &header, (rel, size, class), &local, &mut rep)?;
+        }
+    }
+    rep.snapshots = t.list(&key("commits")?)?.len() as u64;
+    rep.complete = rep.problems.is_empty();
+    catalog.record_audit(
+        "destination.downloaded",
+        rep.complete,
+        Some(&format!(
+            "{}: {} baixados, {} já existiam, {} problemas, {} snapshots",
+            d.id,
+            rep.files_downloaded,
+            rep.files_already_there,
+            rep.problems.len(),
+            rep.snapshots
+        )),
+    )?;
+    Ok(rep)
+}
+
+/// Baixa um arquivo da cópia, conferido sem chave antes de gravar.
+fn fetch_file(
+    p: &dyn StorageProvider,
+    t: &FolderProvider,
+    header: &RepoHeader,
+    (rel, size, class): (&str, u64, FileClass),
+    local: &HashMap<String, u64>,
+    rep: &mut DownloadReport,
+) -> Result<(), EngineError> {
+    let k = key(rel)?;
+    let problem = |rep: &mut DownloadReport, code: &'static str, detail: String| {
+        rep.problems.push(SendProblem {
+            code,
+            file: rel.to_owned(),
+            detail,
+        });
+    };
+    if !class.is_mutable() {
+        match local.get(rel) {
+            Some(&s) if s == size => {
+                rep.files_already_there += 1;
+                return Ok(());
+            }
+            Some(_) => {
+                problem(
+                    rep,
+                    "destination.conflict",
+                    "já existe na pasta local com outro tamanho; nada foi sobrescrito".into(),
+                );
+                return Ok(());
+            }
+            None => {}
+        }
+    }
+    let bytes = match p.get(&k, class.limit()) {
+        Ok(b) => b,
+        Err(e) if is_fatal(&e) => return Err(e.into()),
+        Err(e) => {
+            problem(rep, e.code(), e.to_string());
+            return Ok(());
+        }
+    };
+    let file = RepoFile {
+        class,
+        rel: rel.to_owned(),
+        path: t.root().join(rel),
+        size: bytes.len() as u64,
+    };
+    if let Err(e) = inventory::check_file(header, &file, &bytes) {
+        problem(
+            rep,
+            "destination.copy_corrupt",
+            format!("arquivo corrompido na cópia, não baixado: {e}"),
+        );
+        return Ok(());
+    }
+    if class.is_mutable() {
+        let current = match t.get(&k, class.limit()) {
+            Ok(b) => Some(b),
+            Err(StorageError::NotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        match current {
+            Some(c) if c == bytes => rep.files_already_there += 1,
+            // Chaves da pasta local diferentes das da cópia (download de
+            // outra cópia, ou senha trocada depois do último download):
+            // nunca substituídas (as locais podem ser as mais novas).
+            Some(_) => problem(
+                rep,
+                "destination.download_keys_differ",
+                "a pasta local tem chaves diferentes das da cópia (veio de outra cópia ou a senha mudou); nada foi substituído: baixe numa pasta vazia".into(),
+            ),
+            None => {
+                t.put_replace(&k, &bytes)?;
+                rep.files_downloaded += 1;
+                rep.bytes_downloaded += bytes.len() as u64;
+            }
+        }
+        return Ok(());
+    }
+    match t.put_new(&k, &bytes) {
+        Ok(PutOutcome::Created) => {
+            rep.files_downloaded += 1;
+            rep.bytes_downloaded += bytes.len() as u64;
+        }
+        Ok(PutOutcome::AlreadyIdentical) => rep.files_already_there += 1,
+        Err(e) if is_fatal(&e) => return Err(e.into()),
+        Err(e) => problem(rep, e.code(), e.to_string()),
+    }
+    Ok(())
+}
+
+fn download_required() -> EngineError {
+    dest_err(
+        "destination.download_required",
+        "a cópia está num servidor SFTP: para abri-la com a senha ela é baixada antes para uma pasta local; informe essa pasta (--baixar-em)",
+    )
+}
+
 /// Abre a cópia (para restaurar ou verificar) **sem** mudar o local do
-/// repositório no catálogo e sem sincronizar o catálogo com ela.
+/// repositório no catálogo e sem sincronizar o catálogo com ela. Só pasta;
+/// para SFTP ver [`open_copy_with`].
 pub fn open_copy(
     catalog: &Catalog,
     destination_id: &str,
     creds: &Credentials,
 ) -> Result<Repository, EngineError> {
+    open_copy_with(catalog, destination_id, &DestAccess::default(), creds, None).map(|(r, _)| r)
+}
+
+/// Como [`open_copy`]. Cópia SFTP: baixada antes para `download_to` (ver
+/// [`download_copy`]) e aberta de lá; o relatório do download volta junto.
+pub fn open_copy_with(
+    catalog: &Catalog,
+    destination_id: &str,
+    access: &DestAccess,
+    creds: &Credentials,
+    download_to: Option<&Path>,
+) -> Result<(Repository, Option<DownloadReport>), EngineError> {
     let (d, _) = load(catalog, destination_id)?;
-    open_copy_at(catalog, &d, creds)
+    match d.kind.as_str() {
+        KIND_SFTP => {
+            let dir = download_to.ok_or_else(download_required)?;
+            let dl = download_copy(catalog, &d.id, access, dir)?;
+            if !dl.complete {
+                return Err(dest_err(
+                    "destination.download_incomplete",
+                    format!(
+                        "a cópia não foi baixada inteira ({} problema(s); primeiro: {}: {}); nada foi aberto",
+                        dl.problems.len(),
+                        dl.problems.first().map_or("", |p| p.file.as_str()),
+                        dl.problems.first().map_or("", |p| p.detail.as_str())
+                    ),
+                ));
+            }
+            let repo = open_copy_path(catalog, &d.repository_id, dir, creds)?;
+            let mut dl = dl;
+            dl.incomplete_snapshots = incomplete_snapshots(&repo)?;
+            Ok((repo, Some(dl)))
+        }
+        _ => Ok((open_copy_at(catalog, &d, creds)?, None)),
+    }
+}
+
+/// Snapshots a que falta algum arquivo (conferência rápida: existência e
+/// tamanho de tudo de que cada um depende).
+fn incomplete_snapshots(repo: &Repository) -> Result<Vec<String>, EngineError> {
+    Ok(repo
+        .verify(VerifyLevel::Quick)?
+        .snapshots
+        .into_iter()
+        .filter(|s| !s.problems.is_empty())
+        .map(|s| s.snapshot_id)
+        .collect())
 }
 
 fn open_copy_at(
@@ -901,17 +1630,28 @@ fn open_copy_at(
     d: &DestinationRecord,
     creds: &Credentials,
 ) -> Result<Repository, EngineError> {
-    let path = Path::new(&d.location);
+    open_copy_path(catalog, &d.repository_id, Path::new(&d.location), creds)
+}
+
+/// Abre uma cópia numa pasta local (destino pasta ou cópia baixada) sem
+/// tocar no catálogo.
+fn open_copy_path(
+    catalog: &Catalog,
+    repository_id: &str,
+    path: &Path,
+    creds: &Credentials,
+) -> Result<Repository, EngineError> {
+    let location = path.to_string_lossy();
     let probe = Repository::probe(path)?;
-    if probe.repository_id != d.repository_id {
+    if probe.repository_id != repository_id {
         return Err(dest_err(
             "destination.other_repository",
             "a pasta do destino tem a cópia de OUTRO repositório (ou outro disco na mesma letra)",
         ));
     }
-    refuse_downgrade(catalog, &d.location, &probe)?;
+    refuse_downgrade(catalog, &location, &probe)?;
     let (repo, recovery) = Repository::open_with(path, creds)?;
-    refuse_downgrade(catalog, &d.location, repo.header())?;
+    refuse_downgrade(catalog, &location, repo.header())?;
     if !recovery.is_empty() {
         tracing::info!(
             temporarios = recovery.temp_files_removed,
@@ -943,7 +1683,13 @@ pub(crate) fn registered_copy_at(
     path: &Path,
     repository_id: &str,
 ) -> Result<Option<DestinationRecord>, EngineError> {
-    let dests = catalog.destinations(Some(repository_id))?;
+    // Só pastas: um destino SFTP não é aberto como pasta local (um servidor
+    // SFTP que sirva uma pasta desta máquina não é detectado aqui).
+    let dests: Vec<DestinationRecord> = catalog
+        .destinations(Some(repository_id))?
+        .into_iter()
+        .filter(|d| d.kind == KIND_FOLDER)
+        .collect();
     if dests.is_empty() {
         return Ok(None);
     }

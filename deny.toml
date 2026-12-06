@@ -35,6 +35,10 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "option-ext" },
     # libzstd (C, Meta): BSD-3-Clause E BSD-2-Clause; ambas permissivas (Fase 7, ADR-017).
     { allow = ["BSD-2-Clause"], crate = "zstd-sys" },
+    # ring (criptografia do cliente SSH, Fase 9b, ADR-020): Apache-2.0 E ISC;
+    # untrusted (dependência do ring): ISC. ISC é permissiva (equivalente à MIT).
+    { allow = ["ISC"], crate = "ring" },
+    { allow = ["ISC"], crate = "untrusted" },
 ]
 
 [licenses.private]

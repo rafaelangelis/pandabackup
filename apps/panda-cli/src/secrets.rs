@@ -6,7 +6,10 @@
 //! linha da entrada padrão (scripts e testes). Os prompts vão para a saída
 //! de erro, para não misturar com a saída JSON.
 
+use panda_catalog::DestinationRecord;
+use panda_engine::destination::{DestAccess, KIND_SFTP};
 use panda_repository::{Credentials, RecoveryKey, Repository, SecretKey};
+use panda_storage::HostKey;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -120,12 +123,21 @@ pub(crate) fn credentials_for(path: &Path) -> Result<Credentials, Err> {
     if !h.is_encrypted() {
         return Ok(Credentials::None);
     }
+    credentials_for_encrypted(&h.repository_id, &path.display().to_string())
+}
+
+/// Credenciais de um repositório cifrado conhecido só pelo identificador
+/// (cópia num servidor, que ainda vai ser baixada).
+pub(crate) fn credentials_for_encrypted(
+    repository_id: &str,
+    label: &str,
+) -> Result<Credentials, Err> {
     if opts().recovery {
         return read_recovery_key().map(Credentials::Recovery);
     }
-    let remembered = remembered_path(&h.repository_id);
+    let remembered = remembered_path(repository_id);
     if remembered.exists() {
-        match panda_keystore::load_repo_key(&remembered, &h.repository_id) {
+        match panda_keystore::load_repo_key(&remembered, repository_id) {
             Ok(k) => {
                 if let Some(key) = SecretKey::from_bytes(k.as_slice()) {
                     return Ok(Credentials::Master(key));
@@ -138,8 +150,97 @@ pub(crate) fn credentials_for(path: &Path) -> Result<Credentials, Err> {
             }
         }
     }
-    let pw = read_secret(&format!("Senha do repositório {}: ", path.display()))?;
+    let pw = read_secret(&format!("Senha do repositório {label}: "))?;
     Ok(Credentials::Password(Zeroizing::new(
         pw.as_bytes().to_vec(),
     )))
+}
+
+/// Arquivo (DPAPI) com a senha do servidor ou a frase da chave SSH de um
+/// destino.
+pub(crate) fn destination_secret_path(destination_id: &str) -> PathBuf {
+    opts()
+        .keys_dir
+        .join(format!("destino-{destination_id}.segredo"))
+}
+
+/// Credencial guardada para o destino (nenhuma para pasta, ou se nada foi
+/// guardado: o motor explica o que falta).
+pub(crate) fn destination_access(d: &DestinationRecord) -> Result<DestAccess, Err> {
+    if d.kind != KIND_SFTP {
+        return Ok(DestAccess::default());
+    }
+    let path = destination_secret_path(&d.id);
+    if !path.exists() {
+        return Ok(DestAccess::default());
+    }
+    let secret = panda_keystore::load_destination_secret(&path, &d.id).map_err(|e| {
+        (
+            "destination.secret_unreadable",
+            format!(
+                "a senha guardada deste destino não pôde ser lida neste computador ({e}); guarde de novo com `destino senha`"
+            ),
+        )
+    })?;
+    Ok(DestAccess {
+        secret: Some(secret),
+    })
+}
+
+/// Guarda (DPAPI, só este usuário neste computador) a credencial do destino.
+pub(crate) fn remember_destination_secret(destination_id: &str, secret: &str) -> Result<(), Err> {
+    panda_keystore::remember_destination_secret(
+        &destination_secret_path(destination_id),
+        destination_id,
+        secret,
+    )
+    .map_err(|e| {
+        (
+            "destination.secret_not_saved",
+            format!("a senha do destino não pôde ser guardada neste computador ({e})"),
+        )
+    })
+}
+
+/// Com `--senha-stdin` não há como perguntar "sim": a impressão digital
+/// tem de vir em `--impressao`.
+pub(crate) fn require_fingerprint_with_stdin(given: Option<&str>) -> Result<(), Err> {
+    if uses_stdin() && given.is_none() {
+        return Err((
+            "cli.fingerprint_required",
+            "com --senha-stdin, informe a impressão digital da chave do servidor em --impressao SHA256:... (confira com o administrador do servidor)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// O usuário confirma a chave do servidor? Com `--impressao`, ela tem de
+/// ser igual; sem, a impressão é mostrada e só "sim" confirma.
+pub(crate) fn confirm_host_key(hk: &HostKey, given: Option<&str>, intro: &str) -> bool {
+    if let Some(g) = given {
+        if hk.matches(g) {
+            return true;
+        }
+        eprintln!(
+            "A impressão digital informada NÃO confere. O servidor apresentou: {} {}",
+            hk.algorithm, hk.fingerprint
+        );
+        return false;
+    }
+    if uses_stdin() {
+        return false;
+    }
+    eprintln!("{intro}");
+    eprintln!("  {} {}", hk.algorithm, hk.fingerprint);
+    eprintln!(
+        "Confira com o administrador do servidor (no servidor: ssh-keygen -lf <arquivo da chave do servidor>)."
+    );
+    eprint!("Digite sim para confiar nesta chave: ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(n) if n > 0 => line.trim().eq_ignore_ascii_case("sim"),
+        _ => false,
+    }
 }

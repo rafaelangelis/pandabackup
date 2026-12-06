@@ -50,11 +50,18 @@ jobs:
       - name: Clippy (avisos são erros)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
+      - name: Servidor SFTP de teste (OpenSSH do Windows, só 127.0.0.1)
+        # Fase 9b: os testes de destino SFTP rodam contra um servidor de
+        # verdade e são obrigatórios aqui (PANDA_REQUIRE_SFTP_TESTS).
+        shell: powershell
+        run: scripts/sftp-teste/windows-ci.ps1 -Out "$env:RUNNER_TEMP\panda-sftp"
+
       - name: Testes Rust
         # O runner do GitHub roda como administrador: os testes de cópia de
         # sombra (VSS, Fase 8) rodam de verdade e falham se não puderem.
         env:
           PANDA_REQUIRE_ADMIN_TESTS: "1"
+          PANDA_REQUIRE_SFTP_TESTS: "1"
         run: cargo test --workspace --locked
 
       - name: Tipos TypeScript gerados estão atualizados

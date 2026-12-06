@@ -86,7 +86,10 @@ pela mesma suíte de conformidade. **Divisão aprovada (ADR-019):**
 **9** = pasta (disco local, removível, SMB/NAS): o destino é uma cópia
 do repositório, enviada depois do backup; **9b** = SFTP; **9c** = S3
 compatível. Cada parte com aprovação própria. Envio automático depois do
-backup fica para a fase do agente.
+backup fica para a fase do agente. **9 aprovada** (2026-12-05).
+**9b (SFTP) aprovada** (2026-12-06, ADR-020): cadastro com
+confirmação da chave do servidor, senha ou chave SSH (segredo com DPAPI),
+envio retomável, conferência e restauração baixando a cópia.
 
 ## Fase 10 --- Retenção e coleta de lixo
 

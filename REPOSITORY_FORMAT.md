@@ -935,3 +935,66 @@ original e as cópias normalmente. O catálogo vai para o esquema v7 (ver
 `DATABASE.md` §8.11); o binário anterior recusa o catálogo v7 e o
 procedimento de §8.4 do `DATABASE.md` se aplica (a cópia prévia
 `catalog-v6-pre-v7-….db` é feita automaticamente).
+
+### 13.6 Cópia num servidor SFTP (Fase 9b)
+
+O conteúdo da cópia é o mesmo de §13.1, byte a byte; o que muda é a
+reserva. No Windows o `repo.lock` é travado pelo handle aberto; no SFTP
+não há lock que o servidor libere quando o cliente some. Por isso, na
+cópia SFTP, `repo.lock` é uma **reserva com prazo**, texto UTF-8:
+
+```
+PANDA BACKUP reserva v1
+<uuid da reserva>
+<nome do computador>
+<MachineGuid do Windows>
+<pid do processo>
+```
+
+- Criada com exclusividade (`CREATE|EXCL`): quem não consegue criar está
+  `destination.busy`.
+- Renovada a cada 30 s mudando só a **data de modificação** (para a
+  hora do servidor, `SETSTAT`); o conteúdo nunca é reescrito, então a
+  reserva nunca fica vazia nem pela metade. O dono confere a cada
+  renovação, e de novo logo antes de substituir uma fatia de chave, que o
+  conteúdo ainda é o seu. Se não for (outro assumiu), nada mais é
+  publicado por ele.
+- Abandonada: sem renovação há mais de 10 min pela **hora do servidor**
+  (mtime de um arquivo de prova gravado na hora) — ou, se o computador
+  da reserva é este (mesmo nome **e** mesmo `MachineGuid`), quando o
+  processo dono já terminou (ou é este processo e ela já foi liberada,
+  como depois de uma queda). A reserva abandonada é renomeada para `tmp/`
+  (apagada pela limpeza) e criada de novo; se o que foi renomeado já não
+  era a reserva lida (outro assumiu no meio), ela é devolvida.
+- Liberada no fim (apagada se ainda for a mesma).
+
+**Marca do destino** (`tmp/<id do destino>.panda-destino`), gravada no
+cadastro, texto UTF-8:
+
+```
+PANDA BACKUP destino v1
+<id do destino no catálogo>
+<id do repositório>
+```
+
+Serve para reconhecer a mesma pasta do servidor cadastrada de novo por
+outro nome (outro nome do servidor, link que o `realpath` do servidor
+não resolve, como no OpenSSH do Windows): no cadastro, uma marca de um
+destino que existe neste catálogo = `destination.already_registered`.
+Fica em `tmp/`: envio, conferência e download a ignoram (não é arquivo
+da cópia), a limpeza só apaga `*.panda-envio.tmp`, e ela não impede a
+pasta de ser considerada vazia. Se não puder ser gravada, o cadastro é
+desfeito. Apagá-la só tira essa proteção.
+
+Uma cópia feita por pasta e depois levada para o servidor (ou o
+contrário) continua válida: a reserva não guarda nada do repositório, e
+`repo.lock` é ignorado no envio e no download. O cabeçalho, as chaves e
+os dados não mudam. Uma reserva no formato de 4 linhas (versão de
+desenvolvimento anterior a esta correção) nunca é tomada pelo atalho
+"processo morto": vence pelo prazo.
+
+**Rollback**: o binário da Fase 9 não conhece destino SFTP (catálogo v8
+recusado; ver DATABASE §8.12). A cópia no servidor, baixada por qualquer
+programa SFTP para uma pasta, abre com o binário da Fase 9 como
+repositório: o lock do Windows só mantém o `repo.lock` aberto (sem
+truncar) e ignora o texto da reserva.
