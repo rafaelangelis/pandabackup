@@ -13,6 +13,7 @@ mod dest_cmds;
 mod history_cmds;
 mod monitor_cmds;
 mod repo_cmds;
+mod retention_cmds;
 mod secrets;
 
 use clap::{Parser, Subcommand};

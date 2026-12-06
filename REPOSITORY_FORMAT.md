@@ -183,8 +183,8 @@ com `MOVEFILE_WRITE_THROUGH` e **sem** substituir → releitura e conferência.
 
 - Journal com commit válido → concluído (journal removido).
 - Journal sem commit → abandonado (journal removido); objetos e manifest
-  que ele chegou a publicar ficam **órfãos e nunca são apagados** (a coleta
-  é da Fase 10); `repo verify` os conta.
+  que ele chegou a publicar ficam **órfãos**; `repo verify` os conta e só
+  a coleta de lixo (`repo gc`, §14) os apaga.
 - Journal com commit ilegível → mantido; `repo verify` acusa.
 - Arquivos em `tmp\` são de gravações não publicadas e são removidos
   (contados no relatório e na auditoria).
@@ -827,12 +827,16 @@ formatos 1 e 2 (sem criptografia) são recusados em pasta de rede
 
 O inventário (`panda-repository::inventory`) lista os registros de commit
 **antes** de objetos e manifests. Como um commit só é publicado no
-original depois de tudo de que depende, e nada é apagado do repositório
-antes da Fase 10, todo commit listado tem as dependências na listagem
-feita depois dele — dá para enviar com um backup rodando ao mesmo tempo,
-sem lock no original. Commits publicados depois da listagem ficam para o
-próximo envio (teste
+original depois de tudo de que depende, todo commit listado tem as
+dependências na listagem feita depois dele — dá para enviar com um
+backup rodando ao mesmo tempo, sem lock no original. Commits publicados
+depois da listagem ficam para o próximo envio (teste
 `a_backup_during_the_listing_never_leaves_a_commit_without_its_data`).
+Uma coleta de lixo (Fase 10) entre as duas listagens apaga o commit
+**antes** dos dados dele: o envio não consegue lê-lo
+(`destination.local_unreadable`) e ele não vai para a cópia; os dados
+apagados também não. A cópia nunca recebe commit sem os dados (teste
+`a_send_during_a_collection_never_leaves_a_commit_without_its_pieces_in_the_copy`).
 
 Itens fora do padrão do repositório **dentro** de `objects\`,
 `manifests\` ou `commits\` não são enviados e **retêm os commits**
@@ -1061,3 +1065,124 @@ pelo lock do Windows).
 **Rollback**: o binário da Fase 9b recusa o catálogo v9 (DATABASE §8.13);
 a cópia no bucket continua íntegra e pode ser baixada por qualquer
 programa S3.
+
+
+## 14. Coleta de lixo (Fase 10)
+
+**O formato não muda**: nenhum arquivo, pasta ou campo novo. A marca de
+remoção e o prazo ficam só no catálogo (DATABASE §8.14, ADR-022). Para
+o repositório, um snapshot existe enquanto o registro de commit dele
+existe (§10); a coleta é o único código que apaga arquivos publicados.
+
+### 14.1 Protocolo (`Repository::collect_garbage`, sob o lock)
+
+1. **Conferências — nada é apagado se uma falhar** (`repo.gc_blocked`):
+   nome inesperado em `commits\`; operação interrompida sem resolução
+   em `journal\`; qualquer snapshot que **fica** não pôde ser lido por
+   inteiro (commit ou manifest ilegível: não se sabe o que ele usa).
+   Identificadores pedidos fora da forma canônica: recusados antes de
+   tudo (`repo.invalid_snapshot_id`).
+2. **Referências**: objetos e manifests de todos os snapshots que ficam
+   (conferência rápida de cada um: registros com hash correto, objetos
+   presentes com o tamanho certo).
+3. **Commits que saem**: apagados um a um (já ausente = contado como
+   `already_absent`).
+4. **Reconferência**: a lista de commits tem de ser exatamente a dos que
+   ficam; se mudou (alguém publicou apesar do lock), para antes de apagar
+   qualquer dado.
+5. **Objetos** em `objects\` fora das referências e **manifests** fora
+   das referências: apagados. Nome fora do padrão nunca é apagado
+   (listado como inesperado).
+6. Motor: o catálogo conclui a remoção (`finish_removals`) e refaz a
+   história de versões e o índice de pedaços.
+
+Commit sempre **antes** dos dados: em nenhum momento existe um commit
+cujos dados foram apagados. Erro depois de começar a apagar (passos 3–5)
+vira `repo.gc_interrupted`, com a lista dos snapshots que já saíram e a
+causa — nunca "nada foi apagado"; o motor registra no catálogo, na hora,
+os que saíram. A prévia (`gc_simulate_forgetting`) faz as
+mesmas conferências e o mesmo cálculo sem apagar (teste: prevê
+exatamente os arquivos e bytes apagados).
+
+### 14.2 Quedas
+
+- Queda depois de apagar parte dos commits ou dos dados: os snapshots
+  que ficam estão inteiros (as referências deles nunca foram tocadas); o
+  que sobrou é dado sem dono, apagado na coleta seguinte. Teste com o
+  processo morto (código 86) em cada ponto de exclusão e falha injetada
+  em cada exclusão, nos três formatos: reabrir, verificação completa OK,
+  restauração idêntica, coleta seguinte termina.
+- Queda entre o repositório e o catálogo: ao abrir, a sincronização vê
+  um snapshot com marca **vencida** e sem commit e conclui a remoção
+  (auditoria `repository.gc_finished_on_open`). Sem marca, ou com a
+  marca ainda no prazo (a coleta respeita o prazo, então não foi ela),
+  ele vira `degraded`: um sumiço por defeito nunca passa por remoção.
+
+### 14.3 Concorrência
+
+- **Backup** e coleta: exclusivos pelo lock do repositório (o segundo
+  recebe `repo.busy`). Teste com 10 backups e coletas em laço em
+  paralelo: nenhum pedaço de snapshot que fica perdido, todos
+  restaurados idênticos.
+- **Monitor**: com o repositório ocupado, só adia o ciclo (sem erro) e
+  copia a alteração depois.
+- **Envio para cópia** (sem lock, §13.1): commits listados antes dos
+  dados; uma coleta entre as listagens apaga o commit antes dos dados,
+  e o envio não consegue lê-lo (`destination.local_unreadable`): a cópia
+  nunca recebe commit sem dados, e o envio seguinte é limpo.
+
+### 14.4 Cópias
+
+A coleta não toca nas cópias (decisão 5 da Fase 10): o que saiu daqui
+continua nelas e restaurável de lá. `destino enviar` e `destino
+verificar` contam esses snapshots à parte de "só na cópia" (R70).
+
+Uma cópia de pasta aberta por outro caminho (ex.: o disco da cópia
+montado em outra letra) não é reconhecida como cópia e passa a ser o
+local registrado (comportamento de repositório movido, R65). Para a
+coleta não podá-la, ela não roda quando a abertura mudou o local
+registrado **e** o local anterior ainda tem o mesmo repositório
+(`retention.repository_in_two_places`, nada apagado). Se o local
+anterior não está acessível nesse momento, não há como saber (R75).
+
+### 14.5 Medições (2026-12-06, código final da fase)
+
+Build release, NTFS no disco D:, arquivos aleatórios (não comprimem),
+medição pelo motor (`measure_collection`, teste manual): 64 arquivos de
+8 MiB (512 MiB), mais 4 backups trocando 8 arquivos cada; regra "manter
+2 últimos" marca 3 snapshots; coleta "depois do prazo".
+
+| Operação | Formato 2 | Formato 3 |
+|---|---|---|
+| 1º backup, 512 MiB | 4,1 s | 5,7 s |
+| Prévia (regras + cálculo completo do que sai) | 73 ms | 87 ms |
+| Coleta: 3 snapshots, 192 MiB liberados (181 / 168 objetos, 3 manifests), incluindo reavaliar as proteções e refazer história e índice | 150 ms | 158 ms |
+| Verificação completa depois (sem órfãos) | 1,7 s | 3,1 s |
+
+Bytes previstos pela prévia = bytes apagados nos dois formatos. A
+coleta lê commits e manifests (não o conteúdo dos objetos); o custo
+cresce com o número de snapshots e de objetos, não com o tamanho deles.
+
+### 14.6 Rollback (conferido em 2026-12-06)
+
+Repositório formato 3 e catálogo criados pelo binário da Fase 9c
+(`main`, 3f9a35f, compilado num worktree separado), 3 snapshots; a
+versão atual migrou o catálogo para v10 (cópia
+`catalog-v9-pre-v10-….db`), fez um 4º snapshot, e a coleta real removeu
+o 1º. Depois, com o binário da 9c:
+
+- **Catálogo v10**: recusado (`catalog.newer_than_app`, código de saída
+  1); SHA-256 de todos os arquivos do catálogo e do repositório iguais
+  antes e depois.
+- **Catálogo novo** (outra pasta de dados): lista os 3 snapshots,
+  `repo verify --full` → `Resultado: OK`, restauração idêntica (`diff
+  -r`). O formato não mudou, então a 9c lê o repositório depois da
+  coleta.
+- **Cópia `catalog-v9-pre-v10`** no lugar do catálogo: o snapshot
+  removido aparece como **DEGRADADO** ("sem registro de commit": a 9c
+  não conhece as marcas, R71) e o 4º como descoberto; verificação
+  completa OK; restauração dos que ficaram idêntica.
+- De volta à versão atual com o catálogo v10: verificação completa OK,
+  3 snapshots, restauração idêntica.
+- Senha de teste procurada em todos os arquivos de dados das três pastas:
+  nenhuma ocorrência.

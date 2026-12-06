@@ -42,7 +42,7 @@ fn init_status_verify_roundtrip() {
     assert!(o.status.success(), "{}", stderr(&o));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["report"]["created"], true);
-    assert_eq!(v["report"]["schemaVersion"], 9);
+    assert_eq!(v["report"]["schemaVersion"], 10);
     let id = v["info"]["catalogId"].as_str().unwrap().to_owned();
 
     let o = cli(base.path(), &["--json", "catalog", "init"]);
@@ -54,7 +54,7 @@ fn init_status_verify_roundtrip() {
     let o = cli(base.path(), &["--json", "catalog", "status"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["state"], "upToDate");
-    assert_eq!(v["schemaVersion"], 9);
+    assert_eq!(v["schemaVersion"], 10);
 
     let o = cli(base.path(), &["catalog", "verify"]);
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
@@ -891,7 +891,8 @@ fn format_2_measures_reuse_simulated_gc_and_missing_key() {
         "{out}"
     );
 
-    // Coleta simulada: nada sem uso, nada apagado; sem --simular é recusada.
+    // Coleta simulada: nada sem uso, nada apagado. A coleta real (Fase 10),
+    // sem marcas nem sobras, também não apaga nada.
     let before = tree_bytes(&repo);
     let o = cli(base.path(), &["repo", "gc", repo_s, "--simular"]);
     assert!(o.status.success(), "{}", stderr(&o));
@@ -902,8 +903,14 @@ fn format_2_measures_reuse_simulated_gc_and_missing_key() {
     ));
     assert_eq!(plan["orphanObjects"].as_array().unwrap().len(), 0);
     assert!(plan["blocked"].as_array().unwrap().is_empty());
+    assert!(plan["due"].as_array().unwrap().is_empty());
     let o = cli(base.path(), &["repo", "gc", repo_s]);
-    assert!(!o.status.success());
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("0 snapshot(s) removido(s)"),
+        "{}",
+        stdout(&o)
+    );
     assert_eq!(
         tree_bytes(&repo)
             .into_iter()

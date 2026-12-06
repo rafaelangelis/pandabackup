@@ -987,6 +987,111 @@ prazo (computador suspenso, rede fora): o dono para de publicar.
 
 **Testes.** Ver TESTING.md (Fase 9c).
 
+## ADR-022 --- Retenção e coleta de lixo (Fase 10, aceito)
+
+**Contexto.** Até a Fase 9c nada era apagado do repositório: snapshots
+só se acumulavam e objetos de backups interrompidos ficavam órfãos para
+sempre. A Fase 10 precisa remover snapshots antigos e liberar espaço
+**sem nunca** apagar um pedaço que um snapshot restante usa (CLAUDE.md:
+a deduplicação não pode permitir que a coleta remova blocos ainda
+referenciados), inclusive com backup, monitor ou envio para cópia
+rodando, e com queda do processo no meio.
+
+**Opções.** (a) Marca de remoção gravada no repositório (arquivo
+`forget\<id>`, formato novo) — sobrevive à perda do catálogo, mas muda o
+formato (versão nova, rollback mais difícil, compatibilidade das
+cópias); (b) marca só no catálogo, repositório inalterado — o formato
+não muda e a versão anterior continua lendo tudo; perder o catálogo só
+perde marcas (nada é removido: lado seguro). (c) Remover na hora, sem
+prazo — simples, mas um engano não tem volta.
+
+**Escolha** (plano aprovado pelo usuário em 2026-12-06, 7 decisões):
+1. Marca **só no catálogo** (`snapshot_removals`, migração 0010); o
+   formato do repositório não muda (nenhum arquivo novo, nenhum campo).
+2. Período de segurança: padrão 7 dias, configurável, mínimo 1 dia,
+   **sem atalho** (nem para testes da CLI: o teste cria a marca "no
+   passado" pelo motor). Até o prazo, a marca pode ser desfeita e o
+   snapshot continua íntegro e restaurável.
+3. As regras nunca marcam o mais recente de cada pasta de origem; a
+   marca manual dele exige `--incluir-mais-recente`.
+4. Snapshots `degraded` (e com data ilegível) nunca são marcados por
+   regra.
+5. Cópias (pasta, SFTP, S3) **não são podadas**; o envio e a conferência
+   avisam quantos snapshots removidos aqui continuam lá (R70).
+6. Só CLI nesta fase (`repo retencao definir/mostrar/previa/aplicar`,
+   `repo esquecer [--desfazer]`, `repo gc [--simular]`); automação na
+   fase do agente, interface na Fase 12.
+7. Nenhuma dependência nova (`time`, já no workspace, passa a ser usada
+   pelo motor e pela CLI).
+
+**Regras** (estilo restic): por pasta de origem, do mais novo para o
+mais antigo; `últimos N`; `diários/semanais/mensais/anuais N` = o mais
+recente de cada um dos N últimos dias/semanas ISO/meses/anos **com
+backup**, no fuso atual do Windows; `dentro de N dias` = feitos a partir
+de agora − N dias. Fica se qualquer regra mantém.
+
+**Protocolo da coleta** (REPOSITORY_FORMAT §14), sob o lock:
+1. Confere tudo antes de apagar qualquer coisa: nomes de commit
+   estranhos, operação interrompida sem resolução ou snapshot restante
+   ilegível = `repo.gc_blocked`, **nada** apagado.
+2. Referências = todos os objetos e manifests dos snapshots que **ficam**
+   (lidos e conferidos).
+3. Apaga os registros de commit dos que saem (um a um).
+4. Relista os commits: têm de ser exatamente os que ficam; senão para.
+5. Apaga objetos e manifests fora das referências (só nomes no padrão).
+6. Catálogo: `finish_removals` e reconstrução da história e do índice.
+
+Commit primeiro: uma queda depois do passo 3 deixa só dados sem dono
+(nunca um commit sem dados); a coleta seguinte termina. Queda entre o
+repositório e o catálogo: a sincronização ao abrir vê "commit ausente
+com marca" e conclui a remoção (sem a marca, continuaria `degraded`).
+
+**Consequências.**
+- Concorrência: backup e coleta são exclusivos pelo lock do repositório;
+  o monitor que encontra o repositório ocupado só adia o ciclo; o envio
+  para cópia (sem lock) não envia commit que sumiu (não consegue lê-lo).
+- Depois de remover, a história de versões e o índice de pedaços do
+  repositório são refeitos por inteiro (a história guarda diferenças
+  entre snapshots seguidos; R73). Se a reconstrução falhar, a coleta
+  continua feita e a abertura seguinte refaz.
+- Rollback: o binário da 9c recusa o catálogo v10; o repositório
+  continua legível por ele (formato igual); com o catálogo pré-v10, os
+  removidos aparecem como sem commit (R71, REPOSITORY_FORMAT §14.6).
+
+- Revisão independente (2026-12-06, revisor sem o contexto da
+  implementação, lendo o commit): o núcleo da coleta foi considerado
+  correto (nenhum caminho apaga dado de snapshot que fica). Achados
+  corrigidos, cada um com teste e mutação (TESTING.md): **alto** —
+  desfazer a marca só no catálogo podia dizer "fica" para um snapshot já
+  apagado ou correr junto com a coleta (agora abre o repositório, com o
+  lock, e recusa se ele sumiu; filtra pelo repositório); **médios** —
+  data no futuro roubava a proteção do mais recente (`FutureDate`); a
+  última cópia íntegra podia sair quando o mais recente estava
+  danificado, inclusive por marca antiga (`NewestIntact`, reavaliado na
+  coleta, marcas retidas); a sincronização concluía remoção de marcado
+  sumido antes do prazo (agora `degraded`); erro depois de apagar dizia
+  "nada foi apagado" e perdia o que saiu (`repo.gc_interrupted`); uma
+  cópia aberta por outro caminho podia ser podada (coleta recusada se o
+  repositório existe nos dois lugares; resto em R75). **Baixos** —
+  auditoria com erro ignorado na CLI; prévia e coleta listando nomes
+  estranhos diferente; pasta com nome de objeto travava a coleta; fuso
+  sem o horário de verão histórico (agora fuso dinâmico do Windows);
+  data de recurso "1970" num prazo (agora erro). Ficaram documentados:
+  `now` é parâmetro do motor (a CLI e o futuro agente passam o relógio
+  real); linhas unidas pelo rótulo quando faltam identidade e caminho
+  (Fase 5); relógio atrasado (R72).
+
+- Aprovado pelo usuário em 2026-12-06, junto com as decisões do
+  relatório final: `--desfazer` pede a senha (abre o repositório);
+  proteções do último íntegro, de datas no futuro (tolerância de 10
+  minutos) e marcas retidas na coleta; `repo gc` sem `--simular` apaga
+  (JSON do `--simular` compatível, com campos novos); R75 fica com a
+  proteção parcial (opção A: coleta recusada quando o local antigo ainda
+  tem o mesmo repositório); horário de verão de cada ano também na
+  exibição das datas.
+
+**Testes.** Ver TESTING.md (Fase 10).
+
 ## ADRs pendentes
 
 -   Limites de concorrência.

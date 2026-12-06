@@ -744,6 +744,12 @@ fn print_send(r: &SendReport) {
             r.snapshots_only_on_copy.len()
         );
     }
+    if !r.snapshots_removed_here.is_empty() {
+        println!(
+            "{} snapshot(s) removido(s) daqui pela retenção continuam na cópia (as cópias não são podadas).",
+            r.snapshots_removed_here.len()
+        );
+    }
     if !r.foreign_local.is_empty() {
         println!(
             "Aviso: {} item(ns) estranho(s) no repositório não foram enviados: {}",
@@ -878,6 +884,12 @@ fn print_check(c: &CopyCheck) {
         println!(
             "Aviso: {} snapshot(s) existem só na cópia.",
             c.snapshots_only_on_copy.len()
+        );
+    }
+    if !c.snapshots_removed_here.is_empty() {
+        println!(
+            "{} snapshot(s) removido(s) daqui pela retenção continuam na cópia.",
+            c.snapshots_removed_here.len()
         );
     }
     match &c.full {

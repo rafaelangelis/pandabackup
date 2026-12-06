@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 9;
-const NEXT: u32 = 10;
+const LATEST: u32 = 10;
+const NEXT: u32 = 11;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -508,6 +508,10 @@ fn published_migration_checksums_are_frozen() {
         (
             9,
             "cf9d1cea8023f12d8cd7bbbeea1f8170e648ef3e97b3190ce6b403cbaa21744f",
+        ),
+        (
+            10,
+            "4ed539fa89c17bc32a6b829a2758dec32a450002db6103184a6bba3fe025e02a",
         ),
     ];
     for (version, expected) in frozen {
@@ -1307,13 +1311,13 @@ fn v7_catalog_migrates_to_the_latest_keeping_destinations() {
         })
         .unwrap();
     drop(cat);
-    // Um catálogo v7 vai direto para a versão atual (0008 e 0009).
+    // Um catálogo v7 vai direto para a versão atual (0008 a 0010).
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![8, 9]);
+    assert_eq!(rep.migrations_applied, vec![8, 9, 10]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v7-pre-v9-")
+            .starts_with("catalog-v7-pre-v10-")
     );
     assert_eq!(
         cat.destination(&d.id).unwrap().unwrap().location,
@@ -1466,7 +1470,7 @@ fn s3_destinations_keep_connection_data_without_secrets() {
 }
 
 #[test]
-fn v8_catalog_migrates_to_v9_keeping_sftp_destinations() {
+fn v8_catalog_migrates_to_the_latest_keeping_sftp_destinations() {
     let (_d, paths) = fresh();
     let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..8]).unwrap();
     cat.upsert_repository(REPO, "x", 3, "t").unwrap();
@@ -1483,13 +1487,263 @@ fn v8_catalog_migrates_to_v9_keeping_sftp_destinations() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![9]);
+    assert_eq!(rep.migrations_applied, vec![9, 10]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v8-pre-v9-")
+            .starts_with("catalog-v8-pre-v10-")
     );
     assert_eq!(cat.sftp_details(&d.id).unwrap().unwrap().auth, "password");
     assert_eq!(cat.s3_details(&d.id).unwrap(), None);
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+// ------------------------------------------------------------ retenção (0010)
+
+fn retention_scene() -> (tempfile::TempDir, Catalog) {
+    let (d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    (d, cat)
+}
+
+const S1: &str = "11111111-1111-4111-8111-000000000101";
+const S2: &str = "11111111-1111-4111-8111-000000000102";
+const S3: &str = "11111111-1111-4111-8111-000000000103";
+const T0: &str = "2026-12-01T00:00:00.000000Z";
+const T7: &str = "2026-12-08T00:00:00.000000Z";
+
+fn mark<'a>(id: &'a str, reason: RemovalReason) -> NewRemoval<'a> {
+    NewRemoval {
+        snapshot_id: id,
+        reason,
+        marked_at: T0,
+        eligible_at: T7,
+    }
+}
+
+#[test]
+fn retention_policies_roundtrip_and_respect_the_limits() {
+    let (_d, cat) = retention_scene();
+    assert_eq!(cat.retention_policy(REPO).unwrap(), None);
+    let p = RetentionPolicy {
+        keep_last: Some(3),
+        keep_daily: Some(7),
+        keep_monthly: Some(12),
+        ..RetentionPolicy::default()
+    };
+    assert!(p.has_rules() && !RetentionPolicy::default().has_rules());
+    cat.set_retention_policy(REPO, &p).unwrap();
+    assert_eq!(cat.retention_policy(REPO).unwrap(), Some(p));
+    let q = RetentionPolicy {
+        keep_within_days: Some(30),
+        safety_days: 14,
+        ..RetentionPolicy::default()
+    };
+    cat.set_retention_policy(REPO, &q).unwrap();
+    assert_eq!(cat.retention_policy(REPO).unwrap(), Some(q));
+    // Fora dos limites do esquema: erro e nada muda.
+    for bad in [
+        RetentionPolicy {
+            safety_days: 0,
+            ..q
+        },
+        RetentionPolicy {
+            keep_last: Some(0),
+            ..q
+        },
+        RetentionPolicy {
+            safety_days: 3651,
+            ..q
+        },
+    ] {
+        assert!(cat.set_retention_policy(REPO, &bad).is_err());
+    }
+    assert_eq!(cat.retention_policy(REPO).unwrap(), Some(q));
+}
+
+#[test]
+fn marks_keep_the_first_deadline_and_can_be_undone_until_removal() {
+    let (_d, cat) = retention_scene();
+    cat.put_snapshots(&[
+        committed_at(S1, "2026-11-01T10:00:00.000000Z"),
+        committed_at(S2, "2026-11-02T10:00:00.000000Z"),
+    ])
+    .unwrap();
+    // Desconhecido: erro e nada marcado (nem os outros do lote).
+    let ghost = "11111111-1111-4111-8111-000000000999";
+    assert!(
+        cat.mark_for_removal(
+            REPO,
+            &[
+                mark(S1, RemovalReason::Manual),
+                mark(ghost, RemovalReason::Manual)
+            ]
+        )
+        .is_err()
+    );
+    assert!(cat.pending_removals(REPO).unwrap().is_empty());
+    // De outro repositório: também recusado.
+    assert!(
+        cat.mark_for_removal(
+            "22222222-2222-4222-8222-222222222222",
+            &[mark(S1, RemovalReason::Manual)]
+        )
+        .is_err()
+    );
+
+    assert_eq!(
+        cat.mark_for_removal(REPO, &[mark(S1, RemovalReason::Policy)])
+            .unwrap(),
+        1
+    );
+    // Marcar de novo não reinicia nem encurta o prazo.
+    let later = NewRemoval {
+        snapshot_id: S1,
+        reason: RemovalReason::Manual,
+        marked_at: "2026-12-05T00:00:00.000000Z",
+        eligible_at: "2026-12-06T00:00:00.000000Z",
+    };
+    assert_eq!(cat.mark_for_removal(REPO, &[later]).unwrap(), 0);
+    let pending = cat.pending_removals(REPO).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].eligible_at, T7);
+    assert_eq!(pending[0].reason, RemovalReason::Policy);
+    assert_eq!(
+        pending[0].committed_at.as_deref(),
+        Some("2026-11-01T10:00:00.000000Z")
+    );
+    // Desfazer.
+    // De outro repositório: não desfaz.
+    assert!(!cat.unmark_removal("outro-repositorio", S1).unwrap());
+    assert!(cat.unmark_removal(REPO, S1).unwrap());
+    assert!(!cat.unmark_removal(REPO, S1).unwrap());
+    assert!(cat.pending_removals(REPO).unwrap().is_empty());
+    // Depois de removido, não há o que desfazer.
+    cat.mark_for_removal(REPO, &[mark(S2, RemovalReason::Manual)])
+        .unwrap();
+    cat.finish_removals(REPO, &[S2.to_owned()], T7).unwrap();
+    assert!(!cat.unmark_removal(REPO, S2).unwrap());
+    let all = cat.removals(REPO).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].removed_at.as_deref(), Some(T7));
+}
+
+#[test]
+fn finishing_a_removal_takes_the_snapshot_and_its_indexes_out_of_the_catalog() {
+    let (_d, cat) = retention_scene();
+    cat.put_snapshots(&[
+        committed_at(S1, "2026-11-01T10:00:00.000000Z"),
+        committed_at(S2, "2026-11-02T10:00:00.000000Z"),
+        committed_at(S3, "2026-11-03T10:00:00.000000Z"),
+    ])
+    .unwrap();
+    let line = "id:linha";
+    for (id, prev) in [(S1, None), (S2, Some(S1)), (S3, Some(S2))] {
+        cat.record_snapshot_history(
+            &HistoryRecord {
+                snapshot_id: id,
+                line,
+                previous: prev,
+                source_identity: None,
+                source_label: Some("Documentos"),
+            },
+            &[change("a.txt", ChangeKind::Modified)],
+        )
+        .unwrap();
+        cat.record_snapshot_chunks(REPO, id, &[("c".repeat(64), 10)])
+            .unwrap();
+        cat.record_snapshot_metrics(
+            id,
+            &SnapshotMetrics {
+                bytes_read: 1,
+                new_objects: 1,
+                new_object_bytes: 1,
+                reused_objects: 0,
+                reused_object_bytes: 0,
+                carried_entries: 0,
+                duration_ms: 1,
+            },
+        )
+        .unwrap();
+    }
+    let folder = folder_for(&cat, r"C:\Users\Ana\Documentos");
+    cat.finish_monitor_cycle(&folder, Some(S2), None).unwrap();
+
+    // Sem marca: recusado e nada muda.
+    assert!(cat.finish_removals(REPO, &[S2.to_owned()], T7).is_err());
+    assert!(cat.snapshot(S2).unwrap().is_some());
+
+    cat.mark_for_removal(REPO, &[mark(S2, RemovalReason::Policy)])
+        .unwrap();
+    cat.finish_removals(REPO, &[S2.to_owned()], T7).unwrap();
+    assert!(cat.snapshot(S2).unwrap().is_none());
+    assert!(cat.snapshot(S1).unwrap().is_some() && cat.snapshot(S3).unwrap().is_some());
+    // Índices derivados apagados para serem refeitos; nada aponta para S2.
+    assert!(
+        cat.history_snapshots(REPO)
+            .unwrap()
+            .iter()
+            .all(|h| h.state.is_none() && h.previous.is_none())
+    );
+    assert!(
+        cat.chunk_index_snapshots(REPO)
+            .unwrap()
+            .iter()
+            .all(|(_, st)| st.is_none())
+    );
+    assert!(cat.chunk_rows(REPO).unwrap().is_empty());
+    let f = cat
+        .monitored_folders()
+        .unwrap()
+        .into_iter()
+        .find(|f| f.id == folder)
+        .unwrap();
+    assert_eq!(f.last_snapshot_id, None);
+    // O registro do que saiu fica, com o rótulo de quando foi marcado.
+    let r = &cat.removals(REPO).unwrap()[0];
+    assert_eq!(r.snapshot_id, S2);
+    assert_eq!(r.source_label.as_deref(), Some("Documentos"));
+    assert_eq!(r.removed_at.as_deref(), Some(T7));
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn v9_catalog_migrates_to_v10_keeping_s3_destinations_and_snapshots() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..9]).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    cat.put_snapshots(&[committed_at(S1, "2026-11-01T10:00:00.000000Z")])
+        .unwrap();
+    let d = cat
+        .add_s3_destination(
+            &NewDestination {
+                repository_id: REPO,
+                kind: "s3",
+                location: "https://s3.exemplo/balde/copia",
+                medium: "network",
+            },
+            &S3Details {
+                endpoint: "https://s3.exemplo".into(),
+                bucket: "balde".into(),
+                prefix: "copia".into(),
+                region: "us-east-1".into(),
+                addressing: "path".into(),
+                access_key_id: "AKIAEXEMPLO".into(),
+            },
+        )
+        .unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![10]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v9-pre-v10-")
+    );
+    assert_eq!(cat.s3_details(&d.id).unwrap().unwrap().bucket, "balde");
+    assert!(cat.snapshot(S1).unwrap().is_some());
+    assert_eq!(cat.retention_policy(REPO).unwrap(), None);
+    assert!(cat.removals(REPO).unwrap().is_empty());
     assert!(cat.verify().unwrap().is_ok());
 }

@@ -1,12 +1,33 @@
 //! Datas para exibição: o catálogo guarda UTC; a tela mostra a hora local
 //! (com o horário de verão vigente **naquela** data, pelas regras do
-//! Windows).
+//! Windows para aquele ano — fuso dinâmico: um backup de 2018 no Brasil
+//! usa o horário de verão de 2018, que deixou de existir em 2019).
 
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows_sys::Win32::System::Time::{
-    FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
-    TzSpecificLocalTimeToSystemTime,
+    DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
+    SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx, TzSpecificLocalTimeToSystemTimeEx,
 };
+
+/// Fuso atual do Windows, com as regras de cada ano.
+fn current_zone() -> Option<DYNAMIC_TIME_ZONE_INFORMATION> {
+    let mut z = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    // SAFETY: ponteiro para uma estrutura local válida.
+    #[allow(unsafe_code)]
+    let r = unsafe { GetDynamicTimeZoneInformation(&raw mut z) };
+    // TIME_ZONE_ID_INVALID
+    (r != u32::MAX).then_some(z)
+}
+
+/// UTC → hora local, pelas regras do ano daquela data.
+fn utc_to_local(utc: &SYSTEMTIME) -> Option<SYSTEMTIME> {
+    let z = current_zone()?;
+    let mut local = zero_systemtime();
+    // SAFETY: ponteiros para estruturas locais válidas.
+    #[allow(unsafe_code)]
+    let ok = unsafe { SystemTimeToTzSpecificLocalTimeEx(&raw const z, utc, &raw mut local) };
+    (ok != 0).then_some(local)
+}
 
 fn to_filetime(ft: u64) -> FILETIME {
     FILETIME {
@@ -59,13 +80,7 @@ fn format(st: &SYSTEMTIME) -> String {
 /// FILETIME (UTC) → "dd/mm/aaaa hh:mm:ss" na hora local.
 pub fn filetime_local_text(ft: u64) -> Option<String> {
     let utc = systemtime_of(ft)?;
-    let mut local = zero_systemtime();
-    // SAFETY: fuso nulo = o fuso atual do Windows; ponteiros válidos.
-    #[allow(unsafe_code)]
-    let ok = unsafe {
-        SystemTimeToTzSpecificLocalTime(std::ptr::null(), &raw const utc, &raw mut local)
-    };
-    (ok != 0).then(|| format(&local))
+    utc_to_local(&utc).map(|local| format(&local))
 }
 
 /// "AAAA-MM-DDThh:mm:ss[.ffffff]Z" (formato do catálogo) → FILETIME.
@@ -118,6 +133,13 @@ pub fn utc_text_local(s: &str) -> String {
         .unwrap_or_else(|| s.to_owned())
 }
 
+/// Data/hora UTC do catálogo → dia do calendário local `(ano, mês, dia)`,
+/// com o fuso e o horário de verão vigentes naquela data.
+pub fn utc_text_local_date(s: &str) -> Option<(u16, u16, u16)> {
+    let utc = systemtime_of(utc_text_to_filetime(s)?)?;
+    utc_to_local(&utc).map(|local| (local.wYear, local.wMonth, local.wDay))
+}
+
 /// Dia local (meia-noite, ou o último instante do dia com `end_of_day`)
 /// → texto UTC no formato do catálogo. Aceita "AAAA-MM-DD".
 pub fn local_day_to_utc_text(day: &str, end_of_day: bool) -> Option<String> {
@@ -138,11 +160,12 @@ pub fn local_day_to_utc_text(day: &str, end_of_day: bool) -> Option<String> {
     };
     // Recusa datas inexistentes (ex.: 31/02).
     filetime_of(&local)?;
+    let zone = current_zone()?;
     let mut utc = zero_systemtime();
-    // SAFETY: fuso nulo = o fuso atual; ponteiros válidos.
+    // SAFETY: ponteiros para estruturas locais válidas.
     #[allow(unsafe_code)]
     let ok = unsafe {
-        TzSpecificLocalTimeToSystemTime(std::ptr::null(), &raw const local, &raw mut utc)
+        TzSpecificLocalTimeToSystemTimeEx(&raw const zone, &raw const local, &raw mut utc)
     };
     if ok == 0 {
         return None;
@@ -197,5 +220,36 @@ mod tests {
         assert_eq!(local_day_to_utc_text("2026-02-31", false), None);
         assert_eq!(local_day_to_utc_text("04/12/2026", false), None);
         assert_eq!(utc_text_local("não é data"), "não é data");
+    }
+
+    #[test]
+    fn local_date_follows_the_local_day_boundaries() {
+        // Primeiro e último instantes de um dia local caem nesse dia, qualquer
+        // que seja o fuso da máquina.
+        let start = local_day_to_utc_text("2026-03-08", false).unwrap();
+        let end = local_day_to_utc_text("2026-03-08", true).unwrap();
+        assert_eq!(utc_text_local_date(&start), Some((2026, 3, 8)));
+        assert_eq!(utc_text_local_date(&end), Some((2026, 3, 8)));
+        assert_eq!(utc_text_local_date("não é data"), None);
+    }
+
+    #[test]
+    fn past_daylight_saving_rules_are_used_for_old_dates() {
+        // Só no fuso de Brasília: em 2018 havia horário de verão (UTC-2 em
+        // dezembro); desde 2019 não há (UTC-3). Em outro fuso, nada a
+        // conferir aqui.
+        let Some(z) = current_zone() else { return };
+        let key = String::from_utf16_lossy(&z.TimeZoneKeyName);
+        if key.trim_end_matches('\0') != "E. South America Standard Time" {
+            return;
+        }
+        assert_eq!(
+            utc_text_local("2018-12-01T12:00:00.000000Z"),
+            "01/12/2018 10:00:00"
+        );
+        assert_eq!(
+            utc_text_local("2026-12-01T12:00:00.000000Z"),
+            "01/12/2026 09:00:00"
+        );
     }
 }

@@ -52,14 +52,33 @@ pub enum RepoCmd {
     },
     /// Repositórios registrados no catálogo.
     List,
-    /// Coleta de lixo SIMULADA: lista objetos que nenhum snapshot usa, com
-    /// o tamanho. Nada é apagado (a coleta real chega na Fase 10).
+    /// Coleta de lixo: remove os snapshots marcados cujo período de
+    /// segurança venceu e tudo o que nenhum snapshot usa (inclusive sobras
+    /// de backups interrompidos). As cópias (destinos) não são alteradas.
     Gc {
         /// Pasta do repositório.
         repo: PathBuf,
-        /// Obrigatório nesta fase: só simula.
-        #[arg(long, required = true)]
+        /// Só mostra o que seria removido; nada é apagado.
+        #[arg(long)]
         simular: bool,
+    },
+    /// Regras de retenção: definir, mostrar, prévia e aplicar (marcar).
+    #[command(subcommand)]
+    Retencao(crate::retention_cmds::RetencaoCmd),
+    /// Marca um snapshot para remoção: ele continua no repositório e
+    /// restaurável até a coleta (`repo gc`) depois do período de segurança.
+    /// Com --desfazer, tira a marca.
+    Esquecer {
+        /// Pasta do repositório.
+        repo: PathBuf,
+        /// Identificador do snapshot.
+        snapshot: String,
+        /// Permite marcar o snapshot mais recente da sua pasta de origem.
+        #[arg(long, conflicts_with = "desfazer")]
+        incluir_mais_recente: bool,
+        /// Tira a marca (o snapshot fica).
+        #[arg(long)]
+        desfazer: bool,
     },
 }
 
@@ -535,31 +554,29 @@ pub fn run_repo(json: bool, dirs: &AppDirs, cmd: &RepoCmd) -> CmdResult {
             }
             Ok(ExitCode::SUCCESS)
         }
-        RepoCmd::Gc { repo, simular } => {
-            debug_assert!(*simular);
-            let opened = open_repo(json, &cat, repo)?;
-            let plan = opened
-                .repo
-                .gc_simulate()
-                .map_err(|e| (e.code(), e.to_string()))?;
-            let _ = cat.record_audit(
-                "repository.gc_simulated",
-                plan.blocked.is_empty(),
-                Some(opened.repo.id()),
-            );
-            if json {
-                print_json(&plan);
-            } else {
-                print_gc(&plan);
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        RepoCmd::Gc { repo, simular } => crate::retention_cmds::run_gc(json, &cat, repo, *simular),
+        RepoCmd::Retencao(c) => crate::retention_cmds::run_retencao(json, &cat, c),
+        RepoCmd::Esquecer {
+            repo,
+            snapshot,
+            incluir_mais_recente,
+            desfazer,
+        } => crate::retention_cmds::run_forget(
+            json,
+            &cat,
+            repo,
+            snapshot,
+            *incluir_mais_recente,
+            *desfazer,
+        ),
     }
 }
 
-fn print_gc(p: &GcPlan) {
-    println!("Coleta de lixo SIMULADA: nada foi apagado.");
-    println!("Snapshots considerados: {}", p.snapshots);
+pub(crate) fn print_gc(p: &GcPlan) {
+    println!(
+        "Snapshots que ficam: {}; que saem: {}",
+        p.snapshots, p.forgotten_snapshots
+    );
     if !p.blocked.is_empty() {
         println!("Não é possível saber com segurança o que está sem uso:");
         for b in &p.blocked {
@@ -574,7 +591,7 @@ fn print_gc(p: &GcPlan) {
         bytes_text(p.referenced_object_bytes)
     );
     println!(
-        "Sem uso (seriam removidos pela coleta real, Fase 10): {} objeto(s), {}; {} manifest(s)",
+        "Sem uso (seriam apagados pela coleta): {} objeto(s), {}; {} manifest(s)",
         p.orphan_objects.len(),
         bytes_text(p.orphan_object_bytes),
         p.orphan_manifests.len()

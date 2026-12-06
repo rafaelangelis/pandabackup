@@ -25,9 +25,16 @@ pub enum FaultPoint {
     CommitPublished,
     /// Journal removido; o chamador ainda não atualizou o catálogo.
     JournalCleared,
+    /// Coleta de lixo (Fase 10): um registro de commit apagado.
+    GcCommitRemoved,
+    /// Coleta de lixo: um objeto sem uso apagado.
+    GcObjectRemoved,
+    /// Coleta de lixo: um manifest sem uso apagado.
+    GcManifestRemoved,
 }
 
 impl FaultPoint {
+    /// Pontos do protocolo de commit (um backup passa por todos).
     pub const ALL: [Self; 11] = [
         Self::JournalWritten,
         Self::ObjectTempWritten,
@@ -40,6 +47,13 @@ impl FaultPoint {
         Self::CommitBeforePublish,
         Self::CommitPublished,
         Self::JournalCleared,
+    ];
+
+    /// Pontos da coleta de lixo (só a coleta passa por eles).
+    pub const GC: [Self; 3] = [
+        Self::GcCommitRemoved,
+        Self::GcObjectRemoved,
+        Self::GcManifestRemoved,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -55,11 +69,17 @@ impl FaultPoint {
             Self::CommitBeforePublish => "commit_before_publish",
             Self::CommitPublished => "commit_published",
             Self::JournalCleared => "journal_cleared",
+            Self::GcCommitRemoved => "gc_commit_removed",
+            Self::GcObjectRemoved => "gc_object_removed",
+            Self::GcManifestRemoved => "gc_manifest_removed",
         }
     }
 
     pub fn from_name(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.name() == s)
+        Self::ALL
+            .into_iter()
+            .chain(Self::GC)
+            .find(|p| p.name() == s)
     }
 
     /// Depois deste ponto o snapshot já está concluído no repositório.

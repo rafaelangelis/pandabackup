@@ -99,6 +99,15 @@ apagado no servidor, conferência e restauração baixando a cópia.
 **Entregas:** regras configuráveis, prévia de exclusão, marcação,
 período de segurança, GC transacional e relatórios. **Aceite:** nenhum
 chunk referenciado é removido em testes de concorrência e falha.
+**Plano aprovado** (2026-12-06, ADR-022, 7 decisões): marca só no
+catálogo (formato do repositório não muda), período de segurança de 7
+dias (mínimo 1, sem atalho), o mais recente de cada pasta e os
+danificados nunca marcados por regra, cópias não podadas, só CLI
+(automação na fase do agente), sem dependências novas, migração 0010.
+**Aprovada** (2026-12-06), com as decisões do relatório final: desfazer
+pede a senha; o último íntegro e datas no futuro protegidos; `repo gc`
+real; R75 fica com a proteção parcial (opção A); horário de verão
+histórico também na exibição.
 
 ## Fase 11 --- Segurança e resiliência
 

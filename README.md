@@ -42,7 +42,7 @@ compressão, criptografar dados e permitir restauração verificável.
     avance sem minha aprovação."**
 4.  Faça commits frequentes e mantenha os testes verdes.
 
-## Estrutura do código (Fases 1–9c)
+## Estrutura do código (Fases 1–10)
 
 ```
 Cargo.toml                 workspace Rust (toolchain fixado em rust-toolchain.toml)
@@ -51,9 +51,9 @@ crates/panda-config        config TOML versionada, sem segredos, gravação atô
 crates/panda-fs-windows    pastas do app, DACL restrita, escrita atômica, lock, reparse points
 crates/panda-keystore      chave do catálogo (CSPRNG + DPAPI)
 crates/panda-catalog       catálogo SQLCipher, migrações versionadas, verificação
-crates/panda-repository    repositório (formatos 1 e 2: pedaços por conteúdo + id HMAC), commit transacional, recuperação, verificação, coleta simulada
+crates/panda-repository    repositório (formatos 1 e 2: pedaços por conteúdo + id HMAC), commit transacional, recuperação, verificação, coleta de lixo
 crates/panda-restore       restauração verificada em pasta nova
-crates/panda-engine        backup de pasta (completo e incremental), restauração, sincronização, versões, linha do tempo e índice de pedaços
+crates/panda-engine        backup de pasta (completo e incremental), restauração, sincronização, versões, linha do tempo, índice de pedaços e retenção
 crates/panda-monitor       monitoramento contínuo: vigia, fila persistente, ciclos, lacunas
 crates/panda-storage       destinos (Fases 9, 9b e 9c): contrato StorageProvider, pasta local/removível/rede, servidor SFTP, bucket S3, suíte de conformidade
 apps/panda-cli             pandabackup-cli: paths, catalog, repo, snapshot, restore, monitor, history, destino
@@ -101,6 +101,11 @@ cargo run -p panda-cli -- restore D:\teste\repo <snapshot> --to D:\volta --copia
 cargo run -p panda-cli -- destino confiar <destino>   # depois de troca da chave do servidor confirmada com o administrador
 cargo run -p panda-cli -- destino senha <destino>     # senha do servidor mudou
 cargo run -p panda-cli -- restore D:\teste\repo <snapshot> --to D:\teste\r --copia E:\PandaCopia   # restaura da cópia
+cargo run -p panda-cli -- repo retencao definir D:\teste\repo --manter-diarios 7 --manter-semanais 4 --manter-mensais 12   # por pasta; o mais recente sempre fica
+cargo run -p panda-cli -- repo retencao previa D:\teste\repo    # o que fica, o que sai e quanto espaço; nada é marcado
+cargo run -p panda-cli -- repo retencao aplicar D:\teste\repo   # marca; sai só depois do período de segurança (padrão 7 dias)
+cargo run -p panda-cli -- repo esquecer D:\teste\repo <snapshot> [--desfazer]
+cargo run -p panda-cli -- repo gc D:\teste\repo [--simular]     # remove os marcados com prazo vencido e o que nada usa; cópias não mudam
 powershell -ExecutionPolicy Bypass -File scripts\ci-local.ps1   # tudo que o CI roda
 ```
 

@@ -7,10 +7,12 @@
 //!
 //! Ordem segura sem lock e sem chave: os registros de commit são listados
 //! **antes** de objetos e manifests. Como um commit só é publicado depois
-//! dos arquivos de que depende (e nada é apagado do repositório antes da
-//! Fase 10), tudo de que um commit listado precisa já está na listagem
-//! feita depois dele. Commits publicados depois da listagem ficam para o
-//! próximo envio.
+//! dos arquivos de que depende, tudo de que um commit listado precisa já
+//! está na listagem feita depois dele — a não ser que uma coleta de lixo
+//! (Fase 10) o remova entre as duas listagens: aí a coleta apagou o
+//! commit **primeiro**, e o envio não consegue lê-lo
+//! (`destination.local_unreadable`), então ele não vai para a cópia sem os
+//! dados. Commits publicados depois da listagem ficam para o próximo envio.
 
 use crate::envelope::{self, Kind};
 use crate::{

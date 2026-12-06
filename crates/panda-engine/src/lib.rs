@@ -18,6 +18,7 @@ mod backup;
 pub mod chunks;
 pub mod destination;
 pub mod history;
+pub mod retention;
 
 pub use backup::{
     FolderBackup, FolderBackupResult, FolderSnapshotOutcome, KEPT_PREVIOUS, SkippedItem, VssMode,
@@ -93,6 +94,10 @@ pub enum EngineError {
     /// Recusa ou erro próprio dos destinos (código estável, mensagem).
     #[error("{1}")]
     Destination(&'static str, String),
+    /// Recusa da retenção (código estável, mensagem). Nada foi marcado nem
+    /// apagado.
+    #[error("{1}")]
+    Retention(&'static str, String),
 }
 
 impl EngineError {
@@ -109,7 +114,7 @@ impl EngineError {
             Self::Downgraded { .. } => "engine.repository_downgraded",
             Self::Vss(e) => e.code(),
             Self::Storage(e) => e.code(),
-            Self::Destination(code, _) => code,
+            Self::Destination(code, _) | Self::Retention(code, _) => code,
         }
     }
 }
@@ -126,6 +131,9 @@ pub struct SyncReport {
     pub marked_failed: u32,
     /// Concluídos cujo registro sumiu do repositório → `degraded`.
     pub marked_missing: u32,
+    /// Marcados para remoção cujo registro já saiu do repositório (coleta
+    /// interrompida antes de atualizar o catálogo) → removidos do catálogo.
+    pub removals_finished: u32,
 }
 
 #[derive(Debug)]
@@ -137,6 +145,10 @@ pub struct OpenedRepository {
     pub history: IndexReport,
     /// Índice de pedaços completado na abertura (Fase 6).
     pub chunks: ChunkIndexReport,
+    /// O repositório estava registrado em outro lugar e esta abertura mudou
+    /// o local registrado (repositório movido, ou uma cópia aberta como se
+    /// fosse ele). A coleta de lixo confere isso (Fase 10).
+    pub moved_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -273,6 +285,12 @@ pub fn open_repository_with(
     let (repo, recovery) = Repository::open_with(path, creds)?;
     let h = repo.header();
     refuse_downgrade(catalog, &location, h)?;
+    let moved_from = catalog
+        .repositories()?
+        .into_iter()
+        .find(|r| r.id == h.repository_id)
+        .map(|r| r.location)
+        .filter(|old| *old != location);
     catalog.upsert_repository(
         &h.repository_id,
         &location,
@@ -302,6 +320,7 @@ pub fn open_repository_with(
         sync,
         history,
         chunks,
+        moved_from,
     })
 }
 
@@ -352,6 +371,16 @@ pub fn sync_catalog_with(
     let mut report = SyncReport::default();
     let mut changes = Vec::new();
     let mut in_repo = HashSet::new();
+    // Só marcas com prazo vencido: um snapshot marcado que some ANTES do
+    // prazo não foi a coleta (que respeita o prazo); vira `degraded`.
+    let now = panda_repository::now_utc();
+    let marked: HashSet<String> = catalog
+        .pending_removals(&repo_id)?
+        .into_iter()
+        .filter(|r| r.eligible_at <= now)
+        .map(|r| r.snapshot_id)
+        .collect();
+    let mut finished = Vec::new();
 
     for c in checks {
         in_repo.insert(c.snapshot_id.clone());
@@ -401,6 +430,10 @@ pub fn sync_catalog_with(
         if in_repo.contains(id) {
             continue;
         }
+        if marked.contains(id) && old.status != SnapshotStatus::Pending {
+            finished.push(id.clone());
+            continue;
+        }
         let mut rec = old.clone();
         match old.status {
             SnapshotStatus::Pending => {
@@ -417,6 +450,19 @@ pub fn sync_catalog_with(
             SnapshotStatus::Failed | SnapshotStatus::Degraded => continue,
         }
         changes.push(rec);
+    }
+    if !finished.is_empty() {
+        finished.sort();
+        catalog.finish_removals(&repo_id, &finished, &panda_repository::now_utc())?;
+        report.removals_finished = u32::try_from(finished.len()).unwrap_or(u32::MAX);
+        catalog.record_audit(
+            "repository.gc_finished_on_open",
+            true,
+            Some(&format!(
+                "{} snapshot(s) marcados já tinham saído do repositório",
+                finished.len()
+            )),
+        )?;
     }
     if !changes.is_empty() {
         catalog.put_snapshots(&changes)?;

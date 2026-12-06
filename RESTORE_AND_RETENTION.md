@@ -108,5 +108,62 @@ commit.
   original nunca é tocado (teste confere conteúdo, data, atributos e File
   ID). Versão de snapshot `degraded` aparece como "NÃO restaurável" e é
   recusada antes de criar qualquer coisa.
-- Exclusões não eliminam versões antigas: nada é removido do repositório
-  nesta fase (retenção e coleta segura: Fase 10).
+- Exclusões não eliminam versões antigas: só a retenção (§9) remove
+  snapshots, e sempre com marca, prazo e pedido de coleta.
+
+## 9. Retenção e coleta de lixo (Fase 10, ADR-022)
+
+Fluxo: **regras → prévia → marca → período de segurança → coleta**.
+Nada sai do repositório sem passar por todas as etapas, e até a coleta o
+snapshot marcado continua íntegro e restaurável.
+
+- **Regras** (`repo retencao definir`), por repositório, aplicadas a
+  **cada pasta de origem** separadamente: manter os N últimos
+  (`--manter-ultimos`), o mais recente de cada um dos N últimos dias,
+  semanas (segunda a domingo, ISO), meses e anos com backup
+  (`--manter-diarios/semanais/mensais/anuais`) e tudo dos últimos N dias
+  (`--manter-dias`). Um snapshot fica se **qualquer** regra o mantém.
+  Os dias são os do fuso atual do Windows, com as regras de horário de
+  verão do ano de cada data (fuso dinâmico do Windows).
+- **Sempre ficam**, qualquer que seja a regra: o snapshot mais recente
+  de cada pasta; o mais recente **íntegro**, quando o mais recente está
+  danificado (a última cópia boa); snapshots `degraded` (a decisão é do
+  usuário, depois de ver o problema); snapshots com data ilegível; e com
+  data mais de 10 minutos no futuro (relógio errado quando foram feitos:
+  ficam e não entram na contagem, para não tomarem o lugar dos backups
+  de verdade).
+- **Prévia** (`repo retencao previa`): cada snapshot com o motivo de
+  ficar (ou "SAI"), os já marcados e o efeito: quantos snapshots saem e
+  ficam, quantos objetos e manifests seriam apagados e quanto espaço
+  liberam — o mesmo cálculo da coleta (teste: bytes previstos = bytes
+  apagados). Nada é marcado.
+- **Marca** (`repo retencao aplicar` ou `repo esquecer <snapshot>`): só
+  no catálogo (`snapshot_removals`, DATABASE §8.14), com prazo = agora +
+  período de segurança (`--periodo-seguranca`, padrão 7 dias, mínimo 1,
+  sem atalho). Marcar de novo não muda o prazo. `repo esquecer` recusa o
+  mais recente da pasta (`retention.newest_of_folder`) sem
+  `--incluir-mais-recente` e sempre recusa o último íntegro
+  (`retention.last_intact_of_folder`). `repo esquecer <snapshot>
+  --desfazer` tira a marca até a coleta: abre o repositório (com o lock,
+  nenhuma coleta roda junto) e recusa se o snapshot já não existe nele
+  (`retention.already_removed`).
+- **Coleta** (`repo gc`; `--simular` mostra sem apagar): sob o lock do
+  repositório, remove os marcados com prazo vencido e tudo o que nenhum
+  snapshot restante usa (inclusive sobras de backups interrompidos).
+  As proteções são **reavaliadas** na hora: marca vencida de um snapshot
+  que hoje é o último íntegro da pasta (ou, marcada pelas regras, o mais
+  recente) fica retida, com aviso, até deixar de ser protegido. A coleta
+  não roda se o repositório também existe no local registrado antes
+  desta abertura (uma das pastas é cópia; `retention.repository_in_two_places`).
+  Protocolo e garantias: REPOSITORY_FORMAT §14. Depois, o catálogo tira
+  os snapshots removidos (com registro em `snapshot_removals` e na
+  auditoria) e refaz a história de versões e o índice de pedaços.
+- **Cópias** (destinos) **não são podadas**: o que a retenção removeu
+  aqui continua na cópia e restaurável de lá; `destino enviar` e
+  `destino verificar` avisam quantos são (R70).
+- Automação (aplicar e coletar sozinho) fica para a fase do agente; a
+  interface, para a Fase 12. Nesta fase tudo é pedido pela CLI.
+- Auditoria: `retention.policy_set`, `retention.marked`, `retention.held`,
+  `retention.forgotten`, `retention.unforgotten`, `repository.gc`
+  (contagens, sem caminhos), `repository.gc_simulated`,
+  `repository.gc_finished_on_open`.

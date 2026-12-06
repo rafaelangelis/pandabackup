@@ -433,3 +433,48 @@ a partir dos manifests do repositório (o teste
   novo); volta-se pela cópia `catalog-v8-pre-v9-….db` (§8.4), perdendo
   só os cadastros S3 feitos depois (as cópias no bucket continuam
   inteiras).
+
+### 8.14 Esquema v10 (`0010_retention.sql`, Fase 10)
+
+- `retention_policies` (`STRICT`, PK = FK → `repositories`): uma linha
+  por repositório — `keep_last`, `keep_daily`, `keep_weekly`,
+  `keep_monthly`, `keep_yearly` (1–1 000 000 ou nulo), `keep_within_days`
+  (1–365 000 ou nulo), `safety_days` (`NOT NULL DEFAULT 7`, 1–3650) e
+  `updated_at`. As regras valem para cada pasta de origem (linha) do
+  repositório; sem linha = sem regras.
+- `snapshot_removals` (`STRICT`): a **marca** de remoção, que só existe
+  no catálogo (o formato do repositório não muda) — `snapshot_id` (PK,
+  36 caracteres, **sem FK**: a linha sobrevive à remoção do snapshot e
+  serve de registro), `repository_id` (FK), `committed_at` e
+  `source_label` copiados no momento da marca, `reason` (`policy` |
+  `manual`), `marked_at`, `eligible_at` (CHECK `eligible_at >
+  marked_at`) e `removed_at` (nulo enquanto pendente; CHECK `removed_at
+  >= marked_at`). Índice `snapshot_removals_by_repository`.
+- Marcar é uma transação: snapshot desconhecido ou de outro repositório
+  → nada é marcado. Marcar de novo **não** adia nem antecipa o prazo
+  (`ON CONFLICT DO NOTHING`). Desfazer só vale para marca pendente.
+- `finish_removals` (depois que a coleta apagou os commits, ou quando a
+  sincronização ao abrir encontra um marcado sem commit): numa transação
+  grava `removed_at`, limpa `file_changes` e `chunk_index` do
+  repositório (refeitos em seguida: a história guarda diferenças entre
+  snapshots seguidos, e um snapshot do meio que sai muda essas
+  diferenças), zera as colunas de índice e `chunks_state`, solta
+  `monitored_folders.last_snapshot_id` que apontava para ele e apaga
+  `snapshot_metrics` e a linha de `snapshots`.
+- A sincronização só conclui a remoção de um snapshot sem commit se a
+  marca dele já venceu. Sem marca, ou ainda no prazo, ele vira
+  `degraded` (nada some do catálogo por defeito).
+- `unmark_removal` só desfaz marca pendente do próprio repositório.
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v9-pre-v10-….db`); tabelas novas vazias; destinos e
+  snapshots intactos. Testes `v9_catalog_migrates_to_v10_keeping_s3_destinations_and_snapshots`,
+  `retention_policies_roundtrip_and_respect_the_limits`,
+  `marks_keep_the_first_deadline_and_can_be_undone_until_removal` e
+  `finishing_a_removal_takes_the_snapshot_and_its_indexes_out_of_the_catalog`;
+  checksum congelado em `published_migration_checksums_are_frozen`.
+- Rollback: o binário da Fase 9c recusa o catálogo v10 (esquema mais
+  novo). Voltando pela cópia `catalog-v9-pre-v10-….db` (§8.4), os
+  snapshots já removidos pela coleta aparecem para a versão antiga como
+  "sem registro de commit" (`degraded`), porque ela não conhece as marcas;
+  os que ficaram continuam íntegros e restauráveis (REPOSITORY_FORMAT
+  §14.6).

@@ -495,3 +495,55 @@ fn a_deletion_alone_is_backed_up() {
         contents(&src)
     );
 }
+
+/// Fase 10: uma coleta de lixo segura o repositório; o monitor espera (sem
+/// erro, sem perder a alteração) e faz o backup assim que ele é liberado.
+#[test]
+fn a_collection_holding_the_repository_only_delays_the_monitor() {
+    let env = Env::new();
+    let src = env.src();
+    std::fs::write(src.join("a.txt"), b"a1").unwrap();
+    let id = env.add(&src);
+    let run = Running::start(env.base(), fast_options());
+    run.wait_cycle("primeiro backup");
+    let first = last_committed(&run.notices).unwrap();
+    std::fs::write(src.join("a.txt"), b"a2").unwrap();
+    run.wait_cycle("segundo backup");
+    let second = last_committed(&run.notices).unwrap();
+    assert_ne!(first, second);
+
+    // Coleta em andamento: o repositório fica aberto (com o lock) enquanto
+    // a pasta muda.
+    let cat = catalog(env.base());
+    let mut o = panda_engine::open_repository(&cat, &env.repo()).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    panda_engine::retention::forget(&cat, &o.repo, &first, false, now).unwrap();
+    let commits_before = run.count(|n| matches!(n, Notice::Committed { .. }));
+    std::fs::write(src.join("b.txt"), b"durante a coleta").unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let gc = panda_engine::retention::collect_garbage(&cat, &mut o, now + time::Duration::days(8))
+        .unwrap();
+    assert_eq!(gc.run.removed_snapshots, vec![first.clone()]);
+    assert_eq!(
+        run.count(|n| matches!(n, Notice::Committed { .. })),
+        commits_before,
+        "o monitor gravou com o repositório ocupado"
+    );
+    assert_eq!(run.count(|n| matches!(n, Notice::Error { .. })), 0);
+    drop(o);
+
+    run.wait("backup depois da coleta", |ns| {
+        ns.iter()
+            .filter(|n| matches!(n, Notice::Committed { .. }))
+            .count()
+            > commits_before
+    });
+    let third = last_committed(&run.notices).unwrap();
+    run.stop();
+    assert_eq!(
+        restored(env.base(), &third, &env.base().join("r")),
+        contents(&src)
+    );
+    let f = catalog(env.base()).monitored_folder(&id).unwrap().unwrap();
+    assert_eq!(f.last_snapshot_id.as_deref(), Some(third.as_str()));
+}

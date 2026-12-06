@@ -20,6 +20,7 @@ mod history;
 pub mod migrations;
 mod monitor;
 mod records;
+mod retention;
 
 pub use chunks::{ChunkPending, ChunkRow, ChunkSummary, SnapshotMetrics};
 pub use destinations::{DestinationRecord, NewDestination, S3Details, SendResult, SftpDetails};
@@ -29,6 +30,9 @@ pub use monitor::{
     RemovedFolder,
 };
 pub use records::{RepositoryRecord, SnapshotRecord, SnapshotStatus};
+pub use retention::{
+    DEFAULT_SAFETY_DAYS, NewRemoval, RemovalReason, RetentionPolicy, SnapshotRemoval,
+};
 
 use migrations::{MIGRATIONS, Migration};
 use panda_keystore::CatalogKey;

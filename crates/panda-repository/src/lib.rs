@@ -26,14 +26,16 @@
 //!   movido sem sobrescrever (`MoveFileExW` com write-through) e relido;
 //! - o registro de commit só é gravado depois que todos os objetos e o
 //!   manifest estão publicados e verificados;
-//! - nada publicado é sobrescrito ou apagado; snapshots interrompidos
-//!   deixam objetos órfãos, que apenas são contados (a coleta é da Fase 10).
+//! - nada publicado é sobrescrito; só a coleta de lixo (Fase 10, `gc`)
+//!   apaga, sob o lock: primeiro os commits que saem, depois o que nenhum
+//!   commit restante usa (inclusive órfãos de snapshots interrompidos).
 
 pub mod chunker;
 mod codec;
 pub mod envelope;
 pub mod fault;
 pub mod format;
+mod gc;
 pub mod inventory;
 mod verify;
 mod writer;
@@ -47,6 +49,7 @@ pub use format::{
     CommitRecord, Entry, EntryKind, InvalidRecord, Manifest, Name, RepoHeader, SkipReason, Skipped,
     Times,
 };
+pub use gc::GcRun;
 pub use panda_crypto::{KdfParams, RecoveryKey, SecretKey};
 pub use verify::{
     GcItem, GcPlan, NonceAudit, Problem, SnapshotCheck, SnapshotState, VerifyLevel, VerifyReport,
@@ -185,6 +188,19 @@ pub enum RepoError {
         "o cabeçalho diz que o repositório não é cifrado, mas a pasta tem {0} de um repositório cifrado (formato 3); o cabeçalho pode ter sido trocado. Nada foi lido nem gravado"
     )]
     EncryptedTraces(&'static str),
+    #[error("coleta de lixo não feita, nada foi apagado: {0}")]
+    GcBlocked(String),
+    /// A coleta parou depois de começar a apagar. Os snapshots que ficam
+    /// estão inteiros (commits saem antes dos dados); `removed` saíram.
+    #[error(
+        "coleta de lixo interrompida depois de remover {n} snapshot(s) do repositório ({cause}: {detail}); os que ficam estão inteiros e a próxima coleta termina o serviço",
+        n = removed.len()
+    )]
+    GcInterrupted {
+        removed: Vec<String>,
+        cause: &'static str,
+        detail: String,
+    },
 }
 
 impl RepoError {
@@ -234,6 +250,8 @@ impl RepoError {
             Self::NotEncrypted(_) => "repo.not_encrypted",
             Self::Codec(..) => "repo.corrupt",
             Self::EncryptedTraces(_) => "repo.downgraded",
+            Self::GcBlocked(_) => "repo.gc_blocked",
+            Self::GcInterrupted { .. } => "repo.gc_interrupted",
         }
     }
 
@@ -1528,3 +1546,5 @@ mod tests;
 mod tests_cdc;
 #[cfg(test)]
 mod tests_crypto;
+#[cfg(test)]
+mod tests_gc;

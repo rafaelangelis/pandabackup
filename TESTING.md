@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–9c)
+## 10. Cobertura atual (Fases 1–10)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -146,6 +146,12 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Destinos S3: motor (Fase 9c) | cadastro (dados no catálogo, segredo fora dele), envio, reenvio sem nada novo, conferência sem senha, completa só baixando, download retomado, restauração da cópia baixada = do original, backup novo e só ele enviado, reserva livre no fim; queda no meio sem snapshot falso e retomada (sem temporários a limpar); **processo morto no meio do envio** (depois do cabeçalho, no meio dos dados, depois do 1º commit): nenhum commit sem o que precisa, reserva ocupada e assumida na hora no envio seguinte; repositório sem cifra recusado sem gravar nada no bucket; sem segredo, segredo errado (não aparece) e certo; objeto alterado no bucket acusado, não baixado, cópia não aberta, envio seguinte não "conserta"; **objeto reprovado na releitura não passa como enviado no envio seguinte** (substituído; conferência completa OK); mesma pasta de novo e pelo outro nome do servidor (`localhost` × `127.0.0.1`, marca do destino) = já cadastrada; pasta com outros arquivos e bucket inexistente recusados; servidor sem condições recusado no cadastro (Garage); original perdido e restauração pela cópia baixada |
 | CLI destinos S3 (Fase 9c) | argumentos faltando e endereçamento desconhecido recusados; segredo errado não cadastra nada nem aparece; cadastro, `listar` (texto e JSON com dados do bucket, sem segredo), mesma pasta de novo recusada, enviar e verificar sem digitar nada (pelo id e pela URL), completa só com `--baixar-em`; **o segredo não aparece em nenhum arquivo do aplicativo**; `destino senha` errado recusado e o guardado continua valendo; restauração com o original sumido baixando a cópia; `remover` apaga o segredo; repositório sem cifra recusado |
 | Catálogo v9 (Fase 9c) | migração v8 → v9 com destinos SFTP preservados e v7 → v9 direto; dados S3 ida e volta sem segredo; CHECKs (URL, pasta, bucket, endereçamento, chave vazia) sem deixar nada pela metade; apagar o destino apaga os dados S3; checksum da 0009 congelado |
+| Coleta de lixo: repositório (Fase 10) | nos 3 formatos: esquecer um snapshot apaga só o que nenhum outro usa (objetos e manifest), os que ficam relidos byte a byte; esquecer todos esvazia os dados e mantém o repositório; sobras de backup interrompido são coletadas; a prévia (`gc_simulate_forgetting`) prevê exatamente os arquivos e bytes apagados; **nada** é apagado se um snapshot que fica não pode ser lido, se há operação interrompida sem resolução ou commit com nome estranho; arquivos fora do padrão nunca apagados; nome de snapshot inválido recusado antes de tudo; falha injetada em cada exclusão (commit, objeto, manifest; 1ª e seguintes) nos 3 formatos: reabrir, verificação completa OK e a coleta seguinte termina |
+| Retenção: regras (Fase 10) | últimos/diários/semanais/mensais/anuais/dentro de N dias por pasta de origem; o mais recente de cada pasta sempre fica; com o mais recente danificado, o último íntegro também; data no futuro (relógio errado) fica e não toma o lugar do mais recente; danificado e data ilegível nunca marcados; dias pelo fuso do Windows (limites do dia local; horário de verão de 2018 no fuso de Brasília conferido) |
+| Retenção: motor (Fase 10) | regras → prévia (bytes previstos = bytes apagados) → marca com prazo → coleta antes do prazo não remove nada (marcado continua restaurável) → depois do prazo remove, verificação completa sem órfãos, restauração idêntica dos que ficam, história de versões refeita, reabrir não "descobre" nem rebaixa nada; desfazer a marca; mais recente só com pedido explícito; coleta interrompida entre o repositório e o catálogo concluída na abertura seguinte (removido, não `degraded`); **queda do processo** em cada ponto de exclusão (processo filho, sai com código 86) com tudo o que fica verificado e restaurado; backups e coletas disputando o repositório em paralelo (10 backups, coleta em laço): nenhum pedaço de snapshot que fica perdido; envio para cópia com uma coleta no meio da listagem: a cópia nunca recebe commit sem os dados e o envio seguinte é limpo; a cópia mantém o que a retenção removeu aqui (e restaura), com aviso próprio; desfazer recusado quando o snapshot já saiu; marcado que some **antes** do prazo vira `degraded` (não "removido"); marca vencida do último íntegro retida na coleta (e esquecer à mão recusado); cópia aberta por outro caminho não é coletada; coleta interrompida no meio diz o que saiu e o catálogo registra na hora; commit publicado no meio da coleta e pastas/nomes estranhos não apagados (prévia e coleta listam os mesmos) |
+| Monitor × coleta (Fase 10) | com uma coleta segurando o repositório, o monitor só adia o ciclo (sem erro, sem gravar), e copia a alteração assim que ele é liberado |
+| CLI retenção (Fase 10) | `repo retencao definir/mostrar/previa/aplicar`, `repo esquecer [--desfazer]`, `repo gc [--simular]` ponta a ponta: sem regras recusado, limites dos argumentos, prévia não marca, mais recente recusado, desfazer sem senha, coleta dentro do prazo não remove, depois do prazo remove 1 e diz que as cópias não mudaram, `verify --full`, lista e restauração dos que ficam |
+| Catálogo v10 (Fase 10) | migração v9 → v10 com destinos S3 e snapshots preservados (e v7/v8 direto); regras ida e volta com os limites; marca guarda o primeiro prazo e pode ser desfeita até a remoção; marca de snapshot desconhecido/de outro repositório não marca nada; concluir a remoção tira o snapshot, métricas e índices do catálogo e solta a pasta monitorada |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
@@ -511,3 +517,41 @@ conexão só. Paralelismo ficou fora desta fase (decisão 11 do ADR-021).
 Pela interface local não há latência nem limite de banda: num serviço
 real o tempo é dominado pela conexão de internet (o envio sobe a cópia
 inteira e a releitura a desce de novo, R66).
+
+Testes de mutação da Fase 10 (mesmo método; script no rascunho, cada
+mutação roda os testes que deveriam pegá-la, e o arquivo é restaurado;
+conferido depois que nenhuma sobrou no código):
+
+| Mutação | Resultado |
+|---|---|
+| Coleta segue com um snapshot restante ilegível | morta (`nothing_is_deleted_when_a_remaining_snapshot_cannot_be_read`) |
+| Coleta segue com operação interrompida sem resolução | morta (`an_unresolved_operation_or_a_strange_commit_blocks_everything`) |
+| Coleta segue com nome estranho em `commits` | morta (idem) |
+| Apaga um objeto ainda usado | morta (`forgetting_a_snapshot_removes_only_what_no_other_snapshot_uses`, `a_failure_at_any_deletion_leaves_the_remaining_snapshots_whole` e outro) |
+| Apaga manifests em uso | morta (idem) |
+| Não reconfere a lista de commits depois de apagar | **sobreviveu** na 1ª rodada (sob o lock ninguém publica); criado um gancho só de teste que publica um commit no meio da coleta: morta (`a_commit_that_appears_during_the_collection_stops_it_before_any_data_is_deleted`) |
+| Regras não protegem o mais recente | morta (`without_rules_only_the_newest_of_each_folder_stays` e outro) |
+| Danificado entra nas regras | morta (`damaged_and_undated_snapshots_are_never_marked_nor_counted`) |
+| Coleta ignora o prazo | morta (`rules_mark_with_a_deadline_and_the_collection_frees_space_keeping_the_rest_whole`) |
+| Esquecer o mais recente sem pedido explícito | morta (`the_newest_of_a_folder_needs_an_explicit_request` e o de concorrência) |
+| Sincronização ignora as marcas (removido vira `degraded`) | morta (coleta interrompida, queda em cada exclusão, envio durante a coleta) |
+| Marcar de novo muda o prazo | morta (`marks_keep_the_first_deadline_and_can_be_undone_until_removal`) |
+| Remoção não limpa a história | morta (`finishing_a_removal_takes_the_snapshot_and_its_indexes_out_of_the_catalog`) |
+| Envio conta removidos aqui como "só na cópia" | morta (`copies_keep_what_the_retention_removed_here_and_say_so`) |
+| `repo gc --simular` apaga de verdade | morta (`retention_from_rules_to_collection`, CLI) |
+
+Revisão independente da Fase 10 (2026-12-06, um revisor sem o contexto
+da implementação, lendo o commit): núcleo da coleta considerado correto;
+1 achado alto, 5 médios e baixos, todos corrigidos ou documentados (ver
+ADR-022). Mutações das proteções acrescentadas depois dela:
+
+| Mutação | Resultado |
+|---|---|
+| Coleta não segura marca vencida do último íntegro | morta (`the_last_intact_snapshot_is_held_back_when_the_newest_becomes_damaged`) |
+| Sincronização conclui remoção antes do prazo | morta (`a_marked_snapshot_that_vanishes_before_the_deadline_is_damaged_not_removed`) |
+| Desfazer sem conferir se o snapshot existe | morta (idem e `undoing_a_mark_is_refused_once_the_snapshot_is_gone`) |
+| Coleta numa pasta que pode ser cópia | morta (`a_copy_opened_under_another_path_is_never_collected`) |
+| Data no futuro conta como normal | morta (`a_date_in_the_future_does_not_take_the_place_of_the_real_newest`) |
+| Sem proteção do último íntegro | morta (`the_newest_intact_snapshot_stays_when_the_newest_is_damaged` e outro) |
+| Interrupção dita como "nada foi apagado" | morta (`a_failure_at_any_deletion_leaves_the_remaining_snapshots_whole` e outro) |
+| Motor não registra o que saiu numa interrupção | morta (`an_interrupted_collection_records_at_once_what_left`) |

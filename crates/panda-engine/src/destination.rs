@@ -866,6 +866,9 @@ pub struct SendReport {
     /// Snapshots que só existem na cópia (ex.: backup feito direto nela).
     /// Mantidos; o envio só acrescenta.
     pub snapshots_only_on_copy: Vec<String>,
+    /// Snapshots removidos daqui pela retenção (Fase 10) que continuam na
+    /// cópia: as cópias não são podadas.
+    pub snapshots_removed_here: Vec<String>,
     pub temps_cleaned: u32,
     /// Itens no repositório local que não são dele (não enviados).
     pub foreign_local: Vec<String>,
@@ -887,6 +890,11 @@ pub struct SendOptions {
     pub access: DestAccess,
     #[cfg(feature = "fault-injection")]
     pub fault: Option<panda_storage::PutFault>,
+    /// Testes: chamado com a pasta do repositório depois de listar os
+    /// commits e antes de listar o resto (ex.: uma coleta de lixo nesse
+    /// intervalo).
+    #[cfg(feature = "fault-injection")]
+    pub after_commits_listed: Option<fn(&Path)>,
 }
 
 pub fn send(catalog: &Catalog, destination_id: &str) -> Result<SendReport, SendFailure> {
@@ -910,6 +918,7 @@ pub fn send_with(
         commits_sent: 0,
         snapshots_on_copy: 0,
         snapshots_only_on_copy: Vec::new(),
+        snapshots_removed_here: Vec::new(),
         temps_cleaned: 0,
         foreign_local: Vec::new(),
         problems: Vec::new(),
@@ -1028,6 +1037,13 @@ fn run_send(
         Dest::S3(s) => s.check_capabilities()?,
         Dest::Folder(_) => {}
     }
+    #[cfg(feature = "fault-injection")]
+    let inv = inventory::inventory_observed(&repo_path, || {
+        if let Some(hook) = opts.after_commits_listed {
+            hook(&repo_path);
+        }
+    })?;
+    #[cfg(not(feature = "fault-injection"))]
     let inv = inventory::inventory(&repo_path)?;
     report.foreign_local.clone_from(&inv.foreign);
     // Item estranho dentro das pastas de dados: o repositório não o grava,
@@ -1091,22 +1107,36 @@ fn run_send(
             report.commits_sent += report.files_sent - before;
         }
     }
-    finish_counts(p, &inv, report)
+    let removed = removed_here(catalog, &d.repository_id)?;
+    finish_counts(p, &inv, &removed, report)
+}
+
+/// Snapshots que a retenção já removeu deste repositório.
+fn removed_here(catalog: &Catalog, repository_id: &str) -> Result<HashSet<String>, EngineError> {
+    Ok(catalog
+        .removals(repository_id)?
+        .into_iter()
+        .filter(|r| r.removed_at.is_some())
+        .map(|r| r.snapshot_id)
+        .collect())
 }
 
 fn finish_counts(
     p: &dyn StorageProvider,
     inv: &Inventory,
+    removed: &HashSet<String>,
     report: &mut SendReport,
 ) -> Result<(), EngineError> {
     let local: HashSet<&str> = inv.commits.iter().map(|f| file_name(&f.rel)).collect();
     let on_copy = p.list(&key("commits")?)?;
     report.snapshots_on_copy = on_copy.len() as u64;
-    report.snapshots_only_on_copy = on_copy
-        .iter()
-        .filter(|e| !local.contains(e.name.as_str()))
-        .map(|e| e.name.clone())
-        .collect();
+    for e in on_copy.iter().filter(|e| !local.contains(e.name.as_str())) {
+        if removed.contains(&e.name) {
+            report.snapshots_removed_here.push(e.name.clone());
+        } else {
+            report.snapshots_only_on_copy.push(e.name.clone());
+        }
+    }
     Ok(())
 }
 
@@ -1274,6 +1304,8 @@ pub struct CopyCheck {
     pub keys_outdated: Vec<String>,
     /// Snapshots que só existem na cópia.
     pub snapshots_only_on_copy: Vec<String>,
+    /// Removidos daqui pela retenção e mantidos na cópia.
+    pub snapshots_removed_here: Vec<String>,
     pub snapshots_on_copy: u64,
     /// Verificação completa (abrindo a cópia com a chave), se pedida.
     pub full: Option<VerifyReport>,
@@ -1339,6 +1371,7 @@ pub fn verify_copy_with(
             corrupt: Vec::new(),
             keys_outdated: Vec::new(),
             snapshots_only_on_copy: Vec::new(),
+            snapshots_removed_here: Vec::new(),
             snapshots_on_copy: 0,
             full: None,
             downloaded: None,
@@ -1394,13 +1427,20 @@ pub fn verify_copy_with(
             commits_sent: 0,
             snapshots_on_copy: 0,
             snapshots_only_on_copy: Vec::new(),
+            snapshots_removed_here: Vec::new(),
             temps_cleaned: 0,
             foreign_local: Vec::new(),
             problems: Vec::new(),
         };
-        finish_counts(p, &inv, &mut counts)?;
+        finish_counts(
+            p,
+            &inv,
+            &removed_here(catalog, &d.repository_id)?,
+            &mut counts,
+        )?;
         check.snapshots_on_copy = counts.snapshots_on_copy;
         check.snapshots_only_on_copy = counts.snapshots_only_on_copy;
+        check.snapshots_removed_here = counts.snapshots_removed_here;
         check
     };
     let mut check = check;

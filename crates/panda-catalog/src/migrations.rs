@@ -76,6 +76,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "destination_s3",
         sql: include_str!("../migrations/0009_destination_s3.sql"),
     },
+    Migration {
+        version: 10,
+        name: "retention",
+        sql: include_str!("../migrations/0010_retention.sql"),
+    },
 ];
 
 /// Versão de esquema que esta build do aplicativo produz.
