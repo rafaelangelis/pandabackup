@@ -1,5 +1,5 @@
-//! Suíte de conformidade: o que todo destino precisa cumprir (pasta agora;
-//! SFTP e S3 nas fases 9b e 9c rodam a mesma suíte).
+//! Suíte de conformidade: o que todo destino precisa cumprir (pasta, SFTP
+//! e S3 rodam a mesma suíte).
 //!
 //! Uso nos testes de cada destino: [`run`] com um destino vazio e
 //! acessível. Falha com `panic!` e mensagem dizendo qual regra quebrou.
@@ -84,6 +84,15 @@ fn new_files_are_written_verified_and_listed(p: &dyn StorageProvider, base: &str
         "listar pastas",
     );
     assert_eq!(dirs, vec!["ab".to_owned()]);
+    if !p.has_directories() {
+        // S3: pastas vazias não existem; criar pasta não faz nada.
+        ok(
+            p.ensure_dir(&key(&format!("{base}/objetos/vazia"))),
+            "criar pasta",
+        );
+        assert!(ok(p.list(&key(&format!("{base}/objetos"))), "listar").is_empty());
+        return;
+    }
     // Pasta vazia criada explicitamente aparece na listagem de pastas.
     ok(
         p.ensure_dir(&key(&format!("{base}/objetos/vazia"))),

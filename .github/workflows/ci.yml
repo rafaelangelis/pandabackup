@@ -59,10 +59,31 @@ jobs:
       - name: Testes Rust
         # O runner do GitHub roda como administrador: os testes de cópia de
         # sombra (VSS, Fase 8) rodam de verdade e falham se não puderem.
+        # Fase 9c: os testes de destino S3 rodam contra um servidor S3 de
+        # verdade (SeaweedFS, release oficial, SHA-256 fixado, só
+        # 127.0.0.1) e são obrigatórios aqui (PANDA_REQUIRE_S3_TESTS),
+        # incluindo a porta HTTPS com certificado autoassinado (o cliente
+        # tem de recusar). O servidor sobe NESTE passo: iniciado num passo
+        # separado, ele já não respondia quando os testes chegaram.
         env:
           PANDA_REQUIRE_ADMIN_TESTS: "1"
           PANDA_REQUIRE_SFTP_TESTS: "1"
-        run: cargo test --workspace --locked
+          PANDA_REQUIRE_S3_TESTS: "1"
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/s3-teste/windows-ci.ps1 -Out "$env:RUNNER_TEMP\panda-s3" -SemGithubEnv
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          . "$env:RUNNER_TEMP\panda-s3\env.ps1"
+          cargo test --workspace --locked
+
+      - name: Logs do servidor S3 de teste (só se algo falhou)
+        if: failure()
+        shell: powershell
+        run: |
+          Get-ChildItem "$env:RUNNER_TEMP\panda-s3" -Filter 'weed-*' -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "=== $($_.Name) (últimas 60 linhas)"
+            Get-Content $_.FullName -Tail 60
+          }
+          Get-Process weed -ErrorAction SilentlyContinue | Format-Table Id, StartTime
 
       - name: Tipos TypeScript gerados estão atualizados
         shell: bash

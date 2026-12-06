@@ -998,3 +998,66 @@ recusado; ver DATABASE §8.12). A cópia no servidor, baixada por qualquer
 programa SFTP para uma pasta, abre com o binário da Fase 9 como
 repositório: o lock do Windows só mantém o `repo.lock` aberto (sem
 truncar) e ignora o texto da reserva.
+
+### 13.7 Cópia num bucket S3 (Fase 9c)
+
+O conteúdo da cópia é o mesmo de §13.1, byte a byte, com cada arquivo
+num objeto `<pasta>/<caminho relativo>` (ex.: `pc/objects/ab/<id>`). Não
+há pastas: uma "pasta" existe enquanto houver objeto dentro dela. O que
+muda é a reserva e o que nunca é apagado.
+
+**Reserva** (`repo.lock`), texto UTF-8:
+
+```
+PANDA BACKUP reserva v1
+<uuid da reserva>
+<nome do computador>
+<MachineGuid do Windows>
+<pid do processo>
+<contador de renovações>
+```
+
+- Tomada com `If-None-Match: *` (objeto não existe) ou `If-Match: <etag
+  lido>` (objeto livre ou abandonado). 412 = outro processo mexeu no
+  meio: relê e tenta de novo uma vez; depois, `destination.busy`.
+- Renovada a cada 30 s reescrevendo o objeto com `If-Match` e o contador
+  somado (conteúdo igual teria o mesmo ETag). Renovação que não dá certo
+  (erro do servidor, resposta perdida, 412): o dono relê a reserva; se as
+  5 primeiras linhas são as suas, adota a versão lida e segue (tenta de
+  novo na volta seguinte); se são de outro (ou ela sumiu), a reserva está
+  perdida e o dono não publica mais nada. Sem confirmação no servidor há
+  mais de **metade do prazo** (5 min) — rede fora, computador suspenso —
+  o dono também não publica mais (outro pode assumir a qualquer momento).
+  Antes de substituir uma fatia de chave, o dono relê a reserva e confere
+  as 5 primeiras linhas.
+- Abandonada: `Date` − `Last-Modified` da resposta do servidor ≥ 10 min
+  (sem `Date`, o relógio deste computador; sem `Last-Modified`, a reserva
+  ocupada é recusada com mensagem clara),
+  ou, se o computador da reserva é este (mesmo nome **e** mesmo
+  `MachineGuid`), quando o processo dono já terminou.
+- Liberada regravando com `If-Match` o texto `PANDA BACKUP reserva
+  livre` (nunca apagada). Falhou = vence pelo prazo.
+
+**Objeto reprovado na releitura**: no S3 o objeto só é relido depois de
+ter o nome final. Se a releitura não confere, o processo que acabou de
+criá-lo o regrava **vazio** (`If-Match` na versão que ele mesmo gravou;
+se outro mexeu, nada é tocado). Nenhum arquivo do repositório tem 0
+bytes: o envio seguinte o vê com tamanho diferente e o substitui
+(`If-Match` na versão vazia) e confere de novo. Um objeto vazio nunca é
+dado como "já enviado".
+
+**Objeto de prova** (`tmp/s3-prova.panda-envio.tmp`): regravado a cada
+conferência das gravações condicionais (cadastro e começo de cada envio);
+conteúdo `panda-teste-a`/`-c`/`-d`, sem nada do repositório.
+
+**Marca do destino** (`tmp/<id do destino>.panda-destino`): a mesma de
+§13.6, gravada com `If-None-Match` no cadastro.
+
+Envio, conferência e download ignoram `repo.lock` e `tmp/`. Uma cópia
+baixada do bucket por qualquer programa S3 é um repositório completo e
+abre com o binário da Fase 9 como pasta (o texto da reserva é ignorado
+pelo lock do Windows).
+
+**Rollback**: o binário da Fase 9b recusa o catálogo v9 (DATABASE §8.13);
+a cópia no bucket continua íntegra e pode ser baixada por qualquer
+programa S3.

@@ -39,6 +39,9 @@ exceptions = [
     # untrusted (dependência do ring): ISC. ISC é permissiva (equivalente à MIT).
     { allow = ["ISC"], crate = "ring" },
     { allow = ["ISC"], crate = "untrusted" },
+    # rustls-webpki (validação de certificados do HTTPS do destino S3, Fase 9c,
+    # ADR-021): ISC.
+    { allow = ["ISC"], crate = "rustls-webpki" },
 ]
 
 [licenses.private]

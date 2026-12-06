@@ -48,6 +48,9 @@ credenciais em URL ou configuração exportada.
 
 ## 6. S3 e imutabilidade
 
+(Implementação atual na §11; multipart e Object Lock ficaram fora da
+Fase 9c, ADR-021.)
+
 -   Suporte a multipart upload.
 -   ETag não deve ser tratado universalmente como checksum do conteúdo.
 -   Usar checksum explícito quando suportado.
@@ -137,3 +140,50 @@ leitura, falta de espaço e remoção durante job.
 - Volta (download): `destino baixar`, `destino verificar --completo
   --baixar-em` e `restore --copia … --baixar-em` trazem a cópia para uma
   pasta local, conferindo cada arquivo; retomável.
+
+## 11. Implementação atual (Fase 9c: S3 compatível)
+
+- `panda_storage::S3Provider` (ADR-021): `ureq` + SigV4 própria +
+  `rustls` com os certificados do Windows. Local no catálogo:
+  `https://servidor[:porta]/bucket[/pasta]`; mídia `network`
+  (repositório sem criptografia recusado). O bucket precisa existir
+  (`destination.bucket_missing`).
+- Exige gravações condicionais (`If-None-Match: *` e `If-Match`),
+  **provadas** no cadastro e a cada envio; servidor que as ignora (Garage)
+  ou recusa = `destination.server_unsupported`. AWS S3 e Cloudflare R2
+  as suportam (documentação dos serviços; não testados de verdade nesta
+  fase, decisão 9).
+- Consistência: PUT atômico (nunca objeto pela metade com o nome final);
+  `If-None-Match` impede sobrescrever; releitura BLAKE3 de cada objeto;
+  `x-amz-checksum-sha256` em todo PUT. ETag nunca é usado como checksum
+  do conteúdo (só como versão para `If-Match`).
+- **Nunca apaga nada no servidor** (nenhum `DELETE`): reserva liberada
+  é regravada como livre; não há temporários (`clean_temp` = 0).
+- Concorrência: reserva por CAS (REPOSITORY_FORMAT §13.7).
+- Rede: conexão em até 15 s; cada pedido em até 60 s mais o tempo do
+  corpo a 32 KiB/s (um objeto de 256 MiB tem até ~2 h); até 3 novas
+  tentativas em 500/502/503/504 só nos pedidos seguros. Queda, 408 e 429
+  = `destination.unavailable`; certificado não confiável = erro de E/S
+  ("certificado do servidor recusado"). Porta padrão escrita
+  (`https://servidor:443/…`) é a mesma que sem porta.
+- Objeto que não passa na releitura é regravado vazio por quem o criou
+  (CAS) e substituído no envio seguinte (REPOSITORY_FORMAT §13.7): nunca
+  fica como "já enviado".
+- Listagem: resposta sem `ListBucketResult` literal (ex.: prefixo de
+  namespace) ou marcador de continuação repetido = erro, nunca "vazio" nem
+  laço sem fim.
+- Erros: `destination.bucket_missing`, `destination.auth_failed`
+  (chave desconhecida, assinatura errada), relógio fora de hora
+  (`RequestTimeTooSkewed`, mensagem pede para acertar o relógio),
+  `destination.server_unsupported`, além dos da 9b.
+- Credenciais: Access Key ID no catálogo, segredo com DPAPI fora dele;
+  `destino senha` confere antes de guardar; `destino remover` apaga.
+- Conformidade: `conformance::run` aprovada no SeaweedFS (WSL e
+  Windows/CI), listagem com mais de 1000 objetos (paginação), quedas
+  reais (proxy TCP), servidor desligado, credencial errada, bucket
+  inexistente, certificado autoassinado, servidor sem condições,
+  reserva abandonada/renovada/perdida e nenhum `DELETE` enviado.
+- Custos (cobrados pelo serviço, não medidos aqui): por arquivo enviado,
+  1 PUT + 1 GET de releitura (o tamanho do arquivo em tráfego de saída);
+  por envio, a conferência das condições (4 PUTs, 1 HEAD, 1 GET),
+  listagens e 1 PUT por renovação da reserva (a cada 30 s).

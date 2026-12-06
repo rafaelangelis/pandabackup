@@ -1,6 +1,6 @@
 [package]
 name = "panda-storage"
-description = "Destinos de armazenamento do PANDA BACKUP: contrato comum, pasta (local, removível, rede) e SFTP"
+description = "Destinos de armazenamento do PANDA BACKUP: contrato comum, pasta (local, removível, rede), SFTP e S3"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,12 +14,17 @@ fault-injection = []
 
 [dependencies]
 blake3.workspace = true
+hmac.workspace = true
 panda-fs-windows.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
+rustls.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+ureq.workspace = true
 uuid.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 zeroize.workspace = true

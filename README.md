@@ -42,7 +42,7 @@ compressão, criptografar dados e permitir restauração verificável.
     avance sem minha aprovação."**
 4.  Faça commits frequentes e mantenha os testes verdes.
 
-## Estrutura do código (Fases 1–9)
+## Estrutura do código (Fases 1–9c)
 
 ```
 Cargo.toml                 workspace Rust (toolchain fixado em rust-toolchain.toml)
@@ -55,7 +55,7 @@ crates/panda-repository    repositório (formatos 1 e 2: pedaços por conteúdo 
 crates/panda-restore       restauração verificada em pasta nova
 crates/panda-engine        backup de pasta (completo e incremental), restauração, sincronização, versões, linha do tempo e índice de pedaços
 crates/panda-monitor       monitoramento contínuo: vigia, fila persistente, ciclos, lacunas
-crates/panda-storage       destinos (Fases 9 e 9b): contrato StorageProvider, pasta local/removível/rede, servidor SFTP, suíte de conformidade
+crates/panda-storage       destinos (Fases 9, 9b e 9c): contrato StorageProvider, pasta local/removível/rede, servidor SFTP, bucket S3, suíte de conformidade
 apps/panda-cli             pandabackup-cli: paths, catalog, repo, snapshot, restore, monitor, history, destino
 apps/desktop               Tauri 2 + React + TypeScript (tela de diagnóstico)
 tools/cdc-poc              prova de conceito da Fase 6 (medição dos tamanhos de pedaço; fora do app)

@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 8;
-const NEXT: u32 = 9;
+const LATEST: u32 = 9;
+const NEXT: u32 = 10;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -504,6 +504,10 @@ fn published_migration_checksums_are_frozen() {
         (
             8,
             "ef54ca541a8795e4457138df167b3412bae6887bc07b59cd4f8db585aa4fb9a2",
+        ),
+        (
+            9,
+            "cf9d1cea8023f12d8cd7bbbeea1f8170e648ef3e97b3190ce6b403cbaa21744f",
         ),
     ];
     for (version, expected) in frozen {
@@ -1290,7 +1294,7 @@ fn destinations_roundtrip_and_one_location_serves_one_repository() {
 }
 
 #[test]
-fn v7_catalog_migrates_to_v8_keeping_destinations() {
+fn v7_catalog_migrates_to_the_latest_keeping_destinations() {
     let (_d, paths) = fresh();
     let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..7]).unwrap();
     cat.upsert_repository(REPO, "x", 3, "t").unwrap();
@@ -1303,12 +1307,13 @@ fn v7_catalog_migrates_to_v8_keeping_destinations() {
         })
         .unwrap();
     drop(cat);
+    // Um catálogo v7 vai direto para a versão atual (0008 e 0009).
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![8]);
+    assert_eq!(rep.migrations_applied, vec![8, 9]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v7-pre-v8-")
+            .starts_with("catalog-v7-pre-v9-")
     );
     assert_eq!(
         cat.destination(&d.id).unwrap().unwrap().location,
@@ -1391,5 +1396,100 @@ fn sftp_destinations_keep_connection_data_without_secrets() {
     // Remover o destino remove os dados de conexão.
     assert!(cat.remove_destination(&d.id).unwrap());
     assert_eq!(cat.sftp_details(&d.id).unwrap(), None);
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+fn s3(endpoint: &str, prefix: &str) -> S3Details {
+    S3Details {
+        endpoint: endpoint.into(),
+        bucket: "meu-bucket".into(),
+        prefix: prefix.into(),
+        region: "us-east-1".into(),
+        addressing: "path".into(),
+        access_key_id: "AKIAEXEMPLO".into(),
+    }
+}
+
+#[test]
+fn s3_destinations_keep_connection_data_without_secrets() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    let new = |loc: &'static str| NewDestination {
+        repository_id: REPO,
+        kind: "s3",
+        location: loc,
+        medium: "network",
+    };
+    let d = cat
+        .add_s3_destination(
+            &new("https://s3.exemplo.com/meu-bucket/pc"),
+            &s3("https://s3.exemplo.com", "pc"),
+        )
+        .unwrap();
+    assert_eq!(
+        cat.s3_details(&d.id).unwrap().unwrap(),
+        s3("https://s3.exemplo.com", "pc")
+    );
+    // Dados inválidos: nada fica pela metade (nem o destino).
+    for bad in [
+        s3("ftp://x", "pc"),
+        s3("https://x", "/pc"),
+        s3("https://x", "pc/"),
+        S3Details {
+            bucket: "ab".into(),
+            ..s3("https://x", "")
+        },
+        S3Details {
+            addressing: "outro".into(),
+            ..s3("https://x", "")
+        },
+        S3Details {
+            access_key_id: String::new(),
+            ..s3("https://x", "")
+        },
+    ] {
+        assert!(
+            cat.add_s3_destination(&new("https://x/meu-bucket/outra"), &bad)
+                .is_err(),
+            "{bad:?}"
+        );
+        assert!(
+            cat.destination_at("https://x/meu-bucket/outra")
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(cat.remove_destination(&d.id).unwrap());
+    assert_eq!(cat.s3_details(&d.id).unwrap(), None);
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn v8_catalog_migrates_to_v9_keeping_sftp_destinations() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..8]).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    let d = cat
+        .add_sftp_destination(
+            &NewDestination {
+                repository_id: REPO,
+                kind: "sftp",
+                location: "sftp://ana@nas.local:22/srv/copia",
+                medium: "network",
+            },
+            &sftp("password", None),
+        )
+        .unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![9]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v8-pre-v9-")
+    );
+    assert_eq!(cat.sftp_details(&d.id).unwrap().unwrap().auth, "password");
+    assert_eq!(cat.s3_details(&d.id).unwrap(), None);
     assert!(cat.verify().unwrap().is_ok());
 }

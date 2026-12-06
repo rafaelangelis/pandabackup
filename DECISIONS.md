@@ -874,6 +874,119 @@ capacidades sem teste de mutação (M13); ramo `fase9b-wip` unido ao
 
 **Testes.** Ver TESTING.md (Fase 9b).
 
+## ADR-021 --- Destino S3 compatível (Fase 9c, aceito)
+
+**Contexto.** A Fase 9c acrescenta bucket S3 (AWS, Cloudflare R2 e
+compatíveis) aos destinos de cópia (ADR-019/020): mesma cópia byte a
+byte, mesmo contrato `StorageProvider`, mesma suíte de conformidade. No
+S3 não há pasta, rename nem lock: a gravação segura depende de
+**gravações condicionais** (`If-None-Match: *` = só cria se não existe;
+`If-Match: <etag>` = só substitui a versão lida), que nem todo servidor
+compatível respeita.
+
+**Opções (biblioteca).** (a) `aws-sdk-s3`; (b) `object_store`;
+(c) `ureq` 3 + assinatura SigV4 própria. Spike contra SeaweedFS 4.56 e
+Garage 2.6.0 de verdade (`spikes/s3-*`): as três fazem PUT condicional,
+checksum SHA-256, listagem e recusam certificado vencido. `aws-sdk-s3`:
+140 crates, assíncrona; `object_store`: 128 crates, assíncrona, puxa
+`aws-lc-sys` (C, cmake/nasm); `ureq`: **42 crates**, síncrona (combina
+com o contrato), TLS por `rustls` com o mesmo `ring` já usado pelo SSH e
+os certificados do Windows (`rustls-platform-verifier`). A SigV4 própria
+(~150 linhas) passa nos vetores oficiais da AWS (get-vanilla, GetObject
+com Range, ListObjects). O Garage **aceita e ignora** as duas condições
+(grava por cima, devolve 200): prova de que a conferência no cadastro é
+indispensável.
+
+**Escolha** (plano aprovado pelo usuário em 2026-12-06, 11 decisões):
+1. `ureq =3.6.0` (sem features padrão; `rustls-no-provider` +
+   `platform-verifier`), `rustls 0.23` com o provedor `ring`, SigV4
+   própria (`hmac` + `sha2`, já no projeto). Sem SDK. Licença ISC do
+   `rustls-webpki` (validação de certificados) aceita como exceção
+   nomeada no `deny.toml`, como a do `ring` (ADR-020).
+2. **Gravações condicionais obrigatórias e provadas**: no cadastro e no
+   começo de cada envio (`check_capabilities`), num objeto de prova
+   (`tmp/s3-prova.panda-envio.tmp`): `If-None-Match: *` sobre objeto
+   existente tem de dar 412; `If-Match` com versão errada, 412; com a
+   certa, substituir; e a releitura tem de devolver o gravado. Falhou =
+   `destination.server_unsupported` (Garage, B2 e GCS ficam de fora).
+3. **Nada é apagado no S3**, nunca (nenhum `DELETE` no código): a
+   reserva é regravada como "livre" ao liberar; não há temporários; o
+   objeto de prova e a marca do destino ficam. Basta uma chave com
+   `GetObject`, `PutObject` e `ListBucket`; versionamento do bucket
+   recomendado (SECURITY §8.3).
+4. Access Key ID no catálogo (não é segredo); o segredo com DPAPI fora
+   dele (`keys\destino-<id>.segredo`, como na 9b). O segredo nunca
+   trafega: só assina (HMAC) cada pedido.
+5. HTTPS obrigatório (HTTP só para `127.0.0.1`/`localhost`, testes),
+   certificados do Windows. Endereço `https://servidor[:porta]/bucket[/pasta]`
+   + região; bucket no caminho ou no subdomínio (automático: subdomínio
+   em `*.amazonaws.com`, caminho nos demais; `--enderecamento` força).
+6. Releitura de cada objeto depois do PUT (BLAKE3, como pasta e SFTP) e
+   `x-amz-checksum-sha256` em todo PUT (o servidor que o suporta recusa
+   corpo corrompido no caminho). Custo: cada objeto é baixado uma vez
+   depois de enviado (tráfego de saída e GETs cobrados pelo serviço; R66).
+7. Até 3 novas tentativas (0,5 s, 1 s, 2 s) só para 500/502/503/504 e só
+   em pedido seguro de repetir (leitura, listagem, PUT `If-None-Match`);
+   nunca em `If-Match` (a versão pode já ter mudado).
+8. Testes contra servidores reais: SeaweedFS (WSL local; Windows no CI,
+   obrigatório), Garage no WSL como o servidor que ignora condições
+   (só local), porta HTTPS com certificado autoassinado, proxy TCP para
+   quedas e para provar que nenhum `DELETE` sai. Binários oficiais com
+   SHA-256 fixado. Sem MinIO.
+9. AWS/R2 de verdade só se o usuário pedir.
+10. Migração 0009 `destination_s3`; REPOSITORY_FORMAT §13.7.
+11. Fora desta fase: multipart (arquivo de até 256 MiB vai num PUT
+    só), Object Lock, adaptadores por provedor, envio automático,
+    paralelismo.
+
+**Gravação de cada arquivo** (`put_new`): PUT `If-None-Match: *` (com
+`x-amz-checksum-sha256`) → 412 = já existe: igual = envio retomado,
+diferente = `destination.conflict`, nada sobrescrito → releitura
+(BLAKE3). Releitura que não confere: o objeto recém-criado é regravado
+vazio (CAS na versão gravada agora) e o envio seguinte o substitui
+(nenhum arquivo do repositório tem 0 bytes; vazio nunca é "já enviado"). Fatias de chave (`put_replace`): reserva relida, HEAD (etag),
+PUT `If-Match` (412 = outro mexeu = `destination.busy`), releitura. O
+PUT do S3 é atômico: não há objeto pela metade com o nome final.
+
+**Reserva** (REPOSITORY_FORMAT §13.7): objeto `repo.lock` criado com
+`If-None-Match` (ou tomado com `If-Match` se livre ou abandonado),
+renovado a cada 30 s reescrevendo-o com `If-Match` (contador de
+renovações, porque o ETag do mesmo conteúdo seria o mesmo), abandonado
+depois de 10 min sem renovação pela **hora do servidor** (`Date` menos
+`Last-Modified` da mesma resposta) ou, neste computador, quando o
+processo dono morreu. Renovação que falha: relê; ainda é sua = segue;
+de outro = perdida, nada mais é publicado. Sem confirmação há metade do
+prazo (computador suspenso, rede fora): o dono para de publicar.
+
+**Consequências.**
+- Como no SFTP, conferência completa e restauração **baixam** a cópia
+  (`--baixar-em`); nada é decifrado no servidor.
+- Sem multipart, cada arquivo vai num PUT só; os arquivos do repositório
+  têm no máximo 256 MiB (pedaços de até 8 MiB, manifests limitados).
+  Uma queda no meio perde só aquele arquivo (o próximo envio reenvia).
+- Sem pastas no S3: `create_root`, `ensure_dir` e `clean_temp` não fazem
+  nada; a conformidade pula as asserções de pasta vazia
+  (`has_directories() == false`).
+- Objetos que sobram por conta da regra "nunca apagar": `repo.lock`
+  livre, `tmp/s3-prova.panda-envio.tmp` e a marca do destino (bytes).
+- `rustls` marca o provedor `ring` como obsoleto desde 0.23.48 ("sem
+  algoritmos pós-quânticos"); usado com `#[allow(deprecated)]` para não
+  trazer `aws-lc-rs` (C, cmake/nasm). Troca prevista quando o `ring`
+  sair ou o pós-quântico for exigido (R67).
+
+- Revisão independente (2026-12-06, revisor sem o contexto da
+  implementação, lendo o commit): nenhum achado alto; 2 médios corrigidos
+  com teste — objeto reprovado na releitura ficava no bucket e o envio
+  seguinte o aceitava pelo tamanho (agora isolado vazio e substituído);
+  uma falha passageira na renovação derrubava a reserva (agora relê e
+  segue) — e baixos corrigidos: prazo local da reserva (suspensão), porta
+  padrão escrita quebrava a assinatura, corpo acima do limite sem tamanho
+  declarado virava "indisponível", 408/429, marcador de listagem repetido,
+  resposta de listagem em outra forma, `Date` ausente, prova das
+  condições no cadastro agora com a reserva.
+
+**Testes.** Ver TESTING.md (Fase 9c).
+
 ## ADRs pendentes
 
 -   Limites de concorrência.

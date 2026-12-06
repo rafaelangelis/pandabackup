@@ -165,6 +165,36 @@ controlada por credenciais separadas no destino remoto.
   ChaCha20-Poly1305/AES-GCM). Sem RSA (alerta RUSTSEC-2023-0071 da crate
   `rsa`).
 
+## 8.3 Destino S3 (Fase 9c)
+
+- **Segredo da chave de acesso**: lido só do console sem eco ou da
+  entrada padrão; guardado com DPAPI fora do catálogo (DATABASE §8.13);
+  em memória que é zerada, redigido em `Debug`. Diferente da senha SFTP,
+  ele **nunca trafega**: só assina cada pedido (HMAC-SHA256, SigV4).
+  Teste ponta a ponta confere que ele não aparece em nenhum arquivo do
+  aplicativo nem nas mensagens de erro.
+- **HTTPS obrigatório** (certificados do Windows; certificado não
+  confiável recusado); HTTP só para `127.0.0.1`/`localhost` (testes).
+- O bucket só vê arquivos cifrados; repositório sem criptografia nunca
+  vai para S3.
+- **Nada é apagado** pelo aplicativo. Recomendações (mostradas no
+  cadastro): chave de acesso própria, só para o bucket, com
+  `s3:GetObject`, `s3:PutObject` e `s3:ListBucket` (sem
+  `s3:DeleteObject`), e **versionamento do bucket ligado**: aí nem quem
+  roubar a chave consegue destruir as versões anteriores, só gravar
+  versões novas (R61 vale também aqui). Exemplo de política (AWS):
+
+  ```json
+  {"Version":"2012-10-17","Statement":[
+    {"Effect":"Allow","Action":["s3:ListBucket"],"Resource":"arn:aws:s3:::meu-bucket"},
+    {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":"arn:aws:s3:::meu-bucket/pc/*"}
+  ]}
+  ```
+- Servidor que ignora gravações condicionais é recusado: sem elas, uma
+  cópia poderia ser sobrescrita sem aviso por outro envio.
+- Quem controla o serviço pode apagar ou trocar objetos (R57): a
+  conferência detecta, como no SFTP.
+
 ## 9. Auditoria e privacidade
 
 Registrar alterações de configuração, restaurações, exclusões e falhas.

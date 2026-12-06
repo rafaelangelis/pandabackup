@@ -115,7 +115,7 @@ O SQL acima é ilustrativo, não esquema final. Definir tratamento de
 `INTEGER` para tamanhos grandes, criptografia de campos, normalização e
 índices antes de congelar o esquema.
 
-## 8. Implementação atual (Fases 1–9)
+## 8. Implementação atual (Fases 1–9c)
 
 Fundação (Fase 1), repositórios/snapshots (Fase 2, migração 0002) e
 origem dos snapshots (Fase 3, migração 0003).
@@ -406,4 +406,30 @@ a partir dos manifests do repositório (o teste
 - Rollback: o binário da Fase 9 recusa o catálogo v8 (esquema mais
   novo); volta-se pela cópia `catalog-v7-pre-v8-….db` (§8.4), perdendo
   só os cadastros SFTP feitos depois (as cópias no servidor continuam
+  inteiras).
+
+### 8.13 Esquema v9 (`0009_destination_s3.sql`, Fase 9c)
+
+- `destination_s3` (`STRICT`, FK → `destinations` com `ON DELETE
+  CASCADE`): uma linha por destino `kind = 's3'` — `endpoint`
+  (`https://servidor[:porta]`; `http://` só para testes em loopback),
+  `bucket` (3–63), `prefix` (pasta no bucket, sem barra no início nem no
+  fim, `''` = raiz), `region`, `addressing` (`path`/`virtual-host`),
+  `access_key_id`.
+- **Nenhum segredo no catálogo.** O segredo da chave de acesso fica em
+  `keys\destino-<id>.segredo`, no mesmo formato da §8.12 (DPAPI, ligado
+  ao id do destino). Obrigatório (`needs_secret`), pedido no cadastro e
+  trocado com `destino senha` (conferido no servidor antes).
+- Cadastro numa transação (destino + linha S3); a marca do destino é
+  gravada no bucket depois e, se falhar, o cadastro é desfeito.
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v8-pre-v9-….db`); tabela nova vazia; destinos de pasta e
+  SFTP intactos. Testes `v8_catalog_migrates_to_v9_keeping_sftp_destinations`,
+  `v7_catalog_migrates_to_the_latest_keeping_destinations` e
+  `s3_destinations_keep_connection_data_without_secrets` (CHECKs: URL,
+  pasta, bucket, endereçamento e chave vazia recusados, nada pela
+  metade); checksum congelado em `published_migration_checksums_are_frozen`.
+- Rollback: o binário da Fase 9b recusa o catálogo v9 (esquema mais
+  novo); volta-se pela cópia `catalog-v8-pre-v9-….db` (§8.4), perdendo
+  só os cadastros S3 feitos depois (as cópias no bucket continuam
   inteiras).

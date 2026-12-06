@@ -56,6 +56,11 @@ regex = "1.13.2"
 # tem alerta sem correção (RUSTSEC-2023-0071); chaves do usuário: ed25519.
 russh = { version = "=0.66.1", default-features = false, features = ["ring", "key-encryption"] }
 russh-sftp = "=4.0.0"
+# Fase 9c (S3, ADR-021): HTTP síncrono; TLS rustls com o provedor `ring`
+# (o mesmo do SSH) e os certificados do Windows. Sem as features padrão
+# (que puxariam aws-lc-rs, que compila C com cmake/nasm).
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "backup"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

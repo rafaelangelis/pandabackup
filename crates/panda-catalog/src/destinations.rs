@@ -1,4 +1,4 @@
-//! Destinos no catálogo (migrações 0007 e 0008): onde fica cada cópia do
+//! Destinos no catálogo (migrações 0007, 0008 e 0009): onde fica cada cópia do
 //! repositório, como conectar (SFTP) e como foi o último envio. O conteúdo
 //! da cópia é conferido na própria cópia; estas tabelas não decidem
 //! sozinhas o que existe lá. Nenhum segredo fica aqui.
@@ -111,6 +111,22 @@ pub struct SftpDetails {
     pub key_path: Option<String>,
 }
 
+/// Como conectar a um destino S3 (migração 0009). Sem segredos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct S3Details {
+    /// `https://servidor[:porta]`.
+    pub endpoint: String,
+    pub bucket: String,
+    /// Pasta dentro do bucket (`""` = raiz).
+    pub prefix: String,
+    pub region: String,
+    /// `path` ou `virtual-host`.
+    pub addressing: String,
+    /// Identificador da chave de acesso (o segredo fica fora do catálogo).
+    pub access_key_id: String,
+}
+
 /// Novo destino.
 #[derive(Debug, Clone, Copy)]
 pub struct NewDestination<'a> {
@@ -175,6 +191,54 @@ impl Catalog {
         )?;
         tx.commit()?;
         Ok(rec)
+    }
+
+    /// Cadastra um destino S3 (destino + dados de conexão, juntos).
+    pub fn add_s3_destination(
+        &self,
+        d: &NewDestination<'_>,
+        s: &S3Details,
+    ) -> Result<DestinationRecord, CatalogError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let rec = self.add_destination(d)?;
+        tx.execute(
+            "INSERT INTO destination_s3 (destination_id, endpoint, bucket, prefix, region,
+                 addressing, access_key_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                rec.id,
+                s.endpoint,
+                s.bucket,
+                s.prefix,
+                s.region,
+                s.addressing,
+                s.access_key_id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Dados de conexão de um destino S3.
+    pub fn s3_details(&self, id: &str) -> Result<Option<S3Details>, CatalogError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT endpoint, bucket, prefix, region, addressing, access_key_id
+                 FROM destination_s3 WHERE destination_id = ?1",
+                [id],
+                |r| {
+                    Ok(S3Details {
+                        endpoint: r.get(0)?,
+                        bucket: r.get(1)?,
+                        prefix: r.get(2)?,
+                        region: r.get(3)?,
+                        addressing: r.get(4)?,
+                        access_key_id: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Dados de conexão de um destino SFTP.

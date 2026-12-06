@@ -1,0 +1,11 @@
+[package]
+name = "s3-objectstore-poc"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }
+tokio = { version = "1", features = ["rt", "macros"] }

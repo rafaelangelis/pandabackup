@@ -24,15 +24,17 @@
 //! uma pasta local ([`download_copy`]), conferida arquivo a arquivo.
 
 use crate::{EngineError, refuse_downgrade};
-use panda_catalog::{Catalog, DestinationRecord, NewDestination, SendResult, SftpDetails};
+use panda_catalog::{
+    Catalog, DestinationRecord, NewDestination, S3Details, SendResult, SftpDetails,
+};
 use panda_fs_windows::medium::Medium;
 use panda_repository::inventory::{self, FileClass, Inventory, RepoFile};
 use panda_repository::{
     Credentials, HEADER_FILE, LOCK_FILE, RepoHeader, Repository, VerifyLevel, VerifyReport,
 };
 use panda_storage::{
-    FolderProvider, HostKey, Key, PutOutcome, SftpAuth, SftpProvider, SftpTarget, StorageError,
-    StorageProvider,
+    Addressing, FolderProvider, HostKey, Key, PutOutcome, S3Auth, S3Provider, S3Target, SftpAuth,
+    SftpProvider, SftpTarget, StorageError, StorageProvider,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +45,14 @@ use zeroize::Zeroizing;
 pub const KIND_FOLDER: &str = "folder";
 /// Tipo "servidor SFTP" no catálogo.
 pub const KIND_SFTP: &str = "sftp";
+/// Tipo "bucket S3" no catálogo.
+pub const KIND_S3: &str = "s3";
+
+/// Destino num servidor (SFTP, S3): conferência completa e restauração
+/// baixam a cópia antes (nada é decifrado nem aberto no servidor).
+pub fn is_remote(kind: &str) -> bool {
+    kind == KIND_SFTP || kind == KIND_S3
+}
 
 /// Credencial de um destino que pede (SFTP): a senha do servidor ou a frase
 /// da chave SSH. O aplicativo carrega (DPAPI) ou pede ao usuário; nunca vai
@@ -64,6 +74,7 @@ impl std::fmt::Debug for DestAccess {
 enum Dest {
     Folder(FolderProvider),
     Sftp(Box<SftpProvider>),
+    S3(Box<S3Provider>),
 }
 
 impl Dest {
@@ -71,6 +82,7 @@ impl Dest {
         match self {
             Self::Folder(f) => f,
             Self::Sftp(s) => s.as_ref(),
+            Self::S3(s) => s.as_ref(),
         }
     }
 }
@@ -248,6 +260,23 @@ fn open_dest(
                 TEMP_DIR,
             )?)))
         }
+        KIND_S3 => {
+            let s = s3_details(catalog, &d.id)?;
+            let target = s3_target(&s)?;
+            let secret = access.secret.clone().ok_or_else(|| {
+                dest_err(
+                    "destination.secret_missing",
+                    "falta o segredo da chave de acesso S3 deste destino",
+                )
+            })?;
+            let auth = S3Auth {
+                access_key: s.access_key_id.clone(),
+                secret,
+            };
+            Ok(Dest::S3(Box::new(S3Provider::connect(
+                target, auth, TEMP_DIR,
+            )?)))
+        }
         other => Err(dest_err(
             "destination.kind_unsupported",
             format!("tipo de destino \"{other}\" não é suportado por esta versão"),
@@ -264,12 +293,36 @@ fn sftp_details(catalog: &Catalog, id: &str) -> Result<SftpDetails, EngineError>
     })
 }
 
-/// O destino precisa de uma credencial (senha ou frase da chave SSH)?
-pub fn needs_secret(catalog: &Catalog, d: &DestinationRecord) -> Result<bool, EngineError> {
-    if d.kind != KIND_SFTP {
-        return Ok(false);
+fn s3_details(catalog: &Catalog, id: &str) -> Result<S3Details, EngineError> {
+    catalog.s3_details(id)?.ok_or_else(|| {
+        dest_err(
+            "destination.s3_details_missing",
+            "os dados de conexão deste destino S3 não estão no catálogo",
+        )
+    })
+}
+
+fn s3_target(s: &S3Details) -> Result<S3Target, EngineError> {
+    let mut url = format!("{}/{}", s.endpoint, s.bucket);
+    if !s.prefix.is_empty() {
+        url.push('/');
+        url.push_str(&s.prefix);
     }
-    Ok(sftp_details(catalog, &d.id)?.auth == "password")
+    Ok(S3Target::parse(
+        &url,
+        &s.region,
+        Addressing::parse(&s.addressing),
+    )?)
+}
+
+/// O destino precisa de uma credencial (senha, frase da chave SSH ou
+/// segredo da chave de acesso S3)?
+pub fn needs_secret(catalog: &Catalog, d: &DestinationRecord) -> Result<bool, EngineError> {
+    match d.kind.as_str() {
+        KIND_SFTP => Ok(sftp_details(catalog, &d.id)?.auth == "password"),
+        KIND_S3 => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 fn sftp_auth(s: &SftpDetails, access: &DestAccess) -> Result<SftpAuth, EngineError> {
@@ -572,6 +625,117 @@ pub fn add_sftp_destination(
     Ok(d)
 }
 
+/// Cadastra uma pasta num bucket S3 como destino do repositório em
+/// `repo_path`. O bucket precisa existir (criado no serviço). Confere de
+/// verdade que o servidor respeita as gravações condicionais
+/// ([`S3Provider::check_capabilities`]) e deixa a marca do destino no
+/// bucket. Nada é apagado no servidor e nada do repositório é enviado no
+/// cadastro.
+pub fn add_s3_destination(
+    catalog: &Catalog,
+    repo_path: &Path,
+    target: &S3Target,
+    auth: &S3Auth,
+) -> Result<DestinationRecord, EngineError> {
+    let header = registered_repository(catalog, repo_path)?;
+    refuse_unencrypted_on_network(&header, Medium::Network)?;
+    let p = S3Provider::connect(target.clone(), auth.clone(), TEMP_DIR)?;
+    match p.check() {
+        Ok(()) => {}
+        Err(StorageError::RootMissing) => {
+            return Err(dest_err(
+                "destination.bucket_missing",
+                format!(
+                    "o bucket \"{}\" não existe nesse servidor; crie-o no serviço antes de cadastrar",
+                    target.bucket
+                ),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    match p.head(&key(HEADER_FILE)?)? {
+        Some(_) => same_repository(&p, repo_path)?,
+        None if copy_root_is_empty(&p)? => {}
+        None => {
+            return Err(dest_err(
+                "destination.not_empty",
+                "essa pasta do bucket não está vazia e não é uma cópia deste repositório; escolha uma pasta vazia",
+            ));
+        }
+    }
+    // Com a reserva: outro computador enviando para a mesma pasta não faz
+    // a prova das condições falhar (diagnóstico errado).
+    let _lock = p.lock(&key(LOCK_FILE)?)?;
+    p.check_capabilities()?;
+    // A mesma pasta já cadastrada por outro nome do servidor (marca deixada
+    // no cadastro dela).
+    for e in p.list(&key(TEMP_DIR)?)? {
+        if let Some(id) = e.name.strip_suffix(DEST_MARK_SUFFIX)
+            && catalog.destination(id)?.is_some()
+        {
+            return Err(dest_err(
+                "destination.already_registered",
+                format!("esta pasta do bucket já é o destino {id} (por outro nome)"),
+            ));
+        }
+    }
+    let endpoint = {
+        let scheme = if target.https { "https" } else { "http" };
+        match target.port {
+            Some(port) => format!("{scheme}://{}:{port}", target.host),
+            None => format!("{scheme}://{}", target.host),
+        }
+    };
+    for other in catalog.destinations(None)? {
+        if other.kind != KIND_S3 {
+            continue;
+        }
+        let o = s3_details(catalog, &other.id)?;
+        if o.endpoint.eq_ignore_ascii_case(&endpoint)
+            && o.bucket == target.bucket
+            && o.prefix == target.prefix
+        {
+            return Err(dest_err(
+                "destination.already_registered",
+                format!("esta pasta do bucket já é o destino {}", other.id),
+            ));
+        }
+    }
+    let d = catalog.add_s3_destination(
+        &NewDestination {
+            repository_id: &header.repository_id,
+            kind: KIND_S3,
+            location: &target.location(),
+            medium: Medium::Network.as_str(),
+        },
+        &S3Details {
+            endpoint,
+            bucket: target.bucket.clone(),
+            prefix: target.prefix.clone(),
+            region: target.region.clone(),
+            addressing: target.addressing.as_str().to_owned(),
+            access_key_id: auth.access_key.clone(),
+        },
+    )?;
+    let mark = key(&format!("{TEMP_DIR}/{}{DEST_MARK_SUFFIX}", d.id))?;
+    let body = format!(
+        "PANDA BACKUP destino v1\n{}\n{}\n",
+        d.id, header.repository_id
+    );
+    if let Err(e) = p.put_new(&mark, body.as_bytes()) {
+        // Sem a marca, a mesma pasta poderia ser cadastrada de novo por
+        // outro nome: desfaz o cadastro.
+        catalog.remove_destination(&d.id)?;
+        return Err(e.into());
+    }
+    catalog.record_audit(
+        "destination.added",
+        true,
+        Some(&format!("{} (s3, {})", d.id, target.location())),
+    )?;
+    Ok(d)
+}
+
 /// Resultado de [`trust_server_key`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -859,8 +1023,10 @@ fn run_send(
     }
     report.temps_cleaned = p.clean_temp()?;
     // O servidor pode ter mudado desde o cadastro.
-    if let Dest::Sftp(s) = &dest {
-        s.check_capabilities()?;
+    match &dest {
+        Dest::Sftp(s) => s.check_capabilities()?,
+        Dest::S3(s) => s.check_capabilities()?,
+        Dest::Folder(_) => {}
     }
     let inv = inventory::inventory(&repo_path)?;
     report.foreign_local.clone_from(&inv.foreign);
@@ -1020,6 +1186,10 @@ fn send_file(
             report.files_already_there += 1;
             return Ok(());
         }
+        // Vazio (nenhum arquivo do repositório tem 0 bytes): no S3, isolado
+        // por um envio que reprovou a releitura; o destino decide (o S3 o
+        // substitui; pasta e SFTP acusam conflito).
+        Some(0) => {}
         Some(_) => {
             report.problems.push(SendProblem {
                 code: "destination.conflict",
@@ -1143,7 +1313,7 @@ pub fn verify_copy_with(
     download_to: Option<&Path>,
 ) -> Result<CopyCheck, EngineError> {
     let (d, repo_path) = load(catalog, destination_id)?;
-    if full.is_some() && d.kind == KIND_SFTP && download_to.is_none() {
+    if full.is_some() && is_remote(&d.kind) && download_to.is_none() {
         return Err(download_required());
     }
     let dest = open_dest(catalog, &d, access)?;
@@ -1199,7 +1369,7 @@ pub fn verify_copy_with(
                 // lê duas vezes. No SFTP quem é decifrada é a pasta baixada
                 // (que pode vir de um download anterior): o servidor é
                 // relido e conferido aqui de qualquer forma.
-                Some(_) if full.is_some() && d.kind != KIND_SFTP => {}
+                Some(_) if full.is_some() && !is_remote(&d.kind) => {}
                 Some(_) => {
                     let theirs = p.get(&key(&f.rel)?, f.class.limit())?;
                     let on_copy = RepoFile {
@@ -1236,7 +1406,7 @@ pub fn verify_copy_with(
     let mut check = check;
     drop(dest);
     if let Some(creds) = full {
-        let repo = if d.kind == KIND_SFTP {
+        let repo = if is_remote(&d.kind) {
             // Baixada antes; uma cópia que não veio inteira não é aberta
             // (o relatório mostra o que faltou).
             let dir = download_to.ok_or_else(download_required)?;
@@ -1564,7 +1734,7 @@ fn fetch_file(
 fn download_required() -> EngineError {
     dest_err(
         "destination.download_required",
-        "a cópia está num servidor SFTP: para abri-la com a senha ela é baixada antes para uma pasta local; informe essa pasta (--baixar-em)",
+        "a cópia está num servidor (SFTP ou S3): para abri-la com a senha ela é baixada antes para uma pasta local; informe essa pasta (--baixar-em)",
     )
 }
 
@@ -1590,7 +1760,7 @@ pub fn open_copy_with(
 ) -> Result<(Repository, Option<DownloadReport>), EngineError> {
     let (d, _) = load(catalog, destination_id)?;
     match d.kind.as_str() {
-        KIND_SFTP => {
+        KIND_SFTP | KIND_S3 => {
             let dir = download_to.ok_or_else(download_required)?;
             let dl = download_copy(catalog, &d.id, access, dir)?;
             if !dl.complete {

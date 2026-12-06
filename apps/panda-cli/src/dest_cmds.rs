@@ -1,5 +1,5 @@
 //! Destinos: cópias do repositório em outro lugar (Fase 9: pasta; Fase 9b:
-//! servidor SFTP).
+//! servidor SFTP; Fase 9c: bucket S3).
 
 use crate::repo_cmds::open_catalog;
 use crate::secrets;
@@ -8,19 +8,20 @@ use clap::Subcommand;
 use panda_catalog::{Catalog, DestinationRecord, SendResult};
 use panda_engine::EngineError;
 use panda_engine::destination::{
-    self, CopyCheck, DestAccess, DownloadReport, KIND_SFTP, SendOptions, SendReport,
+    self, CopyCheck, DestAccess, DownloadReport, KIND_S3, KIND_SFTP, SendOptions, SendReport,
+    is_remote,
 };
 use panda_fs_windows::AppDirs;
 use panda_fs_windows::medium::Medium;
-use panda_storage::{SftpAuth, SftpTarget};
+use panda_storage::{Addressing, S3Auth, S3Target, SftpAuth, SftpTarget};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Subcommand, Debug)]
 pub enum DestCmd {
-    /// Cadastra uma pasta (disco local, removível ou de rede) ou uma pasta
-    /// num servidor SFTP para receber uma cópia do repositório. Nada é
-    /// enviado no cadastro.
+    /// Cadastra uma pasta (disco local, removível ou de rede), uma pasta
+    /// num servidor SFTP ou uma pasta num bucket S3 para receber uma cópia
+    /// do repositório. Nada é enviado no cadastro.
     Adicionar {
         /// Pasta do repositório.
         repo: PathBuf,
@@ -29,15 +30,19 @@ pub enum DestCmd {
         #[arg(
             long,
             value_name = "PASTA",
-            required_unless_present = "sftp",
-            conflicts_with = "sftp"
+            required_unless_present_any = ["sftp", "s3"],
+            conflicts_with_all = ["sftp", "s3"]
         )]
         pasta: Option<PathBuf>,
         /// Pasta num servidor SFTP: usuario@servidor[:porta]/caminho (vazia
         /// ou inexistente). Só repositório cifrado. Sem --chave, pede a
         /// senha do servidor, que fica guardada (protegida pelo Windows)
         /// só para este usuário neste computador.
-        #[arg(long, value_name = "USUARIO@SERVIDOR[:PORTA]/CAMINHO")]
+        #[arg(
+            long,
+            value_name = "USUARIO@SERVIDOR[:PORTA]/CAMINHO",
+            conflicts_with = "s3"
+        )]
         sftp: Option<String>,
         /// Arquivo da chave SSH (ed25519) para entrar no servidor. Se ela
         /// tiver frase, a frase é pedida e guardada como a senha.
@@ -48,6 +53,29 @@ pub enum DestCmd {
         /// preciso digitar "sim". Obrigatória com --senha-stdin.
         #[arg(long, value_name = "SHA256:...", requires = "sftp")]
         impressao: Option<String>,
+        /// Pasta num bucket S3: https://servidor[:porta]/bucket[/pasta]
+        /// (vazia). O bucket precisa existir e o servidor precisa respeitar
+        /// gravações condicionais (conferido no cadastro). Só repositório
+        /// cifrado. Pede o segredo da chave de acesso, que fica guardado
+        /// (protegido pelo Windows) só para este usuário neste computador.
+        #[arg(
+            long,
+            value_name = "HTTPS://SERVIDOR/BUCKET[/PASTA]",
+            requires_all = ["regiao", "chave_acesso"]
+        )]
+        s3: Option<String>,
+        /// Região do bucket S3 (ex.: us-east-1, sa-east-1, auto).
+        #[arg(long, value_name = "REGIAO", requires = "s3")]
+        regiao: Option<String>,
+        /// Identificador da chave de acesso S3 (Access Key ID). O segredo é
+        /// pedido à parte, sem aparecer na tela.
+        #[arg(long, value_name = "ID", requires = "s3")]
+        chave_acesso: Option<String>,
+        /// Como o bucket entra no endereço: caminho (servidor/bucket) ou
+        /// subdominio (bucket.servidor). Sem ela: subdomínio na AWS,
+        /// caminho nos demais.
+        #[arg(long, value_name = "caminho|subdominio", requires = "s3")]
+        enderecamento: Option<String>,
     },
     /// Lista os destinos e o resultado do último envio.
     Listar {
@@ -68,7 +96,7 @@ pub enum DestCmd {
         destino: String,
         #[arg(long)]
         completo: bool,
-        /// Servidor SFTP: a conferência completa baixa a cópia para esta
+        /// Servidor SFTP ou S3: a conferência completa baixa a cópia para esta
         /// pasta local (vazia, inexistente ou de um download anterior da
         /// mesma cópia, que é retomado) e decifra tudo nela.
         #[arg(long, value_name = "PASTA", requires = "completo")]
@@ -92,8 +120,9 @@ pub enum DestCmd {
         #[arg(long, value_name = "SHA256:...")]
         impressao: Option<String>,
     },
-    /// Servidor SFTP: guarda a senha nova do servidor (ou a frase da chave
-    /// SSH), depois de conferir que ela entra.
+    /// Servidor SFTP ou S3: guarda a senha nova do servidor (a frase da
+    /// chave SSH, ou o segredo da chave de acesso S3), depois de conferir
+    /// que ela entra.
     Senha { destino: String },
     /// Remove só o cadastro (e a senha guardada). A cópia no destino NÃO é
     /// apagada.
@@ -120,7 +149,7 @@ pub(crate) fn eng_err_for(d: &DestinationRecord, e: EngineError) -> (&'static st
             ". Guarde-a com: pandabackup-cli destino senha {id}"
         )),
         "destination.auth_failed" => msg.push_str(&format!(
-            ". Se a senha (ou a frase da chave) mudou: pandabackup-cli destino senha {id}"
+            ". Se a senha (a frase da chave, ou o segredo S3) mudou: pandabackup-cli destino senha {id}"
         )),
         "destination.download_required" => {
             msg.push_str(". Informe a pasta local com --baixar-em");
@@ -174,9 +203,22 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &DestCmd) -> CmdResult {
             sftp,
             chave,
             impressao,
-        } => match (pasta, sftp) {
-            (Some(pasta), _) => add(json, &cat, repo, pasta),
-            (None, Some(sftp)) => add_sftp(
+            s3,
+            regiao,
+            chave_acesso,
+            enderecamento,
+        } => match (pasta, sftp, s3) {
+            (Some(pasta), _, _) => add(json, &cat, repo, pasta),
+            (None, None, Some(s3)) => add_s3(
+                json,
+                &cat,
+                repo,
+                s3,
+                regiao.as_deref().unwrap_or_default(),
+                chave_acesso.as_deref().unwrap_or_default(),
+                enderecamento.as_deref(),
+            ),
+            (None, Some(sftp), _) => add_sftp(
                 json,
                 &cat,
                 repo,
@@ -184,7 +226,7 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &DestCmd) -> CmdResult {
                 chave.as_deref(),
                 impressao.as_deref(),
             ),
-            (None, None) => Err(("cli.args", "informe --pasta ou --sftp".into())),
+            (None, None, None) => Err(("cli.args", "informe --pasta, --sftp ou --s3".into())),
         },
         DestCmd::Listar { repo } => list(json, &cat, repo.as_deref()),
         DestCmd::Enviar { destino } => send(json, &cat, destino),
@@ -327,6 +369,73 @@ fn add_sftp(
     Ok(ExitCode::SUCCESS)
 }
 
+fn add_s3(
+    json: bool,
+    cat: &Catalog,
+    repo: &Path,
+    location: &str,
+    region: &str,
+    access_key: &str,
+    addressing: Option<&str>,
+) -> CmdResult {
+    let addressing = match addressing {
+        None => None,
+        Some("caminho") => Some(Addressing::Path),
+        Some("subdominio" | "subdomínio") => Some(Addressing::VirtualHost),
+        Some(o) => {
+            return Err((
+                "cli.args",
+                format!("--enderecamento \"{o}\": use caminho ou subdominio"),
+            ));
+        }
+    };
+    let target =
+        S3Target::parse(location, region, addressing).map_err(|e| (e.code(), e.to_string()))?;
+    let access_key = access_key.trim();
+    if access_key.is_empty() {
+        return Err(("cli.args", "--chave-acesso vazia".into()));
+    }
+    let secret = secrets::read_secret(&format!("Segredo da chave de acesso {access_key}: "))?;
+    let auth = S3Auth {
+        access_key: access_key.to_owned(),
+        secret: secret.clone(),
+    };
+    let d = destination::add_s3_destination(cat, repo, &target, &auth).map_err(eng_err)?;
+    if let Err(e) = secrets::remember_destination_secret(&d.id, &secret) {
+        // Sem o segredo guardado o destino não funcionaria: desfaz o cadastro.
+        let undo = destination::remove_destination(cat, &d.id);
+        let mut msg = format!("{}; o cadastro foi desfeito", e.1);
+        if let Err(u) = undo {
+            msg = format!(
+                "{}; e o cadastro NÃO pôde ser desfeito ({u}): remova com `destino remover {}`",
+                e.1,
+                short(&d.id)
+            );
+        }
+        return Err((e.0, msg));
+    }
+    if json {
+        print_json(&d);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("Destino cadastrado: {}", d.id);
+    println!("  Bucket S3: {} (região {})", d.location, target.region);
+    println!(
+        "  O servidor respeita as gravações condicionais (conferido): nada na cópia é sobrescrito sem aviso."
+    );
+    println!(
+        "  Segredo da chave de acesso guardado só para este usuário neste computador (protegido pelo Windows)."
+    );
+    println!(
+        "  Recomendado: ligue o versionamento do bucket e use uma chave sem permissão de apagar (o PANDA BACKUP nunca apaga nada no S3)."
+    );
+    println!(
+        "Nada foi enviado ainda. Para enviar: pandabackup-cli destino enviar {}",
+        short(&d.id)
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 fn trust(json: bool, cat: &Catalog, s: &str, fingerprint: Option<&str>) -> CmdResult {
     let d = resolve(cat, s)?;
     secrets::require_fingerprint_with_stdin(fingerprint)?;
@@ -363,9 +472,21 @@ fn new_secret(json: bool, cat: &Catalog, s: &str) -> CmdResult {
     let not_sftp = || {
         (
             "destination.no_secret",
-            "este destino não usa senha (só servidor SFTP com senha ou chave com frase)".to_owned(),
+            "este destino não usa senha (só servidor SFTP com senha ou chave com frase, ou S3)"
+                .to_owned(),
         )
     };
+    if d.kind == KIND_S3 {
+        let det = cat
+            .s3_details(&d.id)
+            .map_err(cat_err)?
+            .ok_or_else(not_sftp)?;
+        let secret = secrets::read_secret(&format!(
+            "Segredo da chave de acesso {}: ",
+            det.access_key_id
+        ))?;
+        return save_checked_secret(json, cat, &d, &secret);
+    }
     if d.kind != KIND_SFTP {
         return Err(not_sftp());
     }
@@ -385,6 +506,15 @@ fn new_secret(json: bool, cat: &Catalog, s: &str) -> CmdResult {
         }
     };
     let secret = secrets::read_secret(&prompt)?;
+    save_checked_secret(json, cat, &d, &secret)
+}
+
+fn save_checked_secret(
+    json: bool,
+    cat: &Catalog,
+    d: &DestinationRecord,
+    secret: &zeroize::Zeroizing<String>,
+) -> CmdResult {
     // Só guarda o que entra de verdade.
     destination::check_access(
         cat,
@@ -393,8 +523,8 @@ fn new_secret(json: bool, cat: &Catalog, s: &str) -> CmdResult {
             secret: Some(secret.clone()),
         },
     )
-    .map_err(|e| eng_err_for(&d, e))?;
-    secrets::remember_destination_secret(&d.id, &secret)?;
+    .map_err(|e| eng_err_for(d, e))?;
+    secrets::remember_destination_secret(&d.id, secret)?;
     if json {
         print_json(&serde_json::json!({ "destinationId": d.id, "saved": true }));
     } else {
@@ -494,6 +624,12 @@ fn list(json: bool, cat: &Catalog, repo: Option<&Path>) -> CmdResult {
             if d.kind == KIND_SFTP {
                 v["sftp"] = serde_json::to_value(cat.sftp_details(&d.id).map_err(cat_err)?)
                     .map_err(|e| ("cli.json", e.to_string()))?;
+            }
+            if d.kind == KIND_S3 {
+                v["s3"] = serde_json::to_value(cat.s3_details(&d.id).map_err(cat_err)?)
+                    .map_err(|e| ("cli.json", e.to_string()))?;
+            }
+            if is_remote(&d.kind) {
                 v["secretSaved"] = secrets::destination_secret_path(&d.id).exists().into();
             }
             out.push(v);
@@ -529,6 +665,19 @@ fn list(json: bool, cat: &Catalog, repo: Option<&Path>) -> CmdResult {
             println!(
                 "    servidor SFTP; entra com {access} ({saved}); chave do servidor {}",
                 det.host_key_fingerprint
+            );
+        }
+        if d.kind == KIND_S3
+            && let Some(det) = cat.s3_details(&d.id).map_err(cat_err)?
+        {
+            let saved = if secrets::destination_secret_path(&d.id).exists() {
+                "guardado neste computador"
+            } else {
+                "NÃO guardado neste computador"
+            };
+            println!(
+                "    bucket S3 (região {}); chave de acesso {} (segredo {saved})",
+                det.region, det.access_key_id
             );
         }
         let last = match d.last_result {
@@ -653,25 +802,25 @@ fn send(json: bool, cat: &Catalog, s: &str) -> CmdResult {
 
 fn verify(json: bool, cat: &Catalog, s: &str, full: bool, download_to: Option<&Path>) -> CmdResult {
     let d = resolve(cat, s)?;
-    let sftp = d.kind == KIND_SFTP;
-    if download_to.is_some() && !sftp {
+    let remote = is_remote(&d.kind);
+    if download_to.is_some() && !remote {
         return Err((
             "cli.args",
-            "--baixar-em só vale para destino SFTP (a cópia numa pasta é conferida lá mesmo)"
+            "--baixar-em só vale para destino num servidor (SFTP ou S3); a cópia numa pasta é conferida lá mesmo"
                 .into(),
         ));
     }
-    if full && sftp && download_to.is_none() {
+    if full && remote && download_to.is_none() {
         return Err(eng_err_for(
             &d,
             EngineError::Destination(
                 "destination.download_required",
-                "a conferência completa de uma cópia num servidor SFTP decifra a cópia baixada"
+                "a conferência completa de uma cópia num servidor (SFTP ou S3) decifra a cópia baixada"
                     .into(),
             ),
         ));
     }
-    let creds = match (full, sftp) {
+    let creds = match (full, remote) {
         (false, _) => None,
         (true, false) => Some(secrets::credentials_for(Path::new(&d.location))?),
         (true, true) => Some(secrets::credentials_for_encrypted(

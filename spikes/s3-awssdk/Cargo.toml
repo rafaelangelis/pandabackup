@@ -1,0 +1,12 @@
+[package]
+name = "s3-awssdk-poc"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+aws-sdk-s3 = { version = "=1.163.0", default-features = false, features = ["rustls", "rt-tokio", "behavior-version-latest"] }
+aws-credential-types = "1"
+tokio = { version = "1", features = ["rt", "macros"] }

@@ -90,6 +90,9 @@ backup fica para a fase do agente. **9 aprovada** (2026-12-05).
 **9b (SFTP) aprovada** (2026-12-06, ADR-020): cadastro com
 confirmação da chave do servidor, senha ou chave SSH (segredo com DPAPI),
 envio retomável, conferência e restauração baixando a cópia.
+**9c (S3) aprovada** (2026-12-06, ADR-021): bucket S3
+compatível com gravações condicionais provadas, segredo com DPAPI, nada
+apagado no servidor, conferência e restauração baixando a cópia.
 
 ## Fase 10 --- Retenção e coleta de lixo
 

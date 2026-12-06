@@ -23,10 +23,13 @@
 
 pub mod conformance;
 pub mod folder;
+mod lease;
+pub mod s3;
 pub mod sftp;
 
 pub use folder::FolderProvider;
 pub use panda_fs_windows::medium::Medium;
+pub use s3::{Addressing, S3Auth, S3Provider, S3Target};
 pub use sftp::{HostKey, SftpAuth, SftpProvider, SftpTarget, Timeouts};
 
 /// Caminho relativo de um arquivo no destino: segmentos separados por `/`,
@@ -200,6 +203,13 @@ pub trait StorageProvider: std::fmt::Debug + Send {
 
     /// Tipo de mídia, conferido agora.
     fn medium(&self) -> Medium;
+
+    /// O destino tem pastas de verdade? No S3 não: uma "pasta" só existe
+    /// enquanto tiver arquivos dentro, e [`ensure_dir`](Self::ensure_dir)
+    /// não faz nada.
+    fn has_directories(&self) -> bool {
+        true
+    }
 
     /// O destino está acessível e a pasta existe?
     fn check(&self) -> Result<(), StorageError>;

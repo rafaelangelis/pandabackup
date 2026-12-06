@@ -1104,14 +1104,14 @@ fn restore_source(
             "o destino informado é cópia de outro repositório".to_owned(),
         ));
     }
-    let sftp = d.kind == panda_engine::destination::KIND_SFTP;
-    if args.baixar_em.is_some() && !sftp {
+    let remote = panda_engine::destination::is_remote(&d.kind);
+    if args.baixar_em.is_some() && !remote {
         return Err((
             "cli.args",
-            "--baixar-em só vale para cópia num servidor SFTP".to_owned(),
+            "--baixar-em só vale para cópia num servidor (SFTP ou S3)".to_owned(),
         ));
     }
-    let creds = if sftp {
+    let creds = if remote {
         crate::secrets::credentials_for_encrypted(&d.repository_id, &d.location)?
     } else {
         crate::secrets::credentials_for(Path::new(&d.location))?

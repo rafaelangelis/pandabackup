@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–9b)
+## 10. Cobertura atual (Fases 1–9c)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -141,6 +141,11 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Destinos SFTP: motor (Fase 9b) | cadastro com confirmação da chave do servidor (recusada = nada cadastrado nem criado), envio, reenvio sem nada novo, conferência sem senha, completa só baixando (sem pasta = `destination.download_required`), download retomado, restauração da cópia baixada = do original; backup novo e só ele enviado; queda no meio sem snapshot falso e retomada; **processo morto no meio do envio** (depois do cabeçalho, no meio dos dados, depois do 1º commit): nenhum commit sem o que precisa e o próximo envio assume a reserva na hora; repositório sem cifra recusado; chave do servidor trocada para tudo até `confiar` (recusa, confirma, sem troca nada pergunta); destino com senha: sem segredo, senha errada (não aparece no erro) e certa; objeto alterado no servidor acusado pela conferência, não baixado, commits não gravados na pasta local, cópia não aberta; original perdido e restauração pela cópia baixada; pasta do download com arquivos, dentro do repositório ou acima dele recusada; mesma pasta do servidor por link e pelo outro nome da máquina (`localhost` × `127.0.0.1`) = já cadastrada (marca do destino); **conferência completa com pasta baixada reaproveitada relê o servidor** (objeto estragado depois do download é acusado); objeto apagado no servidor: conferência aponta, download traz o resto e os snapshots afetados são apontados ao abrir; chave da pasta local diferente da cópia nunca substituída (`destination.download_keys_differ`); caminho do servidor que é o repositório (ou dentro dele) recusado (WSL: `/mnt/<letra>`) |
 | CLI destinos SFTP (Fase 9b) | `--senha-stdin` sem `--impressao` recusado; impressão errada (a verdadeira aparece) e senha errada não cadastram nada; cadastro com senha, `listar` (texto e JSON com dados do servidor, sem segredo), enviar e verificar sem digitar nada, verificação completa com `--baixar-em`; **a senha do servidor não aparece em nenhum arquivo do aplicativo**; `destino senha` errada recusada e a guardada continua valendo; restauração com o original sumido baixando a cópia; `remover` apaga o segredo; chave SSH: a impressão é mostrada e só "sim" confirma ("nao" e entrada vazia recusam); `senha` em destino de chave sem frase recusada; `confiar` sem troca; destino pela localização; `--baixar-em` em destino de pasta recusado |
 | Catálogo v8 (Fase 9b) | migração v7 → v8 com destinos preservados; dados de conexão SFTP ida e volta sem nenhum segredo no banco; apagar o destino apaga os dados SFTP; segredo do destino (DPAPI) ida e volta, ligado ao id do destino |
+| Destinos S3: assinatura e XML (Fase 9c) | SigV4 contra os vetores oficiais da AWS (get-vanilla, GetObject com Range, ListObjects) e codificação de URI/consulta; leitura das respostas XML (entidades, numéricas, CDATA e malformada viram erro, nunca pânico); endereços aceitos e recusados (HTTP só em loopback, subdomínio automático na AWS, bucket/pasta inválidos); datas HTTP; segredo fora do `Debug` |
+| Destinos S3: armazenamento (Fase 9c) | contra servidores S3 de verdade (SeaweedFS 4.56 no WSL localmente e no Windows no CI, obrigatório com `PANDA_REQUIRE_S3_TESTS=1`): a mesma suíte de conformidade; **gravações condicionais provadas** (SeaweedFS aceito; Garage, que as ignora, recusado); segredo errado e chave desconhecida = `auth_failed` sem o segredo na mensagem; bucket inexistente; servidor desligado = indisponível em segundos; **certificado autoassinado recusado** (porta HTTPS do mesmo servidor); conteúdo que volta diferente, objeto que "encolhe" depois de aceito, objeto plantado com o nome logo antes (nada sobrescrito, o plantado fica intacto), queda simulada; conexão cortada no meio de um PUT de 2 MB (proxy TCP): nada com o nome final e o envio seguinte funciona; **nenhum `DELETE` sai** (proxy confere todos os pedidos de conformidade, reserva e substituição) e a reserva liberada fica "livre"; reserva abandonada vence pela hora do servidor e o dono antigo percebe e não publica; renovação mantém o dono e muda a versão; reserva perdida impede na hora a substituição de chave; **queda de rede de ~2,5 s durante as renovações não perde a reserva**; **sem confirmar a reserva há metade do prazo, nada mais é publicado**; objeto existente de mesmo tamanho e outro conteúdo = conflito (nunca "já estava lá"); **fatia de chave trocada por outro entre a leitura da versão e a gravação nunca é sobrescrita** (`If-Match`); **objeto reprovado na releitura fica vazio e o envio seguinte o substitui**; listagem com 1005 objetos (paginação); marca achada na raiz e acima; porta padrão escrita = mesmo endereço |
+| Destinos S3: motor (Fase 9c) | cadastro (dados no catálogo, segredo fora dele), envio, reenvio sem nada novo, conferência sem senha, completa só baixando, download retomado, restauração da cópia baixada = do original, backup novo e só ele enviado, reserva livre no fim; queda no meio sem snapshot falso e retomada (sem temporários a limpar); **processo morto no meio do envio** (depois do cabeçalho, no meio dos dados, depois do 1º commit): nenhum commit sem o que precisa, reserva ocupada e assumida na hora no envio seguinte; repositório sem cifra recusado sem gravar nada no bucket; sem segredo, segredo errado (não aparece) e certo; objeto alterado no bucket acusado, não baixado, cópia não aberta, envio seguinte não "conserta"; **objeto reprovado na releitura não passa como enviado no envio seguinte** (substituído; conferência completa OK); mesma pasta de novo e pelo outro nome do servidor (`localhost` × `127.0.0.1`, marca do destino) = já cadastrada; pasta com outros arquivos e bucket inexistente recusados; servidor sem condições recusado no cadastro (Garage); original perdido e restauração pela cópia baixada |
+| CLI destinos S3 (Fase 9c) | argumentos faltando e endereçamento desconhecido recusados; segredo errado não cadastra nada nem aparece; cadastro, `listar` (texto e JSON com dados do bucket, sem segredo), mesma pasta de novo recusada, enviar e verificar sem digitar nada (pelo id e pela URL), completa só com `--baixar-em`; **o segredo não aparece em nenhum arquivo do aplicativo**; `destino senha` errado recusado e o guardado continua valendo; restauração com o original sumido baixando a cópia; `remover` apaga o segredo; repositório sem cifra recusado |
+| Catálogo v9 (Fase 9c) | migração v8 → v9 com destinos SFTP preservados e v7 → v9 direto; dados S3 ida e volta sem segredo; CHECKs (URL, pasta, bucket, endereçamento, chave vazia) sem deixar nada pela metade; apagar o destino apaga os dados S3; checksum da 0009 congelado |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
@@ -450,3 +455,59 @@ renomear, conferir o tamanho) em série, numa conexão só. Otimizar
 fora desta fase (decisão 8 do ADR-020). Pela interface local não há
 latência de rede: numa rede real, com dezenas de ms por ida e volta, o
 custo por arquivo cresce.
+
+Testes de mutação da Fase 9c (mesmo método; script no rascunho, cada
+mutação roda os testes S3 que deveriam pegá-la contra o SeaweedFS e o
+Garage, e o arquivo é restaurado):
+
+| Mutação | Resultado |
+|---|---|
+| PUT sem `If-None-Match` (sobrescreve) | morta (`faults_on_the_server_are_detected_and_nothing_is_overwritten`) |
+| Sem releitura depois do PUT | morta (idem) |
+| Objeto existente diferente dado como igual | **sobreviveu** na 1ª rodada (o objeto plantado tinha outro tamanho e a leitura limitada já acusava); criado o teste de mesmo tamanho: morta (`an_existing_object_of_the_same_size_but_other_content_is_a_conflict`) |
+| Servidor que ignora `If-None-Match` aceito | morta (`a_server_that_ignores_conditions_is_refused`, Garage) |
+| Reserva ocupada tomada sempre | morta (`an_abandoned_reservation_expires_and_its_owner_notices`) |
+| Substituir sem reler a reserva | morta (`a_lost_reservation_stops_key_replacement_at_once`) |
+| Renovação sem contador | morta (`renewing_keeps_the_reservation_fresh`) |
+| Reserva não volta a "livre" ao liberar | morta (`nothing_is_ever_deleted_on_the_server`) |
+| Substituição de chave sem `If-Match` | **sobreviveu** na 1ª rodada; criada a falha `PlantBeforePublish` no `put_replace` e o teste: morta (`a_key_changed_by_someone_else_just_before_replacing_is_never_overwritten`) |
+| Cadastro sem conferir as condições | morta (`a_server_that_ignores_conditions_cannot_be_registered`) |
+| Envio sem reconferir as condições | **sobreviveu**: pegá-la exige um servidor que perca as condições depois do cadastro (mesma situação da M13 da 9b); a conferência em si é testada no armazenamento e no cadastro |
+| S3 tratado como pasta (sem baixar) | morta (`an_s3_copy_is_sent_verified_downloaded_and_restored_identically`) |
+| Sem procurar a marca do destino | morta (`the_same_bucket_folder_cannot_be_registered_twice_even_by_another_name`) |
+| Segredo guardado não usado (CLI) | morta (`s3_destination_from_registration_to_restore`) |
+| Objeto reprovado não isolado (achado da revisão) | morta (`an_object_that_fails_the_reread_is_emptied_and_the_next_send_replaces_it`) |
+| Motor confia em objeto vazio (achado da revisão) | morta (`an_object_that_fails_the_reread_does_not_pass_as_sent_on_the_next_send`) |
+| Qualquer falha na renovação perde a reserva (achado da revisão) | morta (`a_short_network_outage_during_renewal_does_not_lose_the_reservation`) |
+| Sem prazo local da reserva (achado da revisão) | morta (`a_process_without_confirming_the_reservation_for_half_the_term_stops_publishing`) |
+
+Revisão independente da Fase 9c (2026-12-06, um revisor sem o contexto
+da implementação, lendo o commit): nenhum achado alto; 2 médios e 7
+baixos, todos corrigidos (ver ADR-021); os que mudam comportamento têm
+teste e mutação acima.
+
+Medições da Fase 9c (esta máquina, Windows 10; binário release;
+repositório e pasta de referência no D:; SeaweedFS 4.56 no WSL Ubuntu
+24.04 pela interface local 127.0.0.1, HTTP): origem com 1546 arquivos,
+480 MiB (40 de 8 MiB e 3 de 25 MiB aleatórios, 3 de 25 MiB e 750
+pequenos comprimíveis, 750 pequenos aleatórios; mesma composição da 9b,
+com os pequenos menores).
+
+| Operação | Tempo |
+|---|---|
+| Backup (referência) | 7,4 s |
+| Cadastro do destino S3 (bucket, prova das condições, marca) | 0,9 s |
+| 1º envio S3: 1098 arquivos, 401,0 MiB | 44,9 s (8,9 MiB/s) |
+| 1º envio da mesma cópia para uma pasta no D: (referência) | 5,4 s (74 MiB/s) |
+| Envio sem nada novo (S3) | 1,2 s |
+| Conferência sem senha (relê cada objeto do S3) | 2,8 s |
+| Conferência completa (baixa a cópia e decifra tudo) | 11,5 s |
+| Restauração baixando a cópia para pasta nova | 14,2 s; SHA-256 dos 1546 arquivos igual à origem |
+
+O envio S3 é ~8× mais lento que para pasta: cada arquivo custa PUT
+(com SHA-256 do corpo calculado duas vezes: assinatura e
+`x-amz-checksum-sha256`) e GET de releitura inteira, em série, numa
+conexão só. Paralelismo ficou fora desta fase (decisão 11 do ADR-021).
+Pela interface local não há latência nem limite de banda: num serviço
+real o tempo é dominado pela conexão de internet (o envio sobe a cópia
+inteira e a releitura a desce de novo, R66).

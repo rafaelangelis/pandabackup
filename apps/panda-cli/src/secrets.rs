@@ -7,7 +7,7 @@
 //! de erro, para não misturar com a saída JSON.
 
 use panda_catalog::DestinationRecord;
-use panda_engine::destination::{DestAccess, KIND_SFTP};
+use panda_engine::destination::{DestAccess, is_remote};
 use panda_repository::{Credentials, RecoveryKey, Repository, SecretKey};
 use panda_storage::HostKey;
 use std::io::Write;
@@ -167,7 +167,7 @@ pub(crate) fn destination_secret_path(destination_id: &str) -> PathBuf {
 /// Credencial guardada para o destino (nenhuma para pasta, ou se nada foi
 /// guardado: o motor explica o que falta).
 pub(crate) fn destination_access(d: &DestinationRecord) -> Result<DestAccess, Err> {
-    if d.kind != KIND_SFTP {
+    if !is_remote(&d.kind) {
         return Ok(DestAccess::default());
     }
     let path = destination_secret_path(&d.id);
