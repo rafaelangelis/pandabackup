@@ -138,6 +138,16 @@ teste); retenção remota conferida. **Aceite:** uma credencial do
 computador atacado não consegue apagar nem sobrescrever o que já foi
 enviado dentro do prazo; restauração a partir do remoto depois de
 "perder" o local.
+**Plano aprovado** (2026-12-07, ADR-024): o dono do bucket configura
+versionamento + Object Lock; o app prova a trava no cadastro (pasta
+vazia), confere cada objeto enviado, estende a trava dos blocos antigos
+(`s3:PutObjectRetention`), lê a cópia numa data (`--em`) e mostra a
+linha do tempo (`destino historico`); migração 0012, sem dependências
+novas. **Aprovada** (2026-12-07), com as 11 decisões do relatório final
+(recomendações seguidas): GOVERNANCE só se a chave do app não contornar;
+exceção dos dois `DELETE` no objeto de prova; extensão de todas as
+versões (a fatia de chave antiga fica travada, R87). Validação em serviço
+real (AWS) pendente de conta do usuário.
 
 ## Fase "Agente" --- Serviço Windows
 

@@ -350,6 +350,7 @@ fn a_password_destination_needs_the_secret() {
     let wrong = SendOptions {
         access: DestAccess {
             secret: Some(Zeroizing::new("errada".into())),
+            as_of: None,
         },
         ..Default::default()
     };
@@ -359,6 +360,7 @@ fn a_password_destination_needs_the_secret() {
     let right = SendOptions {
         access: DestAccess {
             secret: Some(srv.password()),
+            as_of: None,
         },
         ..Default::default()
     };

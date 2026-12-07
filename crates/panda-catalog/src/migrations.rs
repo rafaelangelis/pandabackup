@@ -86,6 +86,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "security",
         sql: include_str!("../migrations/0011_security.sql"),
     },
+    Migration {
+        version: 12,
+        name: "destination_lock",
+        sql: include_str!("../migrations/0012_destination_lock.sql"),
+    },
 ];
 
 /// Versão de esquema que esta build do aplicativo produz.

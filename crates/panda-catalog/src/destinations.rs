@@ -127,6 +127,23 @@ pub struct S3Details {
     pub access_key_id: String,
 }
 
+/// Destino S3 imutável (Fase 11b): a trava provada no cadastro.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DestinationLock {
+    /// Retenção mínima exigida de cada objeto enviado (dias).
+    pub min_days: u32,
+    /// `COMPLIANCE` ou `GOVERNANCE`.
+    pub mode: String,
+    /// A credencial do app consegue criar marca de exclusão.
+    pub credential_can_delete: bool,
+    /// Quando a trava foi provada (UTC, RFC 3339).
+    pub proven_at: String,
+    /// Menor data de retenção garantida para todos os arquivos da cópia
+    /// (`None` = desconhecida).
+    pub renewed_until: Option<String>,
+}
+
 /// Novo destino.
 #[derive(Debug, Clone, Copy)]
 pub struct NewDestination<'a> {
@@ -239,6 +256,64 @@ impl Catalog {
                 },
             )
             .optional()?)
+    }
+
+    /// Liga (ou atualiza) a imutabilidade de um destino S3.
+    pub fn set_destination_lock(
+        &self,
+        id: &str,
+        lock: &DestinationLock,
+    ) -> Result<(), CatalogError> {
+        self.conn.execute(
+            "INSERT INTO destination_lock (destination_id, min_days, mode,
+                 credential_can_delete, proven_at, renewed_until)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (destination_id) DO UPDATE SET
+                 min_days = excluded.min_days, mode = excluded.mode,
+                 credential_can_delete = excluded.credential_can_delete,
+                 proven_at = excluded.proven_at,
+                 renewed_until = excluded.renewed_until",
+            params![
+                id,
+                lock.min_days,
+                lock.mode,
+                lock.credential_can_delete,
+                lock.proven_at,
+                lock.renewed_until
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Trava de um destino imutável (`None` = destino comum).
+    pub fn destination_lock(&self, id: &str) -> Result<Option<DestinationLock>, CatalogError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT min_days, mode, credential_can_delete, proven_at, renewed_until
+                 FROM destination_lock WHERE destination_id = ?1",
+                [id],
+                |r| {
+                    Ok(DestinationLock {
+                        min_days: r.get(0)?,
+                        mode: r.get(1)?,
+                        credential_can_delete: r.get(2)?,
+                        proven_at: r.get(3)?,
+                        renewed_until: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Grava a menor data de retenção garantida da cópia de um destino
+    /// imutável (depois de um envio ou de estender a trava).
+    pub fn set_lock_renewed_until(&self, id: &str, until: &str) -> Result<(), CatalogError> {
+        self.conn.execute(
+            "UPDATE destination_lock SET renewed_until = ?2 WHERE destination_id = ?1",
+            params![id, until],
+        )?;
+        Ok(())
     }
 
     /// Dados de conexão de um destino SFTP.

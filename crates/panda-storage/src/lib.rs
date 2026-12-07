@@ -29,7 +29,7 @@ pub mod sftp;
 
 pub use folder::FolderProvider;
 pub use panda_fs_windows::medium::Medium;
-pub use s3::{Addressing, S3Auth, S3Provider, S3Target};
+pub use s3::{Addressing, LockProof, S3Auth, S3Provider, S3Target, VersionEntry};
 pub use sftp::{HostKey, SftpAuth, SftpProvider, SftpTarget, Timeouts};
 
 /// Caminho relativo de um arquivo no destino: segmentos separados por `/`,
@@ -165,6 +165,10 @@ pub enum StorageError {
     /// O servidor não oferece o que a gravação segura exige.
     #[error("servidor não suportado: {0}")]
     Unsupported(String),
+    /// Destino imutável (Fase 11b) cujo objeto gravado não ficou bloqueado
+    /// pelo prazo pedido: o envio para; nada do que já foi enviado muda.
+    #[error("destino imutável: {0}")]
+    NotLocked(String),
 }
 
 impl StorageError {
@@ -184,6 +188,7 @@ impl StorageError {
             Self::HostKeyMismatch { .. } => "destination.host_key_changed",
             Self::AuthFailed(_) => "destination.auth_failed",
             Self::Unsupported(_) => "destination.server_unsupported",
+            Self::NotLocked(_) => "destination.not_immutable",
         }
     }
 

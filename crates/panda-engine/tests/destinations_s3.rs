@@ -94,6 +94,7 @@ impl Server {
     fn access(&self) -> DestAccess {
         DestAccess {
             secret: Some(Zeroizing::new(self.secret.clone())),
+            as_of: None,
         }
     }
 
@@ -336,6 +337,7 @@ fn the_secret_is_needed_and_a_wrong_one_is_never_shown() {
     let wrong = SendOptions {
         access: DestAccess {
             secret: Some(Zeroizing::new("segredo-errado-s3".into())),
+            as_of: None,
         },
         ..Default::default()
     };
@@ -558,4 +560,535 @@ fn a_process_killed_mid_send_leaves_no_false_snapshot_nor_a_stuck_reservation() 
             restore_from(&c, &cat, &snaps[0], &base.join("r"));
         }
     }
+}
+
+// ---------------------------------------------------------------- Fase 11b
+
+/// Bucket com versionamento e Object Lock (COMPLIANCE, 1 dia; criado pelo
+/// script de teste como o dono do bucket faria).
+fn lock_server() -> Option<Server> {
+    let mut s = server()?;
+    match std::env::var("PANDA_S3_LOCK_BUCKET") {
+        Ok(b) => {
+            s.bucket = b;
+            Some(s)
+        }
+        Err(_) => {
+            assert!(
+                std::env::var("PANDA_REQUIRE_S3_TESTS").as_deref() != Ok("1"),
+                "PANDA_REQUIRE_S3_TESTS=1 mas PANDA_S3_LOCK_BUCKET não foi configurado"
+            );
+            None
+        }
+    }
+}
+
+fn add_locked(env: &Env, srv: &Server, t: &S3Target) -> panda_catalog::DestinationRecord {
+    panda_engine::destination::add_s3_destination_with(
+        &env.catalog(),
+        &env.repo_path(),
+        t,
+        &srv.auth(),
+        Some(1),
+    )
+    .unwrap()
+}
+
+/// Aceite da Fase 11b: com a credencial do próprio app (a que fica no
+/// computador atacado), o invasor grava lixo por cima de tudo e "apaga" os
+/// commits; o repositório local se perde. A cópia lida como era antes do
+/// ataque restaura tudo igual.
+#[test]
+fn an_attack_with_the_app_credential_is_undone_by_reading_the_copy_as_it_was() {
+    let Some(srv) = lock_server() else { return };
+    let (env, snaps) = env_with_snapshots();
+    let cat = env.catalog();
+    let t = srv.fresh();
+    let d = add_locked(&env, &srv, &t);
+    let lock = cat.destination_lock(&d.id).unwrap().unwrap();
+    assert_eq!((lock.min_days, lock.mode.as_str()), (1, "COMPLIANCE"));
+    let r = send_with(&cat, &d.id, &srv.opts()).unwrap();
+    assert_eq!(r.result, SendResult::Ok, "{:?}", r.problems);
+    // Primeiro envio: trava de tudo estendida (1,5 × o prazo).
+    assert!(r.locks_extended > 0);
+    let until = time::OffsetDateTime::parse(
+        r.lock_until.as_deref().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert!(until > time::OffsetDateTime::now_utc() + time::Duration::hours(35));
+    // Segundo envio: nada novo e trava longe de vencer, nada estendido; a
+    // data garantida continua a mesma.
+    let first_until = r.lock_until.clone();
+    let r = send_with(&cat, &d.id, &srv.opts()).unwrap();
+    assert_eq!((r.result, r.locks_extended), (SendResult::Ok, 0));
+    assert_eq!(r.lock_until, first_until);
+    assert_eq!(
+        cat.destination_lock(&d.id).unwrap().unwrap().renewed_until,
+        first_until
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let raw = srv.raw(&t);
+    let held = raw.lock(&Key::new("repo.lock").unwrap()).unwrap();
+    let names: Vec<String> = raw
+        .list_versions()
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.is_latest && !v.delete_marker && !v.name.starts_with("tmp/"))
+        .map(|v| v.name)
+        .filter(|n| n != "repo.lock")
+        .collect();
+    assert!(names.iter().any(|n| n.starts_with("commits/")));
+    for n in &names {
+        let k = Key::new(n).unwrap();
+        if n.starts_with("commits/") {
+            assert_eq!(raw.raw_delete(&k, None).unwrap(), 204, "{n}");
+        } else {
+            assert_eq!(raw.raw_put(&k, b"CIFRADO PELO ATAQUE").unwrap(), 200, "{n}");
+        }
+    }
+    // Apagar as versões é recusado (trava).
+    for v in raw.list_versions().unwrap() {
+        if !v.delete_marker && !v.name.starts_with("tmp/") && v.name != "repo.lock" {
+            let st = raw
+                .raw_delete(&Key::new(&v.name).unwrap(), Some(&v.version_id))
+                .unwrap();
+            assert!(!(200..300).contains(&st), "{} apagada", v.name);
+        }
+    }
+    drop(held);
+
+    // A linha do tempo mostra o ataque e sugere a data de antes dele.
+    let h = panda_engine::destination::copy_history(&cat, &d.id, &srv.access()).unwrap();
+    // Fatias de chave trocadas por outro programa contam como ataque.
+    assert_eq!(h.minutes.iter().map(|m| m.keys_changed).sum::<u64>(), 0);
+    let changed: u64 = h.minutes.iter().map(|m| m.replaced).sum();
+    assert!(changed >= names.len() as u64 - 2, "{h:?}");
+    assert!(h.minutes.iter().map(|m| m.deleted).sum::<u64>() >= 2);
+    let as_of = time::OffsetDateTime::parse(
+        h.suggested_as_of.as_deref().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+
+    // A conferência sem chave acusa a cópia atual.
+    let check = verify_copy_with(&cat, &d.id, &srv.access(), None, None);
+    assert!(check.as_ref().map_or(true, |c| !c.is_ok()));
+
+    // O original se perde.
+    std::fs::rename(env.repo_path(), env.base().join("repo-perdido")).unwrap();
+    // Como está agora: nada restaurável.
+    let now_dir = env.base().join("baixado-agora");
+    let e = open_copy_with(&cat, &d.id, &srv.access(), &creds(), Some(&now_dir));
+    assert!(e.is_err());
+    // Como era antes do ataque: tudo volta.
+    let before = DestAccess {
+        as_of: Some(as_of),
+        ..srv.access()
+    };
+    let lease_versions = |raw: &S3Provider| {
+        raw.list_versions()
+            .unwrap()
+            .iter()
+            .filter(|v| v.name == "repo.lock")
+            .count()
+    };
+    let leases = lease_versions(&raw);
+    let dl = env.base().join("resgate");
+    let (copy, rep) = open_copy_with(&cat, &d.id, &before, &creds(), Some(&dl)).unwrap();
+    // Ler o passado não grava nada no bucket (nem a reserva).
+    assert_eq!(lease_versions(&raw), leases);
+    let rep = rep.unwrap();
+    assert!(
+        rep.complete && rep.incomplete_snapshots.is_empty(),
+        "{rep:?}"
+    );
+    for s in &snaps {
+        let to = env.base().join(format!("restaurado-{s}"));
+        restore_from(&copy, &cat, s, &to);
+    }
+    let to = env.base().join(format!("restaurado-{}", snaps[1]));
+    assert_eq!(files_under(&to), files_under(&env.base().join("origem")));
+    // A vista no passado é só leitura.
+    let e = send_with(
+        &cat,
+        &d.id,
+        &SendOptions {
+            access: before,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.error.code(), "destination.as_of_read_only");
+}
+
+#[test]
+fn a_bucket_without_lock_cannot_be_an_immutable_destination() {
+    let Some(srv) = server() else { return };
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let e = panda_engine::destination::add_s3_destination_with(
+        &cat,
+        &env.repo_path(),
+        &srv.fresh(),
+        &srv.auth(),
+        Some(1),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), "destination.not_immutable");
+    assert!(cat.destinations(None).unwrap().is_empty());
+}
+
+#[test]
+fn an_immutable_destination_needs_an_empty_folder() {
+    let Some(srv) = lock_server() else { return };
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let t = srv.fresh();
+    let d = add(&env, &srv, &t);
+    send_with(&cat, &d.id, &srv.opts()).unwrap();
+    assert!(cat.remove_destination(&d.id).unwrap());
+    let e = panda_engine::destination::add_s3_destination_with(
+        &cat,
+        &env.repo_path(),
+        &t,
+        &srv.auth(),
+        Some(1),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), "destination.lock_needs_empty");
+}
+
+#[test]
+fn the_lock_of_old_blocks_is_extended_before_it_gets_short() {
+    let Some(srv) = lock_server() else { return };
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let t = srv.fresh();
+    let d = add_locked(&env, &srv, &t);
+    send_with(&cat, &d.id, &srv.opts()).unwrap();
+    // Como se metade do prazo tivesse passado: a menor trava garantida
+    // está a uma hora de vencer.
+    let soon = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    cat.set_lock_renewed_until(&d.id, &soon).unwrap();
+    // Um arquivo fora das pastas da cópia (plantado): não é estendido.
+    let raw = srv.raw(&t);
+    let planted = Key::new("plantado.txt").unwrap();
+    assert_eq!(raw.raw_put(&planted, b"x").unwrap(), 200);
+    let r = send_with(&cat, &d.id, &srv.opts()).unwrap();
+    assert_eq!(r.result, SendResult::Ok);
+    assert!(r.locks_extended > 0);
+    let pv = raw
+        .list_versions()
+        .unwrap()
+        .into_iter()
+        .find(|v| v.name == "plantado.txt")
+        .unwrap();
+    {
+        let _held = raw.lock(&Key::new("repo.lock").unwrap()).unwrap();
+        // Ainda com a trava padrão (1 dia): estender a 30 h muda algo.
+        assert!(
+            raw.ensure_retention(
+                &pv.name,
+                &pv.version_id,
+                "COMPLIANCE",
+                time::OffsetDateTime::now_utc() + time::Duration::hours(30),
+            )
+            .unwrap()
+        );
+    }
+    // E a trava de cada versão da cópia foi mesmo estendida no servidor.
+    let v = raw
+        .list_versions()
+        .unwrap()
+        .into_iter()
+        .find(|v| v.name.starts_with("objects/"))
+        .unwrap();
+    let h = raw.ensure_retention(
+        &v.name,
+        &v.version_id,
+        "COMPLIANCE",
+        time::OffsetDateTime::now_utc() + time::Duration::hours(30),
+    );
+    // Já vai além de 30 h: nada a estender (o servidor não encurta).
+    assert!(!h.unwrap());
+}
+
+/// O bucket deixou de travar (ex.: dono trocou a regra, ou outro bucket
+/// atrás do mesmo endereço): o envio para no primeiro arquivo sem trava e
+/// nenhum snapshot é publicado na cópia.
+#[test]
+fn a_send_to_a_bucket_that_stopped_locking_stops_and_publishes_nothing() {
+    let Some(srv) = server() else { return };
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let t = srv.fresh();
+    let d = add(&env, &srv, &t);
+    cat.set_destination_lock(
+        &d.id,
+        &panda_catalog::DestinationLock {
+            min_days: 1,
+            mode: "COMPLIANCE".into(),
+            credential_can_delete: false,
+            proven_at: "2026-12-07T00:00:00Z".into(),
+            renewed_until: None,
+        },
+    )
+    .unwrap();
+    let f = send_with(&cat, &d.id, &srv.opts()).unwrap_err();
+    assert_eq!(f.error.code(), "destination.not_immutable");
+    assert_eq!(f.report.commits_sent, 0);
+    let raw = srv.raw(&t);
+    assert!(raw.list(&Key::new("commits").unwrap()).unwrap().is_empty());
+}
+
+/// Ler numa data só existe em S3.
+#[test]
+fn reading_as_of_a_date_is_refused_for_a_folder_destination() {
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let dir = env.base().join("copia");
+    let d = panda_engine::destination::add_destination(&cat, &env.repo_path(), &dir).unwrap();
+    let access = DestAccess {
+        as_of: Some(time::OffsetDateTime::now_utc()),
+        ..Default::default()
+    };
+    let e = download_copy(&cat, &d.id, &access, &env.base().join("baixada")).unwrap_err();
+    assert_eq!(e.code(), "destination.as_of_unsupported");
+}
+
+/// A permissão de estender a trava foi tirada da chave depois do cadastro:
+/// o envio grava, mas falha alto (código próprio) em vez de deixar os
+/// blocos antigos perderem a proteção em silêncio.
+#[test]
+fn a_key_that_lost_the_right_to_extend_the_lock_fails_loudly() {
+    let Some(mut srv) = lock_server() else { return };
+    let (Ok(key), Ok(sf)) = (
+        std::env::var("PANDA_S3_NOEXTEND_ACCESS_KEY"),
+        std::env::var("PANDA_S3_NOEXTEND_SECRET_FILE"),
+    ) else {
+        assert!(std::env::var("PANDA_REQUIRE_S3_TESTS").as_deref() != Ok("1"));
+        return;
+    };
+    srv.access = key;
+    srv.secret = std::fs::read_to_string(sf).unwrap().trim().to_owned();
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let d = add(&env, &srv, &srv.fresh());
+    cat.set_destination_lock(
+        &d.id,
+        &panda_catalog::DestinationLock {
+            min_days: 1,
+            mode: "COMPLIANCE".into(),
+            credential_can_delete: true,
+            proven_at: "2026-12-07T00:00:00Z".into(),
+            renewed_until: None,
+        },
+    )
+    .unwrap();
+    let f = send_with(&cat, &d.id, &srv.opts()).unwrap_err();
+    assert_eq!(f.error.code(), "destination.lock_not_renewed");
+    assert!(f.report.files_sent > 0);
+    // Nada foi dado como renovado.
+    assert_eq!(
+        cat.destination_lock(&d.id).unwrap().unwrap().renewed_until,
+        None
+    );
+}
+
+/// Arquivos novos vêm com a trava padrão do bucket (N dias), menor que a
+/// dos antigos já estendidos (1,5 × N): a data garantida no catálogo
+/// desce para a deles, e a próxima extensão chega antes de vencerem.
+#[test]
+fn new_files_lower_the_guaranteed_lock_date() {
+    let Some(srv) = lock_server() else { return };
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let d = add_locked(&env, &srv, &srv.fresh());
+    let rfc = &time::format_description::well_known::Rfc3339;
+    let r = send_with(&cat, &d.id, &srv.opts()).unwrap();
+    let first = time::OffsetDateTime::parse(r.lock_until.as_deref().unwrap(), rfc).unwrap();
+    let src = env.base().join("origem");
+    std::fs::write(src.join("novo.bin"), vec![3u8; 50_000]).unwrap();
+    let mut o = open_repository_with(&cat, &env.repo_path(), &creds()).unwrap();
+    create_snapshot_from_folder(&cat, &mut o.repo, &src, APP).unwrap();
+    drop(o);
+    let r = send_with(&cat, &d.id, &srv.opts()).unwrap();
+    assert_eq!((r.result, r.locks_extended), (SendResult::Ok, 0));
+    let stored = cat
+        .destination_lock(&d.id)
+        .unwrap()
+        .unwrap()
+        .renewed_until
+        .unwrap();
+    let stored = time::OffsetDateTime::parse(&stored, rfc).unwrap();
+    // ~agora + 1 dia (trava padrão), bem abaixo de ~agora + 1,5 dia.
+    assert!(
+        stored < first - time::Duration::hours(6),
+        "{stored} vs {first}"
+    );
+    assert!(stored > time::OffsetDateTime::now_utc() + time::Duration::hours(22));
+}
+
+/// Troca de senha substitui fatias de chave: na linha do tempo isso não é
+/// alteração de fora, e a cópia abre com a senha nova.
+#[test]
+fn a_password_change_is_not_taken_for_an_attack() {
+    let Some(srv) = lock_server() else { return };
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let d = add_locked(&env, &srv, &srv.fresh());
+    send_with(&cat, &d.id, &srv.opts()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    {
+        let mut o = open_repository_with(&cat, &env.repo_path(), &creds()).unwrap();
+        o.repo
+            .change_password(b"outra-senha-do-repositorio", KdfParams::FLOOR)
+            .unwrap();
+    }
+    let r = send_with(&cat, &d.id, &srv.opts()).unwrap();
+    assert_eq!((r.result, r.keys_replaced), (SendResult::Ok, 1));
+    let h = panda_engine::destination::copy_history(&cat, &d.id, &srv.access()).unwrap();
+    assert!(
+        h.minutes.iter().map(|m| m.keys_changed).sum::<u64>() >= 1,
+        "{h:?}"
+    );
+    assert_eq!(
+        h.minutes
+            .iter()
+            .map(|m| m.replaced + m.deleted)
+            .sum::<u64>(),
+        0
+    );
+    assert_eq!((h.first_change, h.suggested_as_of), (None, None));
+}
+
+#[test]
+fn the_minimum_lock_days_are_checked_before_any_request() {
+    let (env, _) = env_with_snapshots();
+    let t = S3Target::parse("http://127.0.0.1:9/bucket/pasta", "us-east-1", None).unwrap();
+    let auth = S3Auth {
+        access_key: "chave".into(),
+        secret: Zeroizing::new("segredo".into()),
+    };
+    for days in [0, 36_501] {
+        let e = panda_engine::destination::add_s3_destination_with(
+            &env.catalog(),
+            &env.repo_path(),
+            &t,
+            &auth,
+            Some(days),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), "destination.lock_days_invalid");
+    }
+}
+
+/// Envio que cai no meio depois de gravar arquivos novos: a data garantida
+/// no catálogo já desceu para a trava deles (não fica prometendo a data da
+/// última extensão).
+#[test]
+fn a_send_dropped_midway_does_not_leave_a_promise_bigger_than_the_lock() {
+    let Some(srv) = lock_server() else { return };
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let d = add_locked(&env, &srv, &srv.fresh());
+    send_with(&cat, &d.id, &srv.opts()).unwrap();
+    // Como se a última extensão tivesse sido longa.
+    let far = (time::OffsetDateTime::now_utc() + time::Duration::days(30))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    cat.set_lock_renewed_until(&d.id, &far).unwrap();
+    let src = env.base().join("origem");
+    for i in 0..5 {
+        std::fs::write(src.join(format!("novo{i}.bin")), vec![i as u8 + 40; 40_000]).unwrap();
+    }
+    let mut o = open_repository_with(&cat, &env.repo_path(), &creds()).unwrap();
+    create_snapshot_from_folder(&cat, &mut o.repo, &src, APP).unwrap();
+    drop(o);
+    let f = send_with(
+        &cat,
+        &d.id,
+        &SendOptions {
+            fault: Some(PutFault::DisconnectAt(3)),
+            ..srv.opts()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(f.error.code(), "destination.unavailable", "{}", f.error);
+    assert!(f.report.files_sent > 0);
+    let stored = cat
+        .destination_lock(&d.id)
+        .unwrap()
+        .unwrap()
+        .renewed_until
+        .unwrap();
+    let stored =
+        time::OffsetDateTime::parse(&stored, &time::format_description::well_known::Rfc3339)
+            .unwrap();
+    assert!(stored <= time::OffsetDateTime::now_utc() + time::Duration::days(1));
+}
+
+/// Destino provado em COMPLIANCE cujo bucket passou a travar em
+/// GOVERNANCE (o dono trocou a regra): o envio para.
+#[test]
+fn a_compliance_destination_refuses_objects_locked_in_governance() {
+    let Some(mut srv) = server() else { return };
+    let Ok(gov) = std::env::var("PANDA_S3_LOCK_GOV_BUCKET") else {
+        assert!(std::env::var("PANDA_REQUIRE_S3_TESTS").as_deref() != Ok("1"));
+        return;
+    };
+    srv.bucket = gov;
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let d = add(&env, &srv, &srv.fresh());
+    cat.set_destination_lock(
+        &d.id,
+        &panda_catalog::DestinationLock {
+            min_days: 1,
+            mode: "COMPLIANCE".into(),
+            credential_can_delete: false,
+            proven_at: "2026-12-07T00:00:00Z".into(),
+            renewed_until: Some("2026-12-30T00:00:00Z".into()),
+        },
+    )
+    .unwrap();
+    let f = send_with(&cat, &d.id, &srv.opts()).unwrap_err();
+    assert_eq!(f.error.code(), "destination.not_immutable");
+    assert!(f.error.to_string().contains("GOVERNANCE"), "{}", f.error);
+    // A data garantida ficou desconhecida: o próximo envio estende tudo.
+    assert_eq!(
+        cat.destination_lock(&d.id).unwrap().unwrap().renewed_until,
+        None
+    );
+}
+
+/// Pasta reaproveitada: versões e marcas de exclusão de antes do cadastro
+/// (a pasta parece vazia) não aparecem como ataque na linha do tempo.
+#[test]
+fn versions_from_before_the_registration_are_not_an_attack() {
+    let Some(srv) = lock_server() else { return };
+    let (env, _) = env_with_snapshots();
+    let cat = env.catalog();
+    let t = srv.fresh();
+    let raw = srv.raw(&t);
+    let k = Key::new("objects/ab/antigo").unwrap();
+    assert_eq!(raw.raw_put(&k, b"um").unwrap(), 200);
+    assert_eq!(raw.raw_put(&k, b"dois").unwrap(), 200);
+    assert_eq!(raw.raw_delete(&k, None).unwrap(), 204);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let d = add_locked(&env, &srv, &t);
+    send_with(&cat, &d.id, &srv.opts()).unwrap();
+    let h = panda_engine::destination::copy_history(&cat, &d.id, &srv.access()).unwrap();
+    assert_eq!(h.first_change, None, "{h:?}");
+    // Só uma gravação por cima (sem apagar nada): já é alteração de fora.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let obj = some_object(&raw);
+    assert_eq!(raw.raw_put(&Key::new(&obj).unwrap(), b"lixo").unwrap(), 200);
+    let h = panda_engine::destination::copy_history(&cat, &d.id, &srv.access()).unwrap();
+    assert!(h.first_change.is_some(), "{h:?}");
+    assert_eq!(h.minutes.iter().map(|m| m.deleted).sum::<u64>(), 0);
 }

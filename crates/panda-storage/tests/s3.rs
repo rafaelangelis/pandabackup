@@ -598,3 +598,232 @@ fn the_marker_is_found_at_the_root_and_above_it() {
     assert_eq!(child.marker_seen(&name, false).unwrap(), None);
     assert_eq!(child.marker_seen(&name, true).unwrap(), Some(2));
 }
+
+// ---------------------------------------------------------------- Fase 11b
+
+/// Bucket com versionamento e Object Lock (COMPLIANCE, 1 dia), criado pelo
+/// script de teste como o dono do bucket faria (`PANDA_S3_LOCK_BUCKET`).
+fn lock_server(var: &str) -> Option<Server> {
+    let mut s = server()?;
+    match std::env::var(var) {
+        Ok(b) => {
+            s.bucket = b;
+            Some(s)
+        }
+        Err(_) => {
+            assert!(
+                std::env::var("PANDA_REQUIRE_S3_TESTS").as_deref() != Ok("1"),
+                "PANDA_REQUIRE_S3_TESTS=1 mas {var} não foi configurado"
+            );
+            eprintln!("AVISO: {var} não configurado; teste pulado");
+            None
+        }
+    }
+}
+
+#[test]
+fn the_conformance_suite_passes_on_a_locked_bucket() {
+    let Some(srv) = lock_server("PANDA_S3_LOCK_BUCKET") else {
+        return;
+    };
+    let p = srv.provider(srv.fresh()).require_lock(1);
+    p.check_capabilities().unwrap();
+    conformance::run(&p, TEMP);
+}
+
+#[test]
+fn the_lock_is_proven_and_an_attack_with_the_app_credential_loses_nothing() {
+    let Some(srv) = lock_server("PANDA_S3_LOCK_BUCKET") else {
+        return;
+    };
+    let p = srv.provider(srv.fresh()).require_lock(1);
+    let proof = p.prove_lock(1).unwrap();
+    assert_eq!(proof.mode, "COMPLIANCE");
+    assert!(proof.retain_until > time::OffsetDateTime::now_utc() + time::Duration::hours(22));
+    // O SeaweedFS não separa "gravar" de "apagar" na identidade de teste.
+    assert!(proof.credential_can_delete);
+
+    let held = p.lock(&key("repo.lock")).unwrap();
+    let k = key("objects/ab/abcdef");
+    assert_eq!(
+        p.put_new(&k, b"conteudo original").unwrap(),
+        PutOutcome::Created
+    );
+    let c = key("commits/c1");
+    assert_eq!(
+        p.put_new(&c, b"commit original").unwrap(),
+        PutOutcome::Created
+    );
+    drop(held);
+    let before = time::OffsetDateTime::now_utc();
+    // S3 guarda a data em segundos: o ataque vem no segundo seguinte.
+    std::thread::sleep(Duration::from_millis(1100));
+
+    // Ataque com a mesma credencial: grava por cima, apaga, tenta apagar
+    // as versões.
+    assert_eq!(p.raw_put(&k, b"LIXO CIFRADO PELO ATAQUE").unwrap(), 200);
+    assert_eq!(p.raw_delete(&c, None).unwrap(), 204);
+    let versions = p.list_versions().unwrap();
+    let of = |n: &str| versions.iter().filter(|v| v.name == n).collect::<Vec<_>>();
+    assert_eq!(of("objects/ab/abcdef").len(), 2, "{versions:#?}");
+    assert!(of("commits/c1").iter().any(|v| v.delete_marker));
+    for v in versions
+        .iter()
+        .filter(|v| !v.delete_marker && v.name != "repo.lock")
+    {
+        let st = p.raw_delete(&key(&v.name), Some(&v.version_id)).unwrap();
+        assert!(!(200..300).contains(&st), "{} apagada ({st})", v.name);
+    }
+    assert_eq!(p.get(&k, 1024).unwrap(), b"LIXO CIFRADO PELO ATAQUE");
+    assert!(matches!(p.get(&c, 1024), Err(StorageError::NotFound(_))));
+
+    // A cópia como era antes do ataque: tudo de volta, só leitura.
+    assert!(p.view_as_of(before).unwrap() >= 2);
+    assert_eq!(p.get(&k, 1024).unwrap(), b"conteudo original");
+    assert_eq!(p.get(&c, 1024).unwrap(), b"commit original");
+    assert_eq!(p.head(&c).unwrap(), Some(15));
+    assert_eq!(
+        p.list(&key("commits"))
+            .unwrap()
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["c1"]
+    );
+    assert_eq!(p.list_dirs(&key("objects")).unwrap(), ["ab"]);
+    assert!(matches!(
+        p.put_new(&key("objects/ab/novo"), b"x"),
+        Err(StorageError::Unsupported(_))
+    ));
+    // Vista de agora: a marca de exclusão esconde o commit e o lixo é o
+    // que está lá.
+    p.view_as_of(time::OffsetDateTime::now_utc() + time::Duration::seconds(5))
+        .unwrap();
+    assert!(matches!(p.get(&c, 1024), Err(StorageError::NotFound(_))));
+    assert_eq!(p.head(&c).unwrap(), None);
+    assert_eq!(p.get(&k, 1024).unwrap(), b"LIXO CIFRADO PELO ATAQUE");
+}
+
+#[test]
+fn a_bucket_without_lock_or_with_a_shorter_retention_is_refused() {
+    let Some(srv) = server() else { return };
+    let p = srv.provider(srv.fresh()).require_lock(1);
+    assert!(matches!(p.prove_lock(1), Err(StorageError::NotLocked(_))));
+    let held = p.lock(&key("repo.lock")).unwrap();
+    let e = p.put_new(&key("objects/ab/x"), b"dado").unwrap_err();
+    assert!(matches!(e, StorageError::NotLocked(_)), "{e:?}");
+    assert_eq!(e.code(), "destination.not_immutable");
+    // Já existente (enviado antes de ligar a imutabilidade): também recusado.
+    let e = p.put_new(&key("objects/ab/x"), b"dado").unwrap_err();
+    assert!(matches!(e, StorageError::NotLocked(_)), "{e:?}");
+    drop(held);
+
+    let Some(lock) = lock_server("PANDA_S3_LOCK_BUCKET") else {
+        return;
+    };
+    let p = lock.provider(lock.fresh()).require_lock(2);
+    let e = p.prove_lock(2).unwrap_err();
+    assert!(e.to_string().contains("mínimo pedido é 2"), "{e}");
+    let _held = p.lock(&key("repo.lock")).unwrap();
+    assert!(matches!(
+        p.put_new(&key("objects/ab/y"), b"dado"),
+        Err(StorageError::NotLocked(_))
+    ));
+}
+
+#[test]
+fn governance_mode_is_reported() {
+    let Some(srv) = lock_server("PANDA_S3_LOCK_GOV_BUCKET") else {
+        return;
+    };
+    let p = srv.provider(srv.fresh());
+    assert_eq!(p.prove_lock(1).unwrap().mode, "GOVERNANCE");
+}
+
+/// GOVERNANCE com uma chave que consegue contornar a trava (aqui, a do
+/// administrador): a prova apaga a versão de prova com o cabeçalho de
+/// contorno e recusa; em COMPLIANCE nem o administrador apaga.
+#[test]
+fn a_key_that_can_bypass_governance_is_refused() {
+    let Some(mut srv) = lock_server("PANDA_S3_LOCK_GOV_BUCKET") else {
+        return;
+    };
+    let (Ok(k), Ok(f)) = (
+        std::env::var("PANDA_S3_BYPASS_ACCESS_KEY"),
+        std::env::var("PANDA_S3_BYPASS_SECRET_FILE"),
+    ) else {
+        assert!(std::env::var("PANDA_REQUIRE_S3_TESTS").as_deref() != Ok("1"));
+        return;
+    };
+    srv.access = k;
+    srv.secret = std::fs::read_to_string(f).unwrap().trim().to_owned();
+    let e = srv.provider(srv.fresh()).prove_lock(1).unwrap_err();
+    assert!(
+        matches!(&e, StorageError::NotLocked(m) if m.contains("contornar")),
+        "{e}"
+    );
+    srv.bucket = std::env::var("PANDA_S3_LOCK_BUCKET").unwrap();
+    assert_eq!(
+        srv.provider(srv.fresh()).prove_lock(1).unwrap().mode,
+        "COMPLIANCE"
+    );
+}
+
+#[test]
+fn the_lock_is_extended_and_never_shortened() {
+    let Some(srv) = lock_server("PANDA_S3_LOCK_BUCKET") else {
+        return;
+    };
+    let p = srv.provider(srv.fresh()).require_lock(1);
+    let proof = p.prove_lock(1).unwrap();
+    // A prova já estendeu a trava do objeto de prova em um dia.
+    assert!(proof.retain_until > time::OffsetDateTime::now_utc() + time::Duration::hours(46));
+    let held = p.lock(&key("repo.lock")).unwrap();
+    let k = key("objects/ab/antigo");
+    p.put_new(&k, b"bloco antigo").unwrap();
+    let floor = p.lock_floor().unwrap();
+    assert!(floor > time::OffsetDateTime::now_utc() + time::Duration::hours(22));
+    let v = p
+        .list_versions()
+        .unwrap()
+        .into_iter()
+        .find(|v| v.name == "objects/ab/antigo")
+        .unwrap();
+    let later = time::OffsetDateTime::now_utc() + time::Duration::days(3);
+    p.extend_retention(&v.name, &v.version_id, &proof.mode, later)
+        .unwrap();
+    // Encurtar é recusado pelo servidor.
+    let e = p
+        .extend_retention(
+            &v.name,
+            &v.version_id,
+            &proof.mode,
+            time::OffsetDateTime::now_utc() + time::Duration::hours(30),
+        )
+        .unwrap_err();
+    assert!(!matches!(e, StorageError::NotLocked(_)), "{e:?}");
+    drop(held);
+}
+
+#[test]
+fn a_credential_that_cannot_extend_the_lock_is_refused() {
+    let Some(mut srv) = lock_server("PANDA_S3_LOCK_BUCKET") else {
+        return;
+    };
+    let (Ok(k), Ok(f)) = (
+        std::env::var("PANDA_S3_NOEXTEND_ACCESS_KEY"),
+        std::env::var("PANDA_S3_NOEXTEND_SECRET_FILE"),
+    ) else {
+        assert!(
+            std::env::var("PANDA_REQUIRE_S3_TESTS").as_deref() != Ok("1"),
+            "PANDA_S3_NOEXTEND_* não configurado"
+        );
+        return;
+    };
+    srv.access = k;
+    srv.secret = std::fs::read_to_string(f).unwrap().trim().to_owned();
+    let p = srv.provider(srv.fresh());
+    let e = p.prove_lock(1).unwrap_err();
+    assert!(matches!(e, StorageError::NotLocked(_)), "{e:?}");
+    assert!(e.to_string().contains("PutObjectRetention"), "{e}");
+}

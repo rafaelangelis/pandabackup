@@ -76,6 +76,13 @@ pub enum DestCmd {
         /// caminho nos demais.
         #[arg(long, value_name = "caminho|subdominio", requires = "s3")]
         enderecamento: Option<String>,
+        /// Destino S3 imutável: o bucket precisa ter versionamento e Object
+        /// Lock com retenção padrão de pelo menos DIAS dias (configurados
+        /// pelo dono do bucket). A trava é provada no cadastro, conferida em
+        /// cada arquivo enviado e estendida pelos envios; a chave de acesso
+        /// precisa de s3:PutObjectRetention. Pasta do bucket vazia.
+        #[arg(long, value_name = "DIAS", requires = "s3")]
+        imutavel_dias: Option<u32>,
     },
     /// Lista os destinos e o resultado do último envio.
     Listar {
@@ -110,7 +117,17 @@ pub enum DestCmd {
         /// Pasta local: vazia, inexistente ou de um download anterior da
         /// mesma cópia (que é retomado).
         pasta: PathBuf,
+        /// Destino S3 com versões: baixa a cópia como ela era nesta data
+        /// ("AAAA-MM-DD HH:MM", hora local, ou a data sugerida por
+        /// `destino historico`), por ex. antes de um ataque.
+        #[arg(long, value_name = "DATA")]
+        em: Option<String>,
     },
+    /// Destino S3 com versões: linha do tempo da cópia (o que apareceu, foi
+    /// gravado por cima ou apagado, por minuto). O app só cria arquivos
+    /// novos: gravação por cima ou exclusão veio de fora. Código de saída 2
+    /// se houver.
+    Historico { destino: String },
     /// Servidor SFTP: confia na chave que o servidor apresenta agora (depois
     /// de uma troca de chave confirmada com o administrador).
     Confiar {
@@ -207,16 +224,20 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &DestCmd) -> CmdResult {
             regiao,
             chave_acesso,
             enderecamento,
+            imutavel_dias,
         } => match (pasta, sftp, s3) {
             (Some(pasta), _, _) => add(json, &cat, repo, pasta),
             (None, None, Some(s3)) => add_s3(
                 json,
                 &cat,
                 repo,
-                s3,
-                regiao.as_deref().unwrap_or_default(),
-                chave_acesso.as_deref().unwrap_or_default(),
-                enderecamento.as_deref(),
+                &S3Args {
+                    location: s3,
+                    region: regiao.as_deref().unwrap_or_default(),
+                    access_key: chave_acesso.as_deref().unwrap_or_default(),
+                    addressing: enderecamento.as_deref(),
+                    immutable_days: *imutavel_dias,
+                },
             ),
             (None, Some(sftp), _) => add_sftp(
                 json,
@@ -235,7 +256,10 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &DestCmd) -> CmdResult {
             completo,
             baixar_em,
         } => verify(json, &cat, destino, *completo, baixar_em.as_deref()),
-        DestCmd::Baixar { destino, pasta } => download(json, &cat, destino, pasta),
+        DestCmd::Baixar { destino, pasta, em } => {
+            download(json, &cat, destino, pasta, em.as_deref())
+        }
+        DestCmd::Historico { destino } => history(json, &cat, destino),
         DestCmd::Confiar { destino, impressao } => trust(json, &cat, destino, impressao.as_deref()),
         DestCmd::Senha { destino } => new_secret(json, &cat, destino),
         DestCmd::Remover { destino } => remove(json, &cat, destino),
@@ -369,15 +393,23 @@ fn add_sftp(
     Ok(ExitCode::SUCCESS)
 }
 
-fn add_s3(
-    json: bool,
-    cat: &Catalog,
-    repo: &Path,
-    location: &str,
-    region: &str,
-    access_key: &str,
-    addressing: Option<&str>,
-) -> CmdResult {
+/// Argumentos do cadastro S3.
+struct S3Args<'a> {
+    location: &'a str,
+    region: &'a str,
+    access_key: &'a str,
+    addressing: Option<&'a str>,
+    immutable_days: Option<u32>,
+}
+
+fn add_s3(json: bool, cat: &Catalog, repo: &Path, a: &S3Args<'_>) -> CmdResult {
+    let S3Args {
+        location,
+        region,
+        access_key,
+        addressing,
+        immutable_days,
+    } = *a;
     let addressing = match addressing {
         None => None,
         Some("caminho") => Some(Addressing::Path),
@@ -400,7 +432,8 @@ fn add_s3(
         access_key: access_key.to_owned(),
         secret: secret.clone(),
     };
-    let d = destination::add_s3_destination(cat, repo, &target, &auth).map_err(eng_err)?;
+    let d = destination::add_s3_destination_with(cat, repo, &target, &auth, immutable_days)
+        .map_err(eng_err)?;
     if let Err(e) = secrets::remember_destination_secret(&d.id, &secret) {
         // Sem o segredo guardado o destino não funcionaria: desfaz o cadastro.
         let undo = destination::remove_destination(cat, &d.id);
@@ -414,8 +447,11 @@ fn add_s3(
         }
         return Err((e.0, msg));
     }
+    let lock = cat.destination_lock(&d.id).map_err(cat_err)?;
     if json {
-        print_json(&d);
+        let mut v = serde_json::to_value(&d).map_err(|e| ("cli.json", e.to_string()))?;
+        v["lock"] = serde_json::to_value(&lock).map_err(|e| ("cli.json", e.to_string()))?;
+        print_json(&v);
         return Ok(ExitCode::SUCCESS);
     }
     println!("Destino cadastrado: {}", d.id);
@@ -426,9 +462,18 @@ fn add_s3(
     println!(
         "  Segredo da chave de acesso guardado só para este usuário neste computador (protegido pelo Windows)."
     );
-    println!(
-        "  Recomendado: ligue o versionamento do bucket e use uma chave sem permissão de apagar (o PANDA BACKUP nunca apaga nada no S3)."
-    );
+    match &lock {
+        Some(l) => {
+            println!(
+                "  IMUTÁVEL (provado agora): trava {} de pelo menos {} dia(s); cada arquivo enviado é conferido travado e a trava é estendida pelos envios.",
+                l.mode, l.min_days
+            );
+            print_lock_warnings(l);
+        }
+        None => println!(
+            "  Recomendado: ligue o versionamento do bucket e use uma chave sem permissão de apagar (o PANDA BACKUP nunca apaga nada no S3); com Object Lock, cadastre com --imutavel-dias."
+        ),
+    }
     println!(
         "Nada foi enviado ainda. Para enviar: pandabackup-cli destino enviar {}",
         short(&d.id)
@@ -521,6 +566,7 @@ fn save_checked_secret(
         &d.id,
         &DestAccess {
             secret: Some(secret.clone()),
+            as_of: None,
         },
     )
     .map_err(|e| eng_err_for(d, e))?;
@@ -557,13 +603,57 @@ fn print_download(r: &DownloadReport) {
     }
 }
 
-fn download(json: bool, cat: &Catalog, s: &str, to: &Path) -> CmdResult {
+/// `--em`: data UTC (RFC 3339, como `destino historico` sugere) ou data e
+/// hora locais.
+pub fn parse_as_of(text: &str) -> Result<time::OffsetDateTime, (&'static str, String)> {
+    let rfc = &time::format_description::well_known::Rfc3339;
+    if let Ok(t) = time::OffsetDateTime::parse(text.trim(), rfc) {
+        return Ok(t);
+    }
+    panda_fs_windows::localtime::local_datetime_to_utc_text(text)
+        .and_then(|u| time::OffsetDateTime::parse(&u, rfc).ok())
+        .ok_or_else(|| {
+            (
+                "cli.args",
+                format!(
+                    "--em \"{text}\": use \"AAAA-MM-DD HH:MM\" (hora local) ou a data sugerida por `destino historico`"
+                ),
+            )
+        })
+}
+
+fn as_of_text(t: time::OffsetDateTime) -> String {
+    let utc = t
+        .to_offset(time::UtcOffset::UTC)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    panda_fs_windows::localtime::utc_text_local(&utc)
+}
+
+fn print_lock_warnings(l: &panda_catalog::DestinationLock) {
+    if l.mode == "GOVERNANCE" {
+        println!(
+            "  Aviso: modo GOVERNANCE: quem tiver a permissão de contornar a trava (no bucket) consegue apagar versões. COMPLIANCE não tem essa brecha."
+        );
+    }
+    if l.credential_can_delete {
+        println!(
+            "  Aviso: a chave de acesso deste app consegue \"apagar\" arquivos (marca de exclusão). As versões travadas continuam e `destino historico` mostra; para tirar a brecha, negue s3:DeleteObject a essa chave."
+        );
+    }
+}
+
+fn download(json: bool, cat: &Catalog, s: &str, to: &Path, at: Option<&str>) -> CmdResult {
     let d = resolve(cat, s)?;
-    let access = secrets::destination_access(&d)?;
+    let mut access = secrets::destination_access(&d)?;
+    access.as_of = at.map(parse_as_of).transpose()?;
     let r = destination::download_copy(cat, &d.id, &access, to).map_err(|e| eng_err_for(&d, e))?;
     if json {
         print_json(&r);
     } else {
+        if let Some(t) = access.as_of {
+            println!("Cópia como era em {}:", as_of_text(t));
+        }
         print_download(&r);
     }
     Ok(if r.complete {
@@ -571,6 +661,60 @@ fn download(json: bool, cat: &Catalog, s: &str, to: &Path) -> CmdResult {
     } else {
         ExitCode::from(2)
     })
+}
+
+fn history(json: bool, cat: &Catalog, s: &str) -> CmdResult {
+    let d = resolve(cat, s)?;
+    let access = secrets::destination_access(&d)?;
+    let h = destination::copy_history(cat, &d.id, &access).map_err(|e| eng_err_for(&d, e))?;
+    let code = if h.first_change.is_some() {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    };
+    if json {
+        print_json(&h);
+        return Ok(code);
+    }
+    println!(
+        "Linha do tempo da cópia {} ({} versão(ões) guardada(s) no bucket):",
+        h.location, h.versions
+    );
+    for m in &h.minutes {
+        let when = m
+            .minute
+            .get(..16)
+            .map(|p| panda_fs_windows::localtime::utc_text_local(&format!("{p}:00Z")))
+            .unwrap_or_else(|| m.minute.clone());
+        let mut parts = Vec::new();
+        if m.created > 0 {
+            parts.push(format!("{} novo(s)", m.created));
+        }
+        if m.keys_changed > 0 {
+            parts.push(format!("{} fatia(s) de chave trocada(s)", m.keys_changed));
+        }
+        if m.replaced > 0 {
+            parts.push(format!("{} GRAVADO(S) POR CIMA", m.replaced));
+        }
+        if m.deleted > 0 {
+            parts.push(format!("{} APAGADO(S)", m.deleted));
+        }
+        println!("  {when}  {}", parts.join(", "));
+    }
+    match (&h.first_change, &h.suggested_as_of) {
+        (Some(first), Some(before)) => {
+            println!(
+                "ATENÇÃO: arquivos da cópia foram gravados por cima ou apagados a partir de {} (o PANDA BACKUP não faz isso; só troca fatias de chave).",
+                panda_fs_windows::localtime::utc_text_local(first)
+            );
+            println!(
+                "As versões de antes continuam no bucket. Para baixar a cópia como era antes: pandabackup-cli destino baixar {} <PASTA> --em \"{before}\"",
+                short(&d.id)
+            );
+        }
+        _ => println!("Nada gravado por cima nem apagado."),
+    }
+    Ok(code)
 }
 
 fn medium_label(m: &str) -> &'static str {
@@ -628,6 +772,8 @@ fn list(json: bool, cat: &Catalog, repo: Option<&Path>) -> CmdResult {
             if d.kind == KIND_S3 {
                 v["s3"] = serde_json::to_value(cat.s3_details(&d.id).map_err(cat_err)?)
                     .map_err(|e| ("cli.json", e.to_string()))?;
+                v["lock"] = serde_json::to_value(cat.destination_lock(&d.id).map_err(cat_err)?)
+                    .map_err(|e| ("cli.json", e.to_string()))?;
             }
             if is_remote(&d.kind) {
                 v["secretSaved"] = secrets::destination_secret_path(&d.id).exists().into();
@@ -679,6 +825,22 @@ fn list(json: bool, cat: &Catalog, repo: Option<&Path>) -> CmdResult {
                 "    bucket S3 (região {}); chave de acesso {} (segredo {saved})",
                 det.region, det.access_key_id
             );
+            if let Some(l) = cat.destination_lock(&d.id).map_err(cat_err)? {
+                let until = l.renewed_until.as_deref().map_or_else(
+                    || "ainda não enviado".to_owned(),
+                    |u| {
+                        format!(
+                            "tudo travado até pelo menos {}",
+                            panda_fs_windows::localtime::utc_text_local(u)
+                        )
+                    },
+                );
+                println!(
+                    "    IMUTÁVEL: trava {} de pelo menos {} dia(s) ({until})",
+                    l.mode, l.min_days
+                );
+                print_lock_warnings(&l);
+            }
         }
         let last = match d.last_result {
             None => "nunca enviado".to_owned(),
@@ -728,6 +890,20 @@ fn print_send(r: &SendReport) {
         println!(
             "{} temporário(s) de envio interrompido apagado(s) no destino.",
             r.temps_cleaned
+        );
+    }
+    if let Some(u) = &r.lock_until {
+        let ext = if r.locks_extended > 0 {
+            format!(
+                " (trava de {} versão(ões) estendida agora)",
+                r.locks_extended
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "Destino imutável: tudo na cópia travado até pelo menos {}{ext}.",
+            panda_fs_windows::localtime::utc_text_local(u)
         );
     }
     for p in &r.problems {
@@ -841,6 +1017,16 @@ fn verify(json: bool, cat: &Catalog, s: &str, full: bool, download_to: Option<&P
         print_json(&c);
     } else {
         print_check(&c);
+    }
+    if !c.is_ok()
+        && !json
+        && d.kind == KIND_S3
+        && cat.destination_lock(&d.id).map_err(cat_err)?.is_some()
+    {
+        println!(
+            "Destino imutável: as versões anteriores continuam no bucket. Veja `pandabackup-cli destino historico {}` e baixe a cópia de antes com `destino baixar ... --em`.",
+            short(&d.id)
+        );
     }
     Ok(if c.is_ok() {
         ExitCode::SUCCESS

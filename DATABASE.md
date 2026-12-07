@@ -115,7 +115,7 @@ O SQL acima é ilustrativo, não esquema final. Definir tratamento de
 `INTEGER` para tamanhos grandes, criptografia de campos, normalização e
 índices antes de congelar o esquema.
 
-## 8. Implementação atual (Fases 1–11)
+## 8. Implementação atual (Fases 1–11b)
 
 Fundação (Fase 1), repositórios/snapshots (Fase 2, migração 0002) e
 origem dos snapshots (Fase 3, migração 0003).
@@ -540,3 +540,33 @@ a partir dos manifests do repositório (o teste
   proteção dos snapshots suspeitos contra a retenção. Por isso: resolver
   os alertas (ou anotar os snapshots suspeitos) **antes** de voltar.
   Repositório e snapshots não mudam (formato inalterado).
+
+### 8.16 Esquema v12 (`0012_destination_lock.sql`, Fase 11b)
+
+- `destination_lock` (`STRICT`, PK = FK → `destinations` com `ON DELETE
+  CASCADE`): destino S3 imutável. `min_days` (1–36500), `mode`
+  (`COMPLIANCE` | `GOVERNANCE`, o visto na prova),
+  `credential_can_delete` (0/1: a chave criou marca de exclusão na
+  prova), `proven_at` (data da versão de prova pelo **relógio do
+  servidor**, UTC, RFC 3339: a linha do tempo começa nela) e
+  `renewed_until` (menor retenção
+  garantida de **todos** os arquivos da cópia; `NULL` = desconhecida, o
+  próximo envio estende tudo). Sem linha = destino comum.
+- Gravada no cadastro, depois da marca do destino; se falhar, o cadastro
+  é desfeito. `renewed_until` desce antes das gravações de cada envio
+  (agora + N − 1 h), é regravado no fim (depois de estender tudo, ou com a
+  menor entre a data de antes e a menor relida) e apagado (`NULL`) quando
+  um envio acha objeto sem trava ou não consegue estender. Auditoria:
+  `destination.added` (com modo e prazo), `destination.lock_extended` e
+  `destination.keys_sent` (fatias de chave enviadas; a linha do tempo
+  separa as trocas feitas aqui), lida por `audit_events_of_kind`.
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v11-pre-v12-….db`); tabela nova vazia; destinos existentes
+  continuam comuns (imutável só num cadastro novo). Teste
+  `v11_catalog_migrates_to_v12_and_s3_destinations_become_lockable`;
+  checksum congelado.
+- Rollback: o binário da Fase 11 recusa o catálogo v12. Voltando pela
+  cópia `catalog-v11-pre-v12-….db`, o destino continua cadastrado como
+  comum: os envios deixam de conferir a trava e de estendê-la (a trava
+  que já está no bucket continua valendo até vencer). Repositório e
+  cópias não mudam.

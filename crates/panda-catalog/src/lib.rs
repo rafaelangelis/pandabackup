@@ -24,7 +24,9 @@ mod retention;
 mod security;
 
 pub use chunks::{ChunkPending, ChunkRow, ChunkSummary, SnapshotMetrics};
-pub use destinations::{DestinationRecord, NewDestination, S3Details, SendResult, SftpDetails};
+pub use destinations::{
+    DestinationLock, DestinationRecord, NewDestination, S3Details, SendResult, SftpDetails,
+};
 pub use history::{ChangeKind, ChangeRow, FileChange, HistoryLine, HistoryRecord, HistorySnapshot};
 pub use monitor::{
     EnqueueOutcome, Gap, GapReason, MonitorState, MonitoredFolder, NewMonitoredFolder, QueuedEvent,
@@ -303,6 +305,26 @@ impl Catalog {
         )?;
         let rows = stmt
             .query_map([limit], |r| {
+                Ok(AuditEvent {
+                    id: r.get(0)?,
+                    occurred_at: r.get(1)?,
+                    kind: r.get(2)?,
+                    outcome: r.get(3)?,
+                    detail: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Eventos de auditoria de um tipo, do mais antigo ao mais novo.
+    pub fn audit_events_of_kind(&self, kind: &str) -> Result<Vec<AuditEvent>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, occurred_at, kind, outcome, detail FROM audit_events
+             WHERE kind = ?1 ORDER BY occurred_at",
+        )?;
+        let rows = stmt
+            .query_map([kind], |r| {
                 Ok(AuditEvent {
                     id: r.get(0)?,
                     occurred_at: r.get(1)?,

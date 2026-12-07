@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–11)
+## 10. Cobertura atual (Fases 1–11b)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -159,6 +159,9 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Alarme do repositório (Fase 11) | o próprio backup não dispara alarme; um byte alterado num objeto → alerta de repositório (evidência `repository_file`); commit apagado → snapshot com problema entra no **mesmo** alerta (`repository_damage`); coleta legítima com o monitor rodando (commit, manifest e objetos apagados) → nenhum alarme; `check_object_file` nos 3 formatos: íntegro, sumido, byte alterado e **objeto trocado por outro válido** |
 | Decisões (Fase 11) | resolver só com o repositório do alerta aberto (`security.wrong_repository`), uma vez só (`security.alert_not_open`), alerta desconhecido; congelamento manual soma com alertas (descongelar não libera com alerta aberto); retenção: snapshot suspeito mantido, fora da contagem e nunca "o mais recente"; dano novo congela a coleta (teste da Fase 10 atualizado) |
 | CLI segurança (Fase 11) | repositório cifrado, ponta a ponta: `seguranca config` (por caminho, normaliza `.HC` e `Cofre\`), alerta e pausa no console do `monitor run`, `seguranca status` (código de saída 2 com alerta aberto, evidências, último backup antes do alerta + comando de restauração), `monitor status` com a pausa, `repo gc` recusado e `--simular` avisando, `monitor retomar` recusado com alerta aberto, `resolver` com senha errada recusado, `--ataque` com a senha, retomar com senha, pausa manual sem senha, `congelar`/`descongelar` (senha errada recusada), `auditoria listar` com os 7 tipos novos, `auditoria exportar` (cabeçalho, contagem, sem a pasta de dados, recusa sobrescrever); redação de caminhos/endereços (teste de unidade) |
+| S3 imutável: armazenamento (Fase 11b) | servidor S3 real com Object Lock (SeaweedFS; buckets COMPLIANCE e GOVERNANCE de 1 dia criados pelo script): suíte de conformidade inteira no bucket travado; prova da trava + ataque com a chave do app (gravar por cima, marca de exclusão, apagar versão recusado, nada perdido); bucket sem trava e retenção menor que a pedida recusados; GOVERNANCE informado; trava estendida e nunca encurtada; chave sem `PutObjectRetention` recusada no cadastro; chave que contorna GOVERNANCE (a do administrador) recusada, e em COMPLIANCE nem ela apaga; vista de antes do ataque (só leitura) e vista de agora (a marca de exclusão esconde o arquivo) |
+| S3 imutável: motor e CLI (Fase 11b) | **aceite**: envio para destino imutável → ataque com a chave do app (lixo por cima de tudo, commits "apagados", apagar versões recusado) → linha do tempo mostra e sugere a data → conferência acusa → repositório local perdido → cópia lida na data de antes baixa inteira e os 2 snapshots restauram iguais; envio com `--em` recusado; bucket sem trava e pasta já usada recusados; trava antiga estendida quando chega a N/2; bucket que deixou de travar para o envio sem publicar snapshot; chave que perdeu `PutObjectRetention` falha com `destination.lock_not_renewed`; `--em` em destino pasta recusado; arquivos novos baixam a data garantida (`lock_floor`); troca de senha aparece como troca de chave, não como ataque; prazo fora de 1–36500 recusado antes de qualquer pedido; envio que cai no meio depois de gravar não deixa o catálogo prometendo a trava antiga; destino COMPLIANCE recusa objeto em GOVERNANCE (e apaga a data garantida); versões de antes do cadastro não são ataque; envio sem nada novo mantém a data; fatias trocadas pelo atacante contam como gravação por cima; ler o passado não grava reserva. CLI ponta a ponta: cadastro recusado em bucket comum e com prazo maior que o do bucket, `--imutavel-dias`, `listar` (texto e JSON com `lock`), envio com a trava, `historico` limpo, `--em` inválido, antes do envio (falha) e depois (baixa e restaura) |
+| Catálogo v12 (Fase 11b) | migração v11 → v12 (destinos continuam comuns, trava ida e volta, `renewed_until`, apagar o destino apaga a trava) |
 | Catálogo v11 (Fase 11) | migração v10 → v11 sem alertas; alerta de atividade pausa, congela e marca na mesma transação; confirmado mantém pausa e marca; alerta de repositório junta evidências novas no aberto; congelamento manual, pausa e ajustes ida e volta |
 | Revisão da Fase 11 | decidir com a abertura que acabou de achar dano novo é recusado e o resumo conta tudo o que o alerta juntou (`new_damage_found_while_opening_blocks_the_decision`); objeto preso durante a verificação completa não rebaixa nem alerta (`a_file_locked_by_another_program_is_not_damage`); queda entre o commit atacado e o alerta: os dois snapshots ficam suspeitos e o de antes restaura igual (`a_crash_between_the_commit_and_the_alert_marks_both_snapshots`, processo filho); cabeçalho do repositório apagado com o monitor rodando → alerta "não abre mais"; só a data mudou (planilhas que são HTML) → nada medido; `x.log` → `x.log.gz` sem alerta; sumidos de subpasta excluída não contam; retomar só desfaz a pausa conferida; `monitor remove` de pasta pausada por alerta recusado; `status --json` sai 2; retenção real (prévia) depois de ataque confirmado: o suspeito fica sem contar e o de antes do ataque é o mais recente; congelado recusa `retencao aplicar` e `esquecer` pela CLI; redação de caminhos com espaço, vírgula, `;`, parênteses e `//servidor` |
 
@@ -642,3 +645,55 @@ arquivos) e 0,02–0,03 s (200 arquivos); conferir um objeto tocado
 (objetos de 1 MiB), lendo o objeto inteiro. A diferença de +8,9% nos
 arquivos de 1 MiB não foi investigada nesta fase (fica como linha de base;
 não otimizar sem medir de novo).
+
+Testes de mutação da Fase 11b (mesmo método, numa cópia do projeto,
+contra o SeaweedFS com Object Lock; scripts `mut11b*.py` no rascunho).
+1ª rodada, no código antes da revisão: 19 de 22 mortas.
+
+| Mutação | Resultado |
+|---|---|
+| Data da trava não conferida | morta |
+| Objeto sem cabeçalho de trava aceito | morta |
+| Prova não exige que apagar a versão seja recusado | sobreviveu (equivalente num servidor que trava; defesa em profundidade) |
+| Prova aceita a extensão sem a data mudar | sobreviveu (idem; a prova sem a extensão é morta pela chave sem `PutObjectRetention`) |
+| Releitura não anota a menor trava | morta |
+| Vista ignora a data | morta |
+| Vista ignora marca de exclusão | morta |
+| Vista permite gravar | morta |
+| Extensão aceita sem conferir | morta |
+| Destino imutável aberto sem exigir trava | morta |
+| Objeto sem trava não é fatal | morta |
+| Extensão só quando já venceu | morta |
+| Extensão ignora a trava vista no envio | morta |
+| Extensão só até N dias | morta |
+| Falha da extensão engolida | morta |
+| Linha do tempo: arquivo novo conta como alteração | morta |
+| Linha do tempo: troca de chave conta como alteração | morta |
+| Linha do tempo: gravação por cima não conta | sobreviveu → teste novo (só gravação por cima), morta na 2ª rodada |
+| Envio aceito na vista do passado | morta |
+| Cadastro imutável em pasta já usada | morta |
+| Prazo mínimo não validado | morta |
+| `--em` aceito em destino pasta | morta |
+
+2ª rodada, nas correções da revisão: 11 de 13 mortas (uma depois de um
+teste novo).
+
+| Mutação | Resultado |
+|---|---|
+| Prova não tenta contornar GOVERNANCE | morta |
+| Prova aceita qualquer recusa (não só 403) | sobreviveu (equivalente: o servidor de teste sempre responde 403) |
+| Destino COMPLIANCE aceita objeto em GOVERNANCE | morta |
+| Vista do passado grava reserva | morta |
+| Extensão aceita versão em outro modo | sobreviveu (precisa de versão em GOVERNANCE com data maior num destino COMPLIANCE; não montado) |
+| Data garantida não desce antes de gravar | morta |
+| Data garantida mantida depois de objeto sem trava | morta |
+| Caminho rápido não regrava a data | morta |
+| Troca de chave não vai para a auditoria | morta |
+| Toda troca de chave é tida como nossa | morta |
+| Versões de antes do cadastro entram | morta |
+| Extensão inclui arquivos fora da cópia | sobreviveu → teste novo (arquivo plantado fora das pastas), morta |
+| Linha do tempo: gravação por cima não conta | morta |
+
+Gotcha do método: as cópias do projeto guardavam as datas dos arquivos
+e dividiam a pasta de compilação; o cargo reaproveitou um crate antigo
+(11 mutações "não compilavam"). Refeitas depois de atualizar as datas.

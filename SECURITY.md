@@ -104,7 +104,8 @@ expostos a provedores. Não usar nome de arquivo como object key.
 Detecção por anomalias é heurística, não antivírus. Permitir pausa,
 alertas e recuperação. Não apagar histórico automaticamente durante
 suspeita. Para imutabilidade real, usar Object Lock/WORM ou retenção
-controlada por credenciais separadas no destino remoto (Fase 11b).
+controlada por credenciais separadas no destino remoto: destino S3
+imutável (Fase 11b, §8.4).
 
 ### 8.0 Atividade suspeita e alarme do repositório (Fase 11, ADR-023)
 
@@ -278,6 +279,30 @@ quando digitada — a proteção contra isso é a cópia remota imutável
   cópia poderia ser sobrescrita sem aviso por outro envio.
 - Quem controla o serviço pode apagar ou trocar objetos (R57): a
   conferência detecta, como no SFTP.
+
+## 8.4 Destino S3 imutável (Fase 11b, ADR-024)
+
+- Objetivo: a chave S3 guardada no computador (que o malware pode usar,
+  R61) **não** consegue apagar nem trocar o que já foi enviado dentro do
+  prazo. Quem garante é o servidor (Object Lock), não o app: o app só
+  **prova** que a garantia existe e a mantém (extensão).
+- O app nunca recebe nem pede poder sobre a configuração do bucket;
+  política recomendada (com `Deny` explícito de apagar versão, contornar
+  a trava e mudar bucket/regra) no ADR-024.
+- Ataque com a chave do app (teste de aceite
+  `an_attack_with_the_app_credential_is_undone_by_reading_the_copy_as_it_was`):
+  gravar lixo por cima de tudo e "apagar" os commits → as versões
+  travadas continuam; apagar versões é recusado; `destino historico`
+  mostra o ataque; a cópia lida com `--em` antes dele restaura igual ao
+  original, com o repositório local perdido.
+- Brechas que continuam: marca de exclusão (se a chave tiver
+  `DeleteObject`), GOVERNANCE com permissão de contornar, proteção que
+  vence se não houver envio por mais de 1,5 × N dias (sem
+  `DeleteObjectVersion` a chave ainda não apaga), a fatia de chave antiga
+  fica travada depois de uma troca de senha, e quem controla a conta do
+  bucket (RISKS R83–R90).
+- Datas: a vista `--em` usa a data do servidor (`LastModified`), que o
+  cliente não escolhe; a data sugerida vem só das versões.
 
 ## 9. Auditoria e privacidade
 

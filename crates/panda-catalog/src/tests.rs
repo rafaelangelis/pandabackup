@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 11;
-const NEXT: u32 = 12;
+const LATEST: u32 = 12;
+const NEXT: u32 = 13;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -516,6 +516,10 @@ fn published_migration_checksums_are_frozen() {
         (
             11,
             "288cd71c39890674ebcab3cbca0e44da219ad77e2ccc7fcbde07813fbe8ff979",
+        ),
+        (
+            12,
+            "2f7c1e26c5053a2495f50aadebc0951a2de08835886c689f5963581e1c247f4e",
         ),
     ];
     for (version, expected) in frozen {
@@ -1315,13 +1319,13 @@ fn v7_catalog_migrates_to_the_latest_keeping_destinations() {
         })
         .unwrap();
     drop(cat);
-    // Um catálogo v7 vai direto para a versão atual (0008 a 0011).
+    // Um catálogo v7 vai direto para a versão atual (0008 a 0012).
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![8, 9, 10, 11]);
+    assert_eq!(rep.migrations_applied, vec![8, 9, 10, 11, 12]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v7-pre-v11-")
+            .starts_with("catalog-v7-pre-v12-")
     );
     assert_eq!(
         cat.destination(&d.id).unwrap().unwrap().location,
@@ -1491,11 +1495,11 @@ fn v8_catalog_migrates_to_the_latest_keeping_sftp_destinations() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![9, 10, 11]);
+    assert_eq!(rep.migrations_applied, vec![9, 10, 11, 12]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v8-pre-v11-")
+            .starts_with("catalog-v8-pre-v12-")
     );
     assert_eq!(cat.sftp_details(&d.id).unwrap().unwrap().auth, "password");
     assert_eq!(cat.s3_details(&d.id).unwrap(), None);
@@ -1739,11 +1743,11 @@ fn v9_catalog_migrates_to_the_latest_keeping_s3_destinations_and_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![10, 11]);
+    assert_eq!(rep.migrations_applied, vec![10, 11, 12]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v9-pre-v11-")
+            .starts_with("catalog-v9-pre-v12-")
     );
     assert_eq!(cat.s3_details(&d.id).unwrap().unwrap().bucket, "balde");
     assert!(cat.snapshot(S1).unwrap().is_some());
@@ -1967,14 +1971,104 @@ fn v10_catalog_migrates_to_v11_without_alerts() {
     cat.put_snapshots(&[committed_at(S1, T0)]).unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![11]);
+    assert_eq!(rep.migrations_applied, vec![11, 12]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v10-pre-v11-")
+            .starts_with("catalog-v10-pre-v12-")
     );
     assert!(cat.snapshot(S1).unwrap().is_some());
     assert!(cat.security_alerts(None, false).unwrap().is_empty());
     assert!(!cat.freeze_state(REPO).unwrap().is_frozen());
     assert!(cat.verify().unwrap().is_ok());
+}
+
+// ------------------------------------------------- destino imutável (0012)
+
+#[test]
+fn v11_catalog_migrates_to_v12_and_s3_destinations_become_lockable() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..11]).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    let d = cat
+        .add_s3_destination(
+            &NewDestination {
+                repository_id: REPO,
+                kind: "s3",
+                location: "https://s3.exemplo/balde/copia",
+                medium: "network",
+            },
+            &S3Details {
+                endpoint: "https://s3.exemplo".into(),
+                bucket: "balde".into(),
+                prefix: "copia".into(),
+                region: "us-east-1".into(),
+                addressing: "path".into(),
+                access_key_id: "AKIAEXEMPLO".into(),
+            },
+        )
+        .unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![12]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v11-pre-v12-")
+    );
+    // Destino comum continua comum.
+    assert_eq!(cat.destination_lock(&d.id).unwrap(), None);
+    let mut lock = panda_catalog_lock("COMPLIANCE", 30, true);
+    cat.set_destination_lock(&d.id, &lock).unwrap();
+    assert_eq!(cat.destination_lock(&d.id).unwrap().as_ref(), Some(&lock));
+    lock.min_days = 90;
+    lock.credential_can_delete = false;
+    cat.set_destination_lock(&d.id, &lock).unwrap();
+    assert_eq!(cat.destination_lock(&d.id).unwrap().as_ref(), Some(&lock));
+    cat.set_lock_renewed_until(&d.id, "2027-01-07T13:00:00Z")
+        .unwrap();
+    lock.renewed_until = Some("2027-01-07T13:00:00Z".into());
+    assert_eq!(cat.destination_lock(&d.id).unwrap(), Some(lock));
+    // O esquema recusa valores fora do lugar.
+    for bad in [
+        panda_catalog_lock("OUTRO", 30, true),
+        panda_catalog_lock("COMPLIANCE", 0, true),
+    ] {
+        assert!(cat.set_destination_lock(&d.id, &bad).is_err());
+    }
+    // Sem destino, sem trava (cascata).
+    assert!(cat.remove_destination(&d.id).unwrap());
+    assert_eq!(cat.destination_lock(&d.id).unwrap(), None);
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+fn panda_catalog_lock(mode: &str, days: u32, can_delete: bool) -> DestinationLock {
+    DestinationLock {
+        min_days: days,
+        mode: mode.into(),
+        credential_can_delete: can_delete,
+        proven_at: "2026-12-07T13:00:00Z".into(),
+        renewed_until: None,
+    }
+}
+
+#[test]
+fn audit_events_of_one_kind_come_oldest_first() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.record_audit("destination.keys_sent", true, Some("a: 1"))
+        .unwrap();
+    cat.record_audit("destination.verified", true, Some("b"))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    cat.record_audit("destination.keys_sent", true, Some("c: 2"))
+        .unwrap();
+    let got: Vec<Option<String>> = cat
+        .audit_events_of_kind("destination.keys_sent")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.detail)
+        .collect();
+    assert_eq!(got, [Some("a: 1".into()), Some("c: 2".into())]);
+    assert!(cat.audit_events_of_kind("nada").unwrap().is_empty());
 }

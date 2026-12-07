@@ -311,6 +311,11 @@ pub struct RestoreArgs {
     /// restaura dela.
     #[arg(long, value_name = "PASTA", requires = "copia")]
     baixar_em: Option<PathBuf>,
+    /// Cópia num bucket S3 com versões: restaura da cópia como ela era
+    /// nesta data ("AAAA-MM-DD HH:MM", hora local, ou a data sugerida por
+    /// `destino historico`), por ex. antes de um ataque.
+    #[arg(long, value_name = "DATA", requires = "copia")]
+    em: Option<String>,
 }
 
 fn eng_err(e: EngineError) -> (&'static str, String) {
@@ -1141,7 +1146,12 @@ fn restore_source(
     } else {
         crate::secrets::credentials_for(Path::new(&d.location))?
     };
-    let access = crate::secrets::destination_access(&d)?;
+    let mut access = crate::secrets::destination_access(&d)?;
+    access.as_of = args
+        .em
+        .as_deref()
+        .map(crate::dest_cmds::parse_as_of)
+        .transpose()?;
     let (repo, downloaded) = panda_engine::destination::open_copy_with(
         cat,
         &d.id,

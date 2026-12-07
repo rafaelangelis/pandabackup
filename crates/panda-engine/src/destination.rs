@@ -25,7 +25,7 @@
 
 use crate::{EngineError, refuse_downgrade};
 use panda_catalog::{
-    Catalog, DestinationRecord, NewDestination, S3Details, SendResult, SftpDetails,
+    Catalog, DestinationLock, DestinationRecord, NewDestination, S3Details, SendResult, SftpDetails,
 };
 use panda_fs_windows::medium::Medium;
 use panda_repository::inventory::{self, FileClass, Inventory, RepoFile};
@@ -60,14 +60,30 @@ pub fn is_remote(kind: &str) -> bool {
 #[derive(Clone, Default)]
 pub struct DestAccess {
     pub secret: Option<Zeroizing<String>>,
+    /// Ler a cópia como ela era nesta data (Fase 11b; só destino S3 com
+    /// versões): para baixar, restaurar ou conferir o estado de antes de
+    /// um ataque. Só leitura.
+    pub as_of: Option<time::OffsetDateTime>,
 }
 
 impl std::fmt::Debug for DestAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DestAccess")
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("as_of", &self.as_of)
             .finish()
     }
+}
+
+/// Data em RFC 3339 (UTC).
+fn rfc3339(t: time::OffsetDateTime) -> String {
+    t.to_offset(time::UtcOffset::UTC)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+fn parse_rfc3339(s: &str) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
 }
 
 /// Destino aberto.
@@ -247,6 +263,12 @@ fn open_dest(
     d: &DestinationRecord,
     access: &DestAccess,
 ) -> Result<Dest, EngineError> {
+    if access.as_of.is_some() && d.kind != KIND_S3 {
+        return Err(dest_err(
+            "destination.as_of_unsupported",
+            "ler a cópia como era numa data só existe em destino S3 (com versões)",
+        ));
+    }
     match d.kind.as_str() {
         KIND_FOLDER => Ok(Dest::Folder(FolderProvider::new(&d.location, TEMP_DIR)?)),
         KIND_SFTP => {
@@ -273,9 +295,17 @@ fn open_dest(
                 access_key: s.access_key_id.clone(),
                 secret,
             };
-            Ok(Dest::S3(Box::new(S3Provider::connect(
-                target, auth, TEMP_DIR,
-            )?)))
+            let mut p = S3Provider::connect(target, auth, TEMP_DIR)?;
+            if let Some(l) = catalog.destination_lock(&d.id)? {
+                p = p.require_lock(l.min_days);
+                if l.mode == "COMPLIANCE" {
+                    p = p.require_compliance();
+                }
+            }
+            if let Some(t) = access.as_of {
+                p.view_as_of(t)?;
+            }
+            Ok(Dest::S3(Box::new(p)))
         }
         other => Err(dest_err(
             "destination.kind_unsupported",
@@ -637,6 +667,29 @@ pub fn add_s3_destination(
     target: &S3Target,
     auth: &S3Auth,
 ) -> Result<DestinationRecord, EngineError> {
+    add_s3_destination_with(catalog, repo_path, target, auth, None)
+}
+
+/// Como [`add_s3_destination`]. `immutable_days`: destino imutável (Fase
+/// 11b): o bucket precisa ter versionamento e Object Lock com retenção
+/// padrão de pelo menos esses dias, provados de verdade (objeto de prova
+/// bloqueado, versão que não se apaga, trava que se estende), e a pasta da
+/// cópia precisa estar vazia (o que já estivesse lá não está provado).
+pub fn add_s3_destination_with(
+    catalog: &Catalog,
+    repo_path: &Path,
+    target: &S3Target,
+    auth: &S3Auth,
+    immutable_days: Option<u32>,
+) -> Result<DestinationRecord, EngineError> {
+    if let Some(days) = immutable_days
+        && !(1..=36500).contains(&days)
+    {
+        return Err(dest_err(
+            "destination.lock_days_invalid",
+            "o prazo mínimo da trava vai de 1 a 36500 dias",
+        ));
+    }
     let header = registered_repository(catalog, repo_path)?;
     refuse_unencrypted_on_network(&header, Medium::Network)?;
     let p = S3Provider::connect(target.clone(), auth.clone(), TEMP_DIR)?;
@@ -667,6 +720,18 @@ pub fn add_s3_destination(
     // a prova das condições falhar (diagnóstico errado).
     let _lock = p.lock(&key(LOCK_FILE)?)?;
     p.check_capabilities()?;
+    let proof = match immutable_days {
+        Some(days) => {
+            if p.head(&key(HEADER_FILE)?)?.is_some() {
+                return Err(dest_err(
+                    "destination.lock_needs_empty",
+                    "destino imutável precisa de uma pasta vazia do bucket (o que já foi enviado antes não tem a trava provada); escolha outra pasta",
+                ));
+            }
+            Some((days, p.prove_lock(days)?))
+        }
+        None => None,
+    };
     // A mesma pasta já cadastrada por outro nome do servidor (marca deixada
     // no cadastro dela).
     for e in p.list(&key(TEMP_DIR)?)? {
@@ -728,11 +793,31 @@ pub fn add_s3_destination(
         catalog.remove_destination(&d.id)?;
         return Err(e.into());
     }
-    catalog.record_audit(
-        "destination.added",
-        true,
-        Some(&format!("{} (s3, {})", d.id, target.location())),
-    )?;
+    let mut audit = format!("{} (s3, {})", d.id, target.location());
+    if let Some((days, proof)) = proof {
+        let lock = DestinationLock {
+            min_days: days,
+            mode: proof.mode.clone(),
+            credential_can_delete: proof.credential_can_delete,
+            // Relógio do servidor (o das versões), não o deste computador.
+            proven_at: rfc3339(proof.written_at),
+            renewed_until: None,
+        };
+        if let Err(e) = catalog.set_destination_lock(&d.id, &lock) {
+            catalog.remove_destination(&d.id)?;
+            return Err(e.into());
+        }
+        audit.push_str(&format!(
+            ", imutável: {} mínimo {days} dia(s){}",
+            proof.mode,
+            if proof.credential_can_delete {
+                ", credencial pode criar marca de exclusão"
+            } else {
+                ""
+            }
+        ));
+    }
+    catalog.record_audit("destination.added", true, Some(&audit))?;
     Ok(d)
 }
 
@@ -872,6 +957,11 @@ pub struct SendReport {
     pub temps_cleaned: u32,
     /// Itens no repositório local que não são dele (não enviados).
     pub foreign_local: Vec<String>,
+    /// Destino imutável: versões cuja trava foi estendida neste envio.
+    pub locks_extended: u64,
+    /// Destino imutável: até quando, no mínimo, todos os arquivos da cópia
+    /// estão travados.
+    pub lock_until: Option<String>,
     pub problems: Vec<SendProblem>,
 }
 
@@ -921,9 +1011,26 @@ pub fn send_with(
         snapshots_removed_here: Vec::new(),
         temps_cleaned: 0,
         foreign_local: Vec::new(),
+        locks_extended: 0,
+        lock_until: None,
         problems: Vec::new(),
     };
     let outcome = run_send(catalog, destination_id, opts, &mut report);
+    if let Err(e) = &outcome
+        && matches!(
+            e.code(),
+            "destination.not_immutable" | "destination.lock_not_renewed"
+        )
+    {
+        // Algum arquivo da cópia pode estar sem trava (ou com trava curta):
+        // a data garantida fica desconhecida e o próximo envio estende tudo.
+        if let Err(x) = forget_lock_date(catalog, destination_id) {
+            tracing::warn!(
+                codigo = x.code(),
+                "a data garantida da trava não pôde ser apagada"
+            );
+        }
+    }
     let (result, code, detail) = match &outcome {
         Ok(()) if report.problems.is_empty() => (SendResult::Ok, None, None),
         Ok(()) => {
@@ -993,6 +1100,12 @@ fn run_send(
 ) -> Result<(), EngineError> {
     let (d, repo_path) = load(catalog, destination_id)?;
     report.location.clone_from(&d.location);
+    if opts.access.as_of.is_some() {
+        return Err(dest_err(
+            "destination.as_of_read_only",
+            "a cópia vista numa data é só leitura; nada foi enviado",
+        ));
+    }
     let dest = open_dest(catalog, &d, &opts.access)?;
     let p = dest.p();
     #[cfg(feature = "fault-injection")]
@@ -1028,6 +1141,25 @@ fn run_send(
                 "destination.not_empty",
                 "a pasta do destino não está vazia e não é uma cópia deste repositório; nada foi enviado",
             ));
+        }
+    }
+    // Destino imutável: os arquivos deste envio vêm com a trava padrão
+    // (≥ agora + N − folga). A data garantida desce ANTES de qualquer
+    // gravação: um envio que cai no meio não deixa o catálogo prometendo
+    // mais trava do que esses arquivos têm.
+    let lock_before = match &dest {
+        Dest::S3(_) => catalog.destination_lock(&d.id)?,
+        _ => None,
+    };
+    if let Some(l) = &lock_before {
+        let floor = time::OffsetDateTime::now_utc() + time::Duration::days(i64::from(l.min_days))
+            - time::Duration::hours(1);
+        if l.renewed_until
+            .as_deref()
+            .and_then(parse_rfc3339)
+            .is_some_and(|t| t > floor)
+        {
+            catalog.set_lock_renewed_until(&d.id, &rfc3339(floor))?;
         }
     }
     report.temps_cleaned = p.clean_temp()?;
@@ -1087,12 +1219,26 @@ fn run_send(
         p.ensure_dir(&key(dir)?)?;
     }
     // 2. Chaves.
+    let keys_before = report.keys_replaced;
     for f in &inv.keys {
         if f.class.is_mutable() {
             send_mutable(p, &header, f, report)?;
         } else {
             send_file(p, &header, f, &remote, report)?;
         }
+    }
+    if report.keys_replaced > keys_before {
+        // Na hora: a linha do tempo da cópia separa as trocas de chave
+        // feitas aqui das feitas por outro programa.
+        catalog.record_audit(
+            KEYS_SENT,
+            true,
+            Some(&format!(
+                "{}: {} fatia(s) de chave substituída(s) na cópia",
+                d.id,
+                report.keys_replaced - keys_before
+            )),
+        )?;
     }
     // 3. Objetos e manifests.
     for f in inv.objects.iter().chain(&inv.manifests) {
@@ -1107,8 +1253,254 @@ fn run_send(
             report.commits_sent += report.files_sent - before;
         }
     }
+    // Destino imutável: a trava de tudo o que está na cópia (inclusive os
+    // blocos antigos, usados pelos snapshots novos) não pode vencer. A data
+    // de antes do envio + a menor trava relida neste envio = a real.
+    if let (Dest::S3(s3), Some(lock)) = (&dest, lock_before) {
+        keep_lock(catalog, &d.id, s3, &lock, report).map_err(|e| {
+            dest_err(
+                "destination.lock_not_renewed",
+                format!(
+                    "os arquivos foram enviados, mas a trava da cópia NÃO pôde ser estendida ({e}); sem extensão, os blocos antigos perdem a proteção no prazo. Confira a permissão s3:PutObjectRetention e envie de novo"
+                ),
+            )
+        })?;
+    }
     let removed = removed_here(catalog, &d.repository_id)?;
     finish_counts(p, &inv, &removed, report)
+}
+
+/// Mantém a trava da cópia de um destino imutável: se a menor data de
+/// retenção garantida (gravada no catálogo e vista nos objetos deste envio)
+/// ficou a menos de metade do prazo mínimo, estende a trava de todas as
+/// versões até agora + 1,5 × o prazo. Assim, enquanto houver envios, nada
+/// na cópia fica com menos de metade do prazo de proteção.
+fn keep_lock(
+    catalog: &Catalog,
+    id: &str,
+    s3: &S3Provider,
+    lock: &DestinationLock,
+    report: &mut SendReport,
+) -> Result<(), EngineError> {
+    let now = time::OffsetDateTime::now_utc();
+    let days = i64::from(lock.min_days);
+    let half = time::Duration::hours(days * 12);
+    let stored = lock.renewed_until.as_deref().and_then(parse_rfc3339);
+    let floor = match (stored, s3.lock_floor()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, _) => None,
+    };
+    if let Some(f) = floor
+        && f >= now + half
+    {
+        // Sempre: o envio rebaixou a data antes de gravar.
+        catalog.set_lock_renewed_until(id, &rfc3339(f))?;
+        report.lock_until = Some(rfc3339(f));
+        return Ok(());
+    }
+    let target = now + time::Duration::days(days) + half;
+    let mut extended = 0;
+    let mut failed: Vec<(String, StorageError)> = Vec::new();
+    for v in s3.list_versions()? {
+        if v.delete_marker || !is_copy_file(&v.name) {
+            continue;
+        }
+        match s3.ensure_retention(&v.name, &v.version_id, &lock.mode, target) {
+            Ok(true) => extended += 1,
+            Ok(false) => {}
+            // Servidor fora do ar: nada mais adianta agora.
+            Err(e @ (StorageError::Unavailable(_) | StorageError::Busy)) => return Err(e.into()),
+            Err(e) => failed.push((v.name, e)),
+        }
+    }
+    report.locks_extended = extended;
+    if let Some((name, e)) = failed.first() {
+        catalog.record_audit(
+            "destination.lock_extended",
+            false,
+            Some(&format!(
+                "{id}: {extended} versão(ões) estendida(s), {} falharam (primeira: {name}: {e})",
+                failed.len()
+            )),
+        )?;
+        return Err(dest_err(
+            "destination.lock_not_renewed",
+            format!(
+                "{} versão(ões) da cópia não tiveram a trava estendida (primeira: {name}: {e})",
+                failed.len()
+            ),
+        ));
+    }
+    catalog.set_lock_renewed_until(id, &rfc3339(target))?;
+    report.lock_until = Some(rfc3339(target));
+    catalog.record_audit(
+        "destination.lock_extended",
+        true,
+        Some(&format!(
+            "{id}: trava de {extended} versão(ões) estendida até {}",
+            rfc3339(target)
+        )),
+    )?;
+    Ok(())
+}
+
+/// Auditoria: fatias de chave enviadas a um destino (ver [`copy_history`]).
+const KEYS_SENT: &str = "destination.keys_sent";
+
+/// Arquivo de que a restauração depende (cabeçalho, chaves, dados).
+fn is_copy_file(name: &str) -> bool {
+    name == HEADER_FILE
+        || ["keys/", "objects/", "manifests/", "commits/", "journal/"]
+            .iter()
+            .any(|d| name.starts_with(d))
+}
+
+/// Um minuto da linha do tempo da cópia remota.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryMinute {
+    /// `AAAA-MM-DDTHH:MMZ` (UTC).
+    pub minute: String,
+    /// Arquivos que apareceram (primeira versão).
+    pub created: u64,
+    /// Arquivos gravados por cima (versão nova de um que já existia).
+    pub replaced: u64,
+    /// Arquivos "apagados" (marca de exclusão; as versões continuam).
+    pub deleted: u64,
+    /// Fatias de chave substituídas (troca de senha: esperado).
+    pub keys_changed: u64,
+}
+
+/// Linha do tempo de uma cópia S3 versionada (Fase 11b).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyHistory {
+    pub destination_id: String,
+    pub location: String,
+    /// Versões e marcas listadas.
+    pub versions: u64,
+    pub minutes: Vec<HistoryMinute>,
+    /// Primeira vez que um arquivo da cópia foi gravado por cima ou
+    /// apagado (o app só cria arquivos novos; só as chaves mudam).
+    pub first_change: Option<String>,
+    /// Data para `--em`: um segundo antes da primeira alteração.
+    pub suggested_as_of: Option<String>,
+}
+
+/// Linha do tempo da cópia remota: o que apareceu, foi gravado por cima ou
+/// "apagado", minuto a minuto, pelas versões guardadas no bucket. O app só
+/// cria arquivos novos (e troca fatias de chave): gravação por cima e
+/// exclusão vêm de fora, e a data sugerida lê a cópia de antes delas.
+pub fn copy_history(
+    catalog: &Catalog,
+    destination_id: &str,
+    access: &DestAccess,
+) -> Result<CopyHistory, EngineError> {
+    let (d, _) = load(catalog, destination_id)?;
+    let dest = open_dest(
+        catalog,
+        &d,
+        &DestAccess {
+            as_of: None,
+            ..access.clone()
+        },
+    )?;
+    let Dest::S3(s3) = &dest else {
+        return Err(dest_err(
+            "destination.history_unsupported",
+            "a linha do tempo da cópia só existe em destino S3 (com versões)",
+        ));
+    };
+    s3.check()?;
+    let versions = s3.list_versions()?;
+    // Versões de antes da prova do cadastro (pasta reaproveitada; mesma
+    // régua: o relógio do servidor) não são da cópia.
+    let since = catalog
+        .destination_lock(&d.id)?
+        .and_then(|l| parse_rfc3339(&l.proven_at));
+    // Trocas de chave feitas por este computador (auditoria gravada logo
+    // depois de enviá-las). Sem o catálogo, toda troca parece de fora.
+    let prefix = format!("{}:", d.id);
+    let ours: Vec<time::OffsetDateTime> = catalog
+        .audit_events_of_kind(KEYS_SENT)?
+        .into_iter()
+        .filter(|e| e.detail.as_deref().is_some_and(|x| x.starts_with(&prefix)))
+        .filter_map(|e| parse_rfc3339(&e.occurred_at))
+        .collect();
+    let by_us = |t: time::OffsetDateTime| {
+        ours.iter()
+            .any(|a| *a >= t - time::Duration::minutes(15) && *a <= t + time::Duration::minutes(30))
+    };
+    let mut by_name: HashMap<&str, Vec<&panda_storage::VersionEntry>> = HashMap::new();
+    for v in &versions {
+        if v.name.starts_with("tmp/") || v.name == LOCK_FILE {
+            continue;
+        }
+        if since.is_some_and(|s| v.last_modified < s) {
+            continue;
+        }
+        by_name.entry(v.name.as_str()).or_default().push(v);
+    }
+    let mut minutes: std::collections::BTreeMap<String, HistoryMinute> =
+        std::collections::BTreeMap::new();
+    let mut first_change: Option<time::OffsetDateTime> = None;
+    for (name, mut vs) in by_name {
+        // Mais antiga primeiro; na mesma data, a atual por último.
+        vs.sort_by_key(|v| (v.last_modified, v.is_latest));
+        for (i, v) in vs.iter().enumerate() {
+            let t = v.last_modified.to_offset(time::UtcOffset::UTC);
+            let minute = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}Z",
+                t.year(),
+                u8::from(t.month()),
+                t.day(),
+                t.hour(),
+                t.minute()
+            );
+            let m = minutes
+                .entry(minute.clone())
+                .or_insert_with(|| HistoryMinute {
+                    minute,
+                    created: 0,
+                    replaced: 0,
+                    deleted: 0,
+                    keys_changed: 0,
+                });
+            let change = if v.delete_marker {
+                m.deleted += 1;
+                true
+            } else if i == 0 || vs[i - 1].delete_marker {
+                m.created += 1;
+                false
+            } else if name.starts_with("keys/") && by_us(v.last_modified) {
+                m.keys_changed += 1;
+                false
+            } else {
+                m.replaced += 1;
+                true
+            };
+            if change {
+                first_change = Some(first_change.map_or(t, |f| f.min(t)));
+            }
+        }
+    }
+    Ok(CopyHistory {
+        destination_id: d.id.clone(),
+        location: d.location.clone(),
+        versions: versions.len() as u64,
+        minutes: minutes.into_values().collect(),
+        first_change: first_change.map(rfc3339),
+        suggested_as_of: first_change.map(|t| rfc3339(t - time::Duration::seconds(1))),
+    })
+}
+
+fn forget_lock_date(catalog: &Catalog, id: &str) -> Result<(), EngineError> {
+    if let Some(mut l) = catalog.destination_lock(id)? {
+        l.renewed_until = None;
+        catalog.set_destination_lock(id, &l)?;
+    }
+    Ok(())
 }
 
 /// Snapshots que a retenção já removeu deste repositório.
@@ -1201,6 +1593,9 @@ fn is_fatal(e: &StorageError) -> bool {
             | StorageError::RootMissing
             | StorageError::Io { .. }
             | StorageError::ReparsePoint(_)
+            // Destino imutável que voltou um arquivo sem trava: o bucket
+            // mudou; nada mais é enviado.
+            | StorageError::NotLocked(_)
     )
 }
 
@@ -1430,6 +1825,8 @@ pub fn verify_copy_with(
             snapshots_removed_here: Vec::new(),
             temps_cleaned: 0,
             foreign_local: Vec::new(),
+            locks_extended: 0,
+            lock_until: None,
             problems: Vec::new(),
         };
         finish_counts(
@@ -1476,12 +1873,16 @@ pub fn verify_copy_with(
         "destination.verified",
         ok,
         Some(&format!(
-            "{}: {} faltando, {} com tamanho diferente, {} corrompidos, completa={}",
+            "{}: {} faltando, {} com tamanho diferente, {} corrompidos, completa={}{}",
             d.id,
             check.not_yet_sent.len(),
             check.size_mismatch.len(),
             check.corrupt.len(),
-            full.is_some()
+            full.is_some(),
+            access
+                .as_of
+                .map(|t| format!(", cópia como era em {}", rfc3339(t)))
+                .unwrap_or_default()
         )),
     )?;
     Ok(check)

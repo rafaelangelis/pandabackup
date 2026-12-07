@@ -27,6 +27,17 @@
 //! - **Credencial**: chave de acesso e segredo (SigV4). O segredo chega
 //!   aqui carregado e nunca entra em mensagens nem em logs.
 //! - **Reserva**: objeto com prazo renovado (ver [`S3Provider`] `lock`).
+//!
+//! **Imutável** (Fase 11b, ADR-024): bucket com versionamento e Object Lock
+//! com retenção padrão, configurado pelo dono do bucket (o app nunca mexe
+//! na configuração do bucket). Com [`S3Provider::require_lock`], cada
+//! objeto gravado é relido e precisa voltar com o modo de bloqueio e a data
+//! de retenção (`x-amz-object-lock-*`) de pelo menos N dias; senão o envio
+//! para ([`StorageError::NotLocked`]). [`S3Provider::prove_lock`] prova no
+//! cadastro que uma versão gravada não pode ser apagada. Sobrescrever ou
+//! "apagar" com a credencial do app só cria versão nova ou marca de
+//! exclusão: [`S3Provider::list_versions`] e [`S3Provider::view_as_of`]
+//! leem a cópia como ela era numa data.
 
 mod sigv4;
 mod xml;
@@ -279,6 +290,10 @@ struct Resp {
     date: Option<String>,
     last_modified: Option<String>,
     content_length: Option<u64>,
+    /// `x-amz-object-lock-mode` / `-retain-until-date` (Object Lock).
+    lock_mode: Option<String>,
+    retain_until: Option<String>,
+    version_id: Option<String>,
     body: Vec<u8>,
 }
 
@@ -521,6 +536,9 @@ impl Http {
         let date = get("date");
         let last_modified = get("last-modified");
         let content_length = get("content-length").and_then(|v| v.parse().ok());
+        let lock_mode = get("x-amz-object-lock-mode");
+        let retain_until = get("x-amz-object-lock-retain-until-date");
+        let version_id = get("x-amz-version-id");
         let status = resp.status().as_u16();
         let limit = if (200..300).contains(&status) {
             req.limit
@@ -534,6 +552,9 @@ impl Http {
                 date,
                 last_modified,
                 content_length,
+                lock_mode,
+                retain_until,
+                version_id,
                 body: Vec::new(),
             });
         }
@@ -550,6 +571,9 @@ impl Http {
                         date,
                         last_modified,
                         content_length,
+                        lock_mode,
+                        retain_until,
+                        version_id,
                         body: Vec::new(),
                     });
                 }
@@ -562,6 +586,9 @@ impl Http {
             date,
             last_modified,
             content_length,
+            lock_mode,
+            retain_until,
+            version_id,
             body,
         })
     }
@@ -581,6 +608,10 @@ impl Http {
         req.body = data;
         req.headers
             .push(("x-amz-checksum-sha256", sigv4::base64(&sigv4::sha256(data))));
+        // Bucket com Object Lock (AWS): PUT precisa declarar a soma de
+        // conferência usada.
+        req.headers
+            .push(("x-amz-sdk-checksum-algorithm", "SHA256".into()));
         // Repetir um PUT condicional depois de um erro do servidor pode dar
         // 412 de algo que deu certo: só sem condição de versão.
         req.retry = !matches!(cond, Some(("if-match", _)));
@@ -599,6 +630,107 @@ impl Http {
     fn head(&self, op: &'static str, object: &str) -> Result<Resp, StorageError> {
         self.call(op, &Req::new("HEAD", object))
     }
+
+    /// Lê uma versão (`version`) de `object`, ou HEAD se `head`.
+    fn get_version(
+        &self,
+        op: &'static str,
+        object: &str,
+        version: &str,
+        limit: u64,
+        head: bool,
+    ) -> Result<Resp, StorageError> {
+        let mut req = Req::new(if head { "HEAD" } else { "GET" }, object);
+        req.limit = limit;
+        req.query.push(("versionId", version.to_owned()));
+        self.call(op, &req)
+    }
+}
+
+/// Uma versão de um arquivo da cópia (listagem de versões do S3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionEntry {
+    /// Nome relativo à pasta da cópia (`objects/ab/…`, `commits/…`).
+    pub name: String,
+    pub version_id: String,
+    pub last_modified: time::OffsetDateTime,
+    pub size: u64,
+    /// Marca de exclusão ("apagado" num bucket versionado: as versões
+    /// anteriores continuam lá).
+    pub delete_marker: bool,
+    pub is_latest: bool,
+}
+
+/// O que a prova de bloqueio viu (cadastro de destino imutável).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockProof {
+    /// `COMPLIANCE` (ninguém apaga antes do prazo) ou `GOVERNANCE` (quem
+    /// tiver a permissão especial de contornar pode apagar).
+    pub mode: String,
+    /// Até quando a versão de prova ficou bloqueada.
+    pub retain_until: time::OffsetDateTime,
+    /// A credencial do app conseguiu criar uma marca de exclusão (as versões
+    /// continuam, mas o arquivo "some" da vista atual).
+    pub credential_can_delete: bool,
+    /// Quando a versão de prova foi gravada, pelo relógio do servidor (o
+    /// mesmo das datas das versões): o que for mais antigo não é da cópia.
+    pub written_at: time::OffsetDateTime,
+}
+
+/// Formato da data de retenção enviada ao servidor (segundos, UTC).
+fn retention_date(t: time::OffsetDateTime) -> String {
+    let t = t.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+/// Vista da cópia numa data: nome → (versão, tamanho).
+#[derive(Debug)]
+struct AsOf {
+    files: std::collections::HashMap<String, (String, u64)>,
+}
+
+/// Tolerância entre os relógios ao conferir a data de retenção.
+const LOCK_CLOCK_SLACK: time::Duration = time::Duration::hours(1);
+
+fn parse_rfc3339(s: &str) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(s.trim(), &time::format_description::well_known::Rfc3339).ok()
+}
+
+/// Confere o bloqueio informado numa resposta: modo conhecido e retenção
+/// até pelo menos `min_days` dias depois de agora.
+fn check_lock(
+    r: &Resp,
+    what: &str,
+    min_days: u32,
+) -> Result<(String, time::OffsetDateTime), StorageError> {
+    let mode = r.lock_mode.as_deref().map(str::to_ascii_uppercase);
+    let until = r.retain_until.as_deref().and_then(parse_rfc3339);
+    let (Some(mode), Some(until)) = (mode, until) else {
+        return Err(StorageError::NotLocked(format!(
+            "{what} foi gravado sem bloqueio (Object Lock); o bucket precisa de versionamento e retenção padrão, e a credencial precisa poder ler a retenção"
+        )));
+    };
+    if mode != "COMPLIANCE" && mode != "GOVERNANCE" {
+        return Err(StorageError::NotLocked(format!(
+            "{what}: modo de bloqueio desconhecido ({mode})"
+        )));
+    }
+    let need = time::OffsetDateTime::now_utc() + time::Duration::days(i64::from(min_days))
+        - LOCK_CLOCK_SLACK;
+    if until < need {
+        return Err(StorageError::NotLocked(format!(
+            "{what} ficou bloqueado só até {until}; o mínimo pedido é {min_days} dia(s)"
+        )));
+    }
+    Ok((mode, until))
 }
 
 /// Estado da reserva atual.
@@ -628,6 +760,16 @@ pub struct S3Provider {
     temp_dir: Key,
     shared: Arc<Shared>,
     lease_times: (Duration, Duration),
+    /// Destino imutável: retenção mínima (dias) exigida de cada objeto.
+    lock_days: Option<u32>,
+    /// Destino imutável provado em COMPLIANCE: objeto em GOVERNANCE (o
+    /// dono trocou a regra) não serve.
+    lock_compliance: bool,
+    /// Vista da cópia numa data (só leitura).
+    as_of: Mutex<Option<AsOf>>,
+    /// Menor data de retenção vista nos objetos gravados ou conferidos
+    /// nesta conexão (destino imutável).
+    lock_floor: Mutex<Option<time::OffsetDateTime>>,
     #[cfg(feature = "fault-injection")]
     faults: Mutex<(Option<crate::PutFault>, u32)>,
 }
@@ -683,6 +825,10 @@ impl S3Provider {
             temp_dir: Key::new(temp_dir)?,
             shared: Arc::new(Shared::default()),
             lease_times: (LEASE_RENEW, LEASE_STALE),
+            lock_days: None,
+            lock_compliance: false,
+            as_of: Mutex::new(None),
+            lock_floor: Mutex::new(None),
             #[cfg(feature = "fault-injection")]
             faults: Mutex::new((None, 0)),
         })
@@ -696,6 +842,425 @@ impl S3Provider {
 
     pub fn target(&self) -> &S3Target {
         &self.http.target
+    }
+
+    /// Destino imutável: todo objeto gravado precisa voltar bloqueado por
+    /// pelo menos `min_days` dias (conferido na releitura).
+    pub fn require_lock(mut self, min_days: u32) -> Self {
+        self.lock_days = Some(min_days.max(1));
+        self
+    }
+
+    /// Como [`Self::require_lock`], exigindo também o modo COMPLIANCE (o
+    /// provado no cadastro): GOVERNANCE pode ser contornado.
+    pub fn require_compliance(mut self) -> Self {
+        self.lock_compliance = true;
+        self
+    }
+
+    /// Confere a trava de um objeto relido (destino imutável).
+    fn checked_lock(&self, r: &Resp, what: &str) -> Result<(), StorageError> {
+        let Some(days) = self.lock_days else {
+            return Ok(());
+        };
+        let (mode, until) = check_lock(r, what, days)?;
+        if self.lock_compliance && mode != "COMPLIANCE" {
+            return Err(StorageError::NotLocked(format!(
+                "{what} voltou bloqueado em {mode}, mas o destino foi provado em COMPLIANCE (a regra do bucket mudou?)"
+            )));
+        }
+        self.note_lock(until);
+        Ok(())
+    }
+
+    /// Prova o bloqueio de verdade, num objeto de prova novo (fica no
+    /// bucket, bloqueado): volta bloqueado por pelo menos `min_days` dias;
+    /// apagar a versão é recusado e ela continua legível. Depois tenta uma
+    /// exclusão comum (marca de exclusão) para saber se a credencial pode
+    /// apagar. Nada do repositório é tocado.
+    pub fn prove_lock(&self, min_days: u32) -> Result<LockProof, StorageError> {
+        let op = "provar bloqueio no servidor";
+        let name = format!("s3-trava-{}{TEMP_SUFFIX}", uuid::Uuid::new_v4().simple());
+        let probe = self.object(&self.temp_dir.join(&name)?);
+        let content = b"PANDA BACKUP prova de bloqueio\n";
+        let put = self
+            .http
+            .put(op, &probe, content, Some(("if-none-match", "*".into())))?;
+        if !put.ok() {
+            return Err(self.http.status_err(op, &put));
+        }
+        let back = self.http.get(op, &probe, 1024)?;
+        if !back.ok() || back.body != content {
+            return Err(StorageError::Unsupported(
+                "não devolveu o objeto de prova".into(),
+            ));
+        }
+        let (mode, retain_until) = check_lock(&back, "o objeto de prova", min_days)?;
+        let version = back
+            .version_id
+            .clone()
+            .filter(|v| !v.is_empty() && v != "null")
+            .ok_or_else(|| {
+                StorageError::NotLocked(
+                    "o servidor não informa a versão do objeto (versionamento desligado?)".into(),
+                )
+            })?;
+        let mut del = Req::new("DELETE", &probe);
+        del.query.push(("versionId", version.clone()));
+        del.retry = false;
+        let d = self.http.call(op, &del)?;
+        if d.ok() {
+            return Err(StorageError::NotLocked(
+                "o servidor APAGOU uma versão que deveria estar bloqueada".into(),
+            ));
+        }
+        // Só "acesso negado" prova a trava (um erro passageiro ou "não
+        // suportado" não prova nada).
+        if d.status != 403 {
+            return Err(self.http.status_err(op, &d));
+        }
+        // GOVERNANCE: quem tem a permissão de contornar apaga mandando o
+        // cabeçalho. Se a chave do app consegue, a trava não a segura.
+        if mode == "GOVERNANCE" {
+            let mut bypass = Req::new("DELETE", &probe);
+            bypass.query.push(("versionId", version.clone()));
+            bypass
+                .headers
+                .push(("x-amz-bypass-governance-retention", "true".into()));
+            bypass.retry = false;
+            let b = self.http.call(op, &bypass)?;
+            if b.ok() {
+                return Err(StorageError::NotLocked(
+                    "a chave de acesso do app consegue contornar a trava GOVERNANCE (permissão s3:BypassGovernanceRetention) e apagou a versão de prova; tire essa permissão da chave ou use COMPLIANCE".into(),
+                ));
+            }
+            if b.status != 403 {
+                return Err(self.http.status_err(op, &b));
+            }
+        }
+        let still = self.http.get_version(op, &probe, &version, 1024, false)?;
+        if !still.ok() || still.body != content {
+            return Err(StorageError::NotLocked(
+                "a versão bloqueada de prova não pôde ser relida depois da tentativa de apagar"
+                    .into(),
+            ));
+        }
+        // A trava precisa poder ser estendida (blocos antigos, usados pelos
+        // snapshots novos, não podem perder a proteção): estende a prova
+        // em um dia e confere.
+        let longer = retain_until + time::Duration::days(1);
+        self.extend_retention_object(&probe, &version, &mode, longer)
+            .map_err(|e| match e {
+                StorageError::Io { .. } => StorageError::NotLocked(
+                    "a credencial não pode estender a trava (permissão s3:PutObjectRetention); sem ela, os blocos enviados no início ficam desprotegidos depois do prazo".into(),
+                ),
+                other => other,
+            })?;
+        let after = self.http.get_version(op, &probe, &version, 1024, true)?;
+        let extended = after
+            .retain_until
+            .as_deref()
+            .and_then(parse_rfc3339)
+            .is_some_and(|t| t >= longer - time::Duration::seconds(1));
+        if !after.ok() || !extended {
+            return Err(StorageError::NotLocked(
+                "o servidor aceitou estender a trava mas a data não mudou".into(),
+            ));
+        }
+        let mut mark = Req::new("DELETE", &probe);
+        mark.retry = false;
+        let m = self.http.call(op, &mark)?;
+        let credential_can_delete = m.ok();
+        if !credential_can_delete && m.status != 403 {
+            return Err(self.http.status_err(op, &m));
+        }
+        let probe_name = self.temp_dir.join(&name)?;
+        let written_at = self
+            .list_versions()?
+            .into_iter()
+            .find(|v| v.name == probe_name.as_str() && v.version_id == version)
+            .map(|v| v.last_modified)
+            .ok_or_else(|| {
+                StorageError::NotLocked(
+                    "a versão de prova não aparece na lista de versões do bucket".into(),
+                )
+            })?;
+        Ok(LockProof {
+            mode,
+            retain_until: longer,
+            credential_can_delete,
+            written_at,
+        })
+    }
+
+    /// Estende a trava de uma versão até `until` (só aumenta: o servidor
+    /// recusa encurtar).
+    fn extend_retention_object(
+        &self,
+        object: &str,
+        version: &str,
+        mode: &str,
+        until: time::OffsetDateTime,
+    ) -> Result<(), StorageError> {
+        let op = "estender trava no servidor";
+        let body = format!(
+            "<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Mode>{mode}</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>",
+            retention_date(until)
+        );
+        let mut req = Req::new("PUT", object);
+        req.query = vec![
+            ("retention", String::new()),
+            ("versionId", version.to_owned()),
+        ];
+        req.body = body.as_bytes();
+        req.headers.push((
+            "x-amz-checksum-sha256",
+            sigv4::base64(&sigv4::sha256(body.as_bytes())),
+        ));
+        req.headers
+            .push(("x-amz-sdk-checksum-algorithm", "SHA256".into()));
+        let r = self.http.call(op, &req)?;
+        if !r.ok() {
+            return Err(self.http.status_err(op, &r));
+        }
+        Ok(())
+    }
+
+    /// Estende a trava de uma versão de um arquivo da cópia (`name`
+    /// relativo à pasta da cópia).
+    pub fn extend_retention(
+        &self,
+        name: &str,
+        version: &str,
+        mode: &str,
+        until: time::OffsetDateTime,
+    ) -> Result<(), StorageError> {
+        self.refuse_if_viewing()?;
+        self.lease_held()?;
+        let object = self.http.target.object(name);
+        self.extend_retention_object(&object, version, mode, until)
+    }
+
+    /// Garante a trava de uma versão até pelo menos `until`: estende; se o
+    /// servidor recusar (ex.: a trava já vai além e ele não encurta),
+    /// confere a data atual. `true` = estendida agora.
+    pub fn ensure_retention(
+        &self,
+        name: &str,
+        version: &str,
+        mode: &str,
+        until: time::OffsetDateTime,
+    ) -> Result<bool, StorageError> {
+        match self.extend_retention(name, version, mode, until) {
+            Ok(()) => Ok(true),
+            Err(e @ (StorageError::Io { .. } | StorageError::Unsupported(_))) => {
+                let object = self.http.target.object(name);
+                let h = self.http.get_version(
+                    "conferir trava no servidor",
+                    &object,
+                    version,
+                    0,
+                    true,
+                )?;
+                let current = h.retain_until.as_deref().and_then(parse_rfc3339);
+                let same_mode = h.lock_mode.as_deref().is_some_and(|m| {
+                    m.eq_ignore_ascii_case(mode) || m.eq_ignore_ascii_case("COMPLIANCE")
+                });
+                if h.ok()
+                    && same_mode
+                    && current.is_some_and(|t| t >= until - time::Duration::seconds(1))
+                {
+                    Ok(false)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Menor data de retenção vista nos objetos gravados ou conferidos
+    /// desde a conexão (destino imutável).
+    pub fn lock_floor(&self) -> Option<time::OffsetDateTime> {
+        self.lock_floor.lock().ok().and_then(|f| *f)
+    }
+
+    fn note_lock(&self, until: time::OffsetDateTime) {
+        if let Ok(mut f) = self.lock_floor.lock() {
+            *f = Some(f.map_or(until, |x| x.min(until)));
+        }
+    }
+
+    /// Todas as versões (e marcas de exclusão) dos arquivos da cópia, com
+    /// nomes relativos à pasta da cópia.
+    pub fn list_versions(&self) -> Result<Vec<VersionEntry>, StorageError> {
+        let op = "listar versões no servidor";
+        let prefix = self.http.target.dir_prefix(None);
+        let mut out = Vec::new();
+        let mut marker: Option<(String, String)> = None;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let mut req = Req::new("GET", "");
+            req.query = vec![("versions", String::new()), ("prefix", prefix.clone())];
+            if let Some((k, v)) = &marker {
+                req.query.push(("key-marker", k.clone()));
+                req.query.push(("version-id-marker", v.clone()));
+            }
+            let r = self.http.call(op, &req)?;
+            if !r.ok() {
+                return Err(self.http.status_err(op, &r));
+            }
+            let bad = || StorageError::Io {
+                op,
+                detail: "resposta da listagem de versões malformada".into(),
+            };
+            let text = std::str::from_utf8(&r.body).map_err(|_| bad())?;
+            if !text.contains("<ListVersionsResult") {
+                return Err(bad());
+            }
+            for (tag, delete_marker) in [("Version", false), ("DeleteMarker", true)] {
+                for b in xml::blocks(text, tag).ok_or_else(bad)? {
+                    let k = xml::first(b, "Key").ok_or_else(bad)?;
+                    let Some(name) = k.strip_prefix(&prefix) else {
+                        return Err(bad());
+                    };
+                    let version_id = xml::first(b, "VersionId").ok_or_else(bad)?;
+                    let last_modified = xml::first(b, "LastModified")
+                        .as_deref()
+                        .and_then(parse_rfc3339)
+                        .ok_or_else(bad)?;
+                    let size = if delete_marker {
+                        0
+                    } else {
+                        xml::first(b, "Size")
+                            .and_then(|s| s.parse().ok())
+                            .ok_or_else(bad)?
+                    };
+                    let is_latest = xml::first(b, "IsLatest").as_deref() == Some("true");
+                    if !name.is_empty() {
+                        out.push(VersionEntry {
+                            name: name.to_owned(),
+                            version_id,
+                            last_modified,
+                            size,
+                            delete_marker,
+                            is_latest,
+                        });
+                    }
+                }
+            }
+            if xml::first(text, "IsTruncated").as_deref() != Some("true") {
+                break;
+            }
+            let next = (
+                xml::first(text, "NextKeyMarker").ok_or_else(bad)?,
+                xml::first(text, "NextVersionIdMarker").unwrap_or_default(),
+            );
+            if !seen.insert(next.clone()) {
+                return Err(bad());
+            }
+            marker = Some(next);
+        }
+        Ok(out)
+    }
+
+    /// Passa a ler a cópia como ela era em `at`: de cada arquivo, a versão
+    /// mais nova gravada até `at` (marca de exclusão = não existia). Só
+    /// leitura: gravar com a vista ligada é recusado. Devolve quantos
+    /// arquivos a vista tem.
+    pub fn view_as_of(&self, at: time::OffsetDateTime) -> Result<usize, StorageError> {
+        let mut best: std::collections::HashMap<String, VersionEntry> =
+            std::collections::HashMap::new();
+        for v in self.list_versions()? {
+            if v.last_modified > at {
+                continue;
+            }
+            match best.get(&v.name) {
+                Some(b) if b.last_modified > v.last_modified => {}
+                // Mesma data: a mais nova é a que o servidor diz ser a atual
+                // (ou a que vem primeiro na listagem, mais nova primeiro).
+                Some(b) if b.last_modified == v.last_modified && !v.is_latest => {}
+                _ => {
+                    best.insert(v.name.clone(), v);
+                }
+            }
+        }
+        let files: std::collections::HashMap<String, (String, u64)> = best
+            .into_iter()
+            .filter(|(_, v)| !v.delete_marker)
+            .map(|(k, v)| (k, (v.version_id, v.size)))
+            .collect();
+        let n = files.len();
+        if let Ok(mut a) = self.as_of.lock() {
+            *a = Some(AsOf { files });
+        }
+        Ok(n)
+    }
+
+    /// Só testes: grava por cima SEM condição, como um programa com a
+    /// credencial do app faria num ataque. Devolve o status HTTP.
+    #[cfg(feature = "fault-injection")]
+    pub fn raw_put(&self, key: &Key, data: &[u8]) -> Result<u16, StorageError> {
+        Ok(self
+            .http
+            .put("ataque de teste", &self.object(key), data, None)?
+            .status)
+    }
+
+    /// Só testes: apaga `key` (marca de exclusão) ou uma versão dele, como
+    /// um ataque com a credencial do app. Devolve o status HTTP.
+    #[cfg(feature = "fault-injection")]
+    pub fn raw_delete(&self, key: &Key, version: Option<&str>) -> Result<u16, StorageError> {
+        let object = self.object(key);
+        let mut req = Req::new("DELETE", &object);
+        if let Some(v) = version {
+            req.query.push(("versionId", v.to_owned()));
+        }
+        req.retry = false;
+        Ok(self.http.call("ataque de teste", &req)?.status)
+    }
+
+    /// Vista no passado ligada? Gravar é recusado.
+    fn refuse_if_viewing(&self) -> Result<(), StorageError> {
+        if self.as_of.lock().map(|a| a.is_some()).unwrap_or(true) {
+            return Err(StorageError::Unsupported(
+                "a cópia está sendo lida como era numa data (só leitura)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Com a vista no passado ligada: (versão, tamanho) de `name`.
+    fn viewed(&self, name: &str) -> Option<Option<(String, u64)>> {
+        let a = self.as_of.lock().ok()?;
+        a.as_ref().map(|v| v.files.get(name).cloned())
+    }
+
+    /// Com a vista ligada: arquivos e subpastas diretamente em `dir`
+    /// (`None` = raiz da cópia).
+    fn viewed_list(&self, dir: Option<&str>) -> Option<(Vec<Entry>, Vec<String>)> {
+        let a = self.as_of.lock().ok()?;
+        let v = a.as_ref()?;
+        let prefix = dir.map(|d| format!("{d}/")).unwrap_or_default();
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        for (name, (_, size)) in &v.files {
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            match rest.split_once('/') {
+                None if !rest.is_empty() => files.push(Entry {
+                    name: rest.to_owned(),
+                    size: *size,
+                }),
+                Some((d, _)) if !d.is_empty() => dirs.push(d.to_owned()),
+                _ => {}
+            }
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        dirs.sort();
+        dirs.dedup();
+        Some((files, dirs))
     }
 
     fn object(&self, key: &Key) -> String {
@@ -944,7 +1509,7 @@ impl S3Provider {
         if !r.ok() {
             return Err(self.http.status_err("reler arquivo no servidor", &r));
         }
-        Ok(())
+        self.checked_lock(&r, key.as_str())
     }
 }
 
@@ -1096,6 +1661,11 @@ impl StorageProvider for S3Provider {
     }
 
     fn lock(&self, key: &Key) -> Result<StorageLock, StorageError> {
+        // Vista no passado: só leitura de versões que não mudam; nenhuma
+        // reserva é gravada (uma chave só de leitura basta para recuperar).
+        if self.as_of.lock().map(|a| a.is_some()).unwrap_or(false) {
+            return Ok(Box::new("vista no passado: sem reserva"));
+        }
         let object = self.object(key);
         let op = "reservar destino";
         let id = uuid::Uuid::new_v4().to_string();
@@ -1182,12 +1752,18 @@ impl StorageProvider for S3Provider {
     }
 
     fn list(&self, dir: &Key) -> Result<Vec<Entry>, StorageError> {
+        if let Some((files, _)) = self.viewed_list(Some(dir.as_str())) {
+            return Ok(files);
+        }
         Ok(self
             .list_prefix(&self.http.target.dir_prefix(Some(dir.as_str())))?
             .0)
     }
 
     fn list_root(&self) -> Result<(Vec<Entry>, Vec<String>), StorageError> {
+        if let Some(l) = self.viewed_list(None) {
+            return Ok(l);
+        }
         self.list_prefix(&self.http.target.dir_prefix(None))
     }
 
@@ -1196,6 +1772,9 @@ impl StorageProvider for S3Provider {
     }
 
     fn list_dirs(&self, dir: &Key) -> Result<Vec<String>, StorageError> {
+        if let Some((_, dirs)) = self.viewed_list(Some(dir.as_str())) {
+            return Ok(dirs);
+        }
         Ok(self
             .list_prefix(&self.http.target.dir_prefix(Some(dir.as_str())))?
             .1)
@@ -1203,6 +1782,9 @@ impl StorageProvider for S3Provider {
 
     fn head(&self, key: &Key) -> Result<Option<u64>, StorageError> {
         let op = "ler arquivo no servidor";
+        if let Some(v) = self.viewed(key.as_str()) {
+            return Ok(v.map(|(_, size)| size));
+        }
         let r = self.http.head(op, &self.object(key))?;
         match r.status {
             404 => Ok(None),
@@ -1218,7 +1800,14 @@ impl StorageProvider for S3Provider {
 
     fn get(&self, key: &Key, limit: u64) -> Result<Vec<u8>, StorageError> {
         let op = "ler arquivo no servidor";
-        let r = self.http.get(op, &self.object(key), limit)?;
+        let r = match self.viewed(key.as_str()) {
+            Some(None) => return Err(StorageError::NotFound(key.to_string())),
+            Some(Some((version, _))) => {
+                self.http
+                    .get_version(op, &self.object(key), &version, limit, false)?
+            }
+            None => self.http.get(op, &self.object(key), limit)?,
+        };
         match r.status {
             404 => Err(StorageError::NotFound(key.to_string())),
             413 => Err(StorageError::TooLarge(key.to_string(), limit)),
@@ -1233,6 +1822,7 @@ impl StorageProvider for S3Provider {
     }
 
     fn put_new(&self, key: &Key, data: &[u8]) -> Result<PutOutcome, StorageError> {
+        self.refuse_if_viewing()?;
         self.lease_held()?;
         let object = self.object(key);
         let op = "gravar arquivo no servidor";
@@ -1270,6 +1860,7 @@ impl StorageProvider for S3Provider {
             // Já existe: igual = envio retomado; diferente = conflito.
             let cur = self.http.get(op, &object, data.len() as u64)?;
             if cur.ok() && cur.body == data {
+                self.checked_lock(&cur, key.as_str())?;
                 return Ok(PutOutcome::AlreadyIdentical);
             }
             // Vazio: isolado por um envio anterior que reprovou a releitura
@@ -1318,6 +1909,7 @@ impl StorageProvider for S3Provider {
     }
 
     fn put_replace(&self, key: &Key, data: &[u8]) -> Result<(), StorageError> {
+        self.refuse_if_viewing()?;
         self.lease_confirmed()?;
         let object = self.object(key);
         let op = "substituir arquivo no servidor";

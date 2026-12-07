@@ -362,3 +362,172 @@ fn an_unencrypted_repository_is_refused_for_s3() {
         out(&o)
     );
 }
+
+/// Fase 11b pela CLI: destino imutável (bucket com Object Lock do script de
+/// teste), linha do tempo e leitura da cópia numa data. O ataque com a
+/// credencial do app é testado no motor (`destinations_s3.rs`).
+#[test]
+fn an_immutable_s3_destination_through_the_cli() {
+    let Some(mut srv) = server() else { return };
+    let Ok(lock_bucket) = std::env::var("PANDA_S3_LOCK_BUCKET") else {
+        assert!(std::env::var("PANDA_REQUIRE_S3_TESTS").as_deref() != Ok("1"));
+        return;
+    };
+    let base = tempfile::tempdir().unwrap();
+    let b = base.path();
+    let (repo, snap) = repo_with_snapshot(b);
+    let repo_s = repo.to_str().unwrap();
+    let secret = format!("{}\n", srv.secret);
+    let add = |loc: &str, days: &str| {
+        cli(
+            b,
+            &[
+                "--senha-stdin",
+                "--json",
+                "destino",
+                "adicionar",
+                repo_s,
+                "--s3",
+                loc,
+                "--regiao",
+                &srv.region,
+                "--chave-acesso",
+                &srv.access,
+                "--enderecamento",
+                "caminho",
+                "--imutavel-dias",
+                days,
+            ],
+            &secret,
+        )
+    };
+    // Bucket comum: recusado, nada cadastrado.
+    let o = add(&srv.fresh("comum"), "1");
+    assert_eq!(err_code(&o), "destination.not_immutable", "{}", out(&o));
+    let o = cli(b, &["--json", "destino", "listar"], "");
+    assert_eq!(json(&o), serde_json::json!([]));
+    // Prazo maior que a retenção padrão do bucket (1 dia): recusado.
+    srv.bucket = lock_bucket;
+    let o = add(&srv.fresh("longo"), "30");
+    assert_eq!(err_code(&o), "destination.not_immutable", "{}", out(&o));
+    // Certo.
+    let loc = srv.fresh("trava");
+    let o = add(&loc, "1");
+    assert!(o.status.success(), "{}", out(&o));
+    let v = json(&o);
+    assert_eq!(v["lock"]["mode"], "COMPLIANCE");
+    assert_eq!(v["lock"]["minDays"], 1);
+    let id = v["id"].as_str().unwrap().to_owned();
+
+    let before_send = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let o = cli(b, &["destino", "enviar", &id], "");
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(
+        out(&o).contains("Destino imutável: tudo na cópia travado até pelo menos"),
+        "{}",
+        out(&o)
+    );
+    assert!(out(&o).contains("estendida agora"), "{}", out(&o));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let after_send = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let o = cli(b, &["destino", "listar"], "");
+    assert!(
+        out(&o).contains("IMUTÁVEL: trava COMPLIANCE de pelo menos 1 dia(s)"),
+        "{}",
+        out(&o)
+    );
+    let o = cli(b, &["--json", "destino", "listar"], "");
+    assert!(
+        json(&o)[0]["lock"]["renewedUntil"].is_string(),
+        "{}",
+        out(&o)
+    );
+
+    // Linha do tempo: só arquivos novos.
+    let o = cli(b, &["destino", "historico", &id], "");
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(
+        out(&o).contains("Nada gravado por cima nem apagado."),
+        "{}",
+        out(&o)
+    );
+
+    // Data inválida.
+    let o = cli(
+        b,
+        &[
+            "--json",
+            "destino",
+            "baixar",
+            &id,
+            b.join("x").to_str().unwrap(),
+            "--em",
+            "ontem",
+        ],
+        "",
+    );
+    assert_eq!(err_code(&o), "cli.args", "{}", out(&o));
+    // Antes do envio a cópia não existia.
+    let o = cli(
+        b,
+        &[
+            "destino",
+            "baixar",
+            &id,
+            b.join("vazia").to_str().unwrap(),
+            "--em",
+            &before_send,
+        ],
+        "",
+    );
+    assert!(!o.status.success(), "{}", out(&o));
+    // Depois do envio: a cópia inteira, e a restauração dela.
+    let o = cli(
+        b,
+        &[
+            "destino",
+            "baixar",
+            &id,
+            b.join("baixada").to_str().unwrap(),
+            "--em",
+            &after_send,
+        ],
+        "",
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(out(&o).contains("Cópia como era em"), "{}", out(&o));
+    std::fs::rename(&repo, b.join("repo-perdido")).unwrap();
+    let to = b.join("restaurado");
+    let o = cli(
+        b,
+        &[
+            "--senha-stdin",
+            "restore",
+            repo_s,
+            &snap,
+            "--to",
+            to.to_str().unwrap(),
+            "--copia",
+            &id,
+            "--baixar-em",
+            b.join("resgate").to_str().unwrap(),
+            "--em",
+            &after_send,
+        ],
+        &format!("{PW}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(
+        std::fs::read(to.join("doc.txt")).unwrap(),
+        b"documento importante"
+    );
+    assert_eq!(
+        std::fs::read(to.join("sub").join("dados.bin")).unwrap(),
+        vec![9u8; 300_000]
+    );
+}

@@ -184,6 +184,7 @@ pub(crate) fn destination_access(d: &DestinationRecord) -> Result<DestAccess, Er
     })?;
     Ok(DestAccess {
         secret: Some(secret),
+        as_of: None,
     })
 }
 

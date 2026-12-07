@@ -2,7 +2,10 @@
 # oficial, SHA-256 fixado) só em 127.0.0.1, com uma identidade própria
 # (ler, gravar, listar; segredo aleatório) e o bucket panda-teste. Porta
 # $Port = S3 em HTTP; $Port+1 = o mesmo S3 em HTTPS com certificado
-# autoassinado (o cliente tem de recusar). Exporta as variáveis
+# autoassinado (o cliente tem de recusar). Fase 11b: uma identidade de
+# administrador (só deste script, nunca do app) cria os buckets
+# panda-trava (Object Lock COMPLIANCE, 1 dia) e panda-trava-gov
+# (GOVERNANCE, 1 dia) com bucket-trava.py. Exporta as variáveis
 # PANDA_S3_TEST_* e PANDA_S3_TLS_ENDPOINT no GITHUB_ENV (ou grava
 # env.ps1 em $Out, fora do Actions ou com -SemGithubEnv). Os processos
 # ficam rodando.
@@ -48,7 +51,19 @@ $secret = New-Hex 24
 $secretFile = Join-Path $Out 'segredo.txt'
 [IO.File]::WriteAllText($secretFile, $secret)
 $config = Join-Path $Out 'seaweed-s3.json'
-$json = '{"identities":[{"name":"panda","credentials":[{"accessKey":"' + $key + '","secretKey":"' + $secret + '"}],"actions":["Read","Write","List"]}]}'
+$adminKey = 'pandaadmin'
+$adminSecret = New-Hex 24
+$adminSecretFile = Join-Path $Out 'segredo-admin.txt'
+[IO.File]::WriteAllText($adminSecretFile, $adminSecret)
+# Fase 11b: o app estende a trava (só aumenta; encurtar é recusado pelo
+# servidor). Uma segunda identidade sem essa permissão prova a recusa.
+$noExtendKey = 'pandasemtrava'
+$noExtendSecret = New-Hex 24
+$noExtendSecretFile = Join-Path $Out 'segredo-semtrava.txt'
+[IO.File]::WriteAllText($noExtendSecretFile, $noExtendSecret)
+$json = '{"identities":[{"name":"panda","credentials":[{"accessKey":"' + $key + '","secretKey":"' + $secret + '"}],"actions":["Read","Write","List","PutObjectRetention","GetObjectRetention"]},' +
+    '{"name":"semtrava","credentials":[{"accessKey":"' + $noExtendKey + '","secretKey":"' + $noExtendSecret + '"}],"actions":["Read","Write","List"]},' +
+    '{"name":"admin","credentials":[{"accessKey":"' + $adminKey + '","secretKey":"' + $adminSecret + '"}],"actions":["Admin","Read","Write","List"]}]}'
 [IO.File]::WriteAllText($config, $json)
 
 # Certificado autoassinado (ninguém confia nele), com o openssl do Git.
@@ -68,13 +83,19 @@ $data = Join-Path $Out 'dados'
 New-Item -ItemType Directory -Force $data | Out-Null
 $filerPort = $Port + 555
 # weed mini: mestre, volume, filer e S3 num processo, só em 127.0.0.1.
+# Caminhos entre aspas: o Start-Process junta os argumentos com espaço, e
+# um caminho com espaço fazia o weed parar de ler as opções ali (todas as
+# seguintes, inclusive -ip.bind e -s3.config, eram ignoradas).
+# Volumes de 128 MB: cada bucket ocupa volumes próprios, e o número de
+# volumes sai do espaço livre do disco (com 1 GiB por volume, um disco com
+# pouco espaço ficava sem volume para gravar).
 Start-Process -FilePath $weed -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $Out 'weed-mini.log') `
     -RedirectStandardError (Join-Path $Out 'weed-mini.err') `
     -ArgumentList @(
-        'mini', "-dir=$data", '-ip=127.0.0.1', '-ip.bind=127.0.0.1', '-admin.ui=false',
+        'mini', "-dir=`"$data`"", '-ip=127.0.0.1', '-ip.bind=127.0.0.1', '-admin.ui=false', '-admin.allowInsecureBind=false', '-master.volumeSizeLimitMB=128',
         "-s3.port=$Port", "-filer.port=$filerPort",
-        "-s3.config=$config", '-s3.autoCreateBucket=false', '-bucket=panda-teste'
+        "-s3.config=`"$config`"", '-s3.autoCreateBucket=false', '-bucket=panda-teste'
     ) | Out-Null
 
 function Wait-Port([int]$p, [int]$seconds) {
@@ -94,7 +115,7 @@ Start-Process -FilePath $weed -WindowStyle Hidden `
     -RedirectStandardError (Join-Path $Out 'weed-s3-tls.err') `
     -ArgumentList @(
         's3', "-filer=127.0.0.1:$filerPort", '-ip.bind=127.0.0.1', "-port=$tlsPort",
-        "-port.grpc=$($Port + 10001)", "-cert.file=$crt", "-key.file=$tlsKey", "-config=$config"
+        "-port.grpc=$($Port + 10001)", "-cert.file=`"$crt`"", "-key.file=`"$tlsKey`"", "-config=`"$config`""
     ) | Out-Null
 Wait-Port $tlsPort 60
 
@@ -113,6 +134,27 @@ while ($true) {
     }
 }
 
+# Nenhuma porta do weed pode ficar aberta para a rede (o servidor de teste
+# não tem senha em tudo: WebDAV, administração).
+$weedPids = @(Get-CimInstance Win32_Process -Filter "Name='weed.exe'" |
+    Where-Object { $_.CommandLine -like "*$data*" -or $_.CommandLine -like "*$config*" } |
+    ForEach-Object { $_.ProcessId })
+$open = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+    Where-Object { $weedPids -contains $_.OwningProcess -and $_.LocalAddress -notin @('127.0.0.1', '::1') })
+if ($open.Count -gt 0) {
+    $weedPids | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+    throw "o servidor de teste abriu portas para a rede ($(($open | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort)" }) -join ', ')); parado"
+}
+
+# Buckets travados (Fase 11b), criados como o dono do bucket faria.
+$python = (Get-Command python -ErrorAction SilentlyContinue)
+if (-not $python) { throw 'python não encontrado (cria os buckets travados)' }
+$trava = Join-Path $PSScriptRoot 'bucket-trava.py'
+foreach ($b in @(@('panda-trava', 'COMPLIANCE'), @('panda-trava-gov', 'GOVERNANCE'))) {
+    & $python.Source $trava "http://127.0.0.1:$Port" 'us-east-1' $adminKey $adminSecretFile $b[0] $b[1] 1
+    if ($LASTEXITCODE -ne 0) { throw "bucket travado $($b[0]) não foi criado" }
+}
+
 $vars = [ordered]@{
     PANDA_S3_TEST_ENDPOINT    = "http://127.0.0.1:$Port"
     PANDA_S3_TEST_REGION      = 'us-east-1'
@@ -120,6 +162,14 @@ $vars = [ordered]@{
     PANDA_S3_TEST_ACCESS_KEY  = $key
     PANDA_S3_TEST_SECRET_FILE = $secretFile
     PANDA_S3_TLS_ENDPOINT     = "https://127.0.0.1:$tlsPort"
+    PANDA_S3_LOCK_BUCKET      = 'panda-trava'
+    PANDA_S3_LOCK_GOV_BUCKET  = 'panda-trava-gov'
+    PANDA_S3_NOEXTEND_ACCESS_KEY  = $noExtendKey
+    PANDA_S3_NOEXTEND_SECRET_FILE = $noExtendSecretFile
+    # Só testes: a chave do administrador consegue contornar GOVERNANCE (o
+    # cadastro imutável precisa recusá-la).
+    PANDA_S3_BYPASS_ACCESS_KEY    = $adminKey
+    PANDA_S3_BYPASS_SECRET_FILE   = $adminSecretFile
 }
 if ($env:GITHUB_ENV -and -not $SemGithubEnv) {
     $vars.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" } |

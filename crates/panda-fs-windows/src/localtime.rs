@@ -177,10 +177,78 @@ pub fn local_day_to_utc_text(day: &str, end_of_day: bool) -> Option<String> {
     ))
 }
 
+/// Data e hora locais "AAAA-MM-DD HH:MM" ou "AAAA-MM-DD HH:MM:SS" (com
+/// espaço ou `T`) → texto UTC no formato do catálogo, com o fuso e o
+/// horário de verão vigentes naquela data.
+pub fn local_datetime_to_utc_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (day, clock) = text.split_once([' ', 'T'])?;
+    let b = day.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let parts: Vec<&str> = clock.split(':').collect();
+    if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.len() != 2) {
+        return None;
+    }
+    let num = |s: &str| s.parse::<u16>().ok();
+    let local = SYSTEMTIME {
+        wYear: num(&day[0..4])?,
+        wMonth: num(&day[5..7])?,
+        wDayOfWeek: 0,
+        wDay: num(&day[8..10])?,
+        wHour: num(parts[0]).filter(|h| *h < 24)?,
+        wMinute: num(parts[1]).filter(|m| *m < 60)?,
+        wSecond: match parts.get(2) {
+            Some(s) => num(s).filter(|s| *s < 60)?,
+            None => 0,
+        },
+        wMilliseconds: 0,
+    };
+    filetime_of(&local)?;
+    let zone = current_zone()?;
+    let mut utc = zero_systemtime();
+    // SAFETY: ponteiros para estruturas locais válidas.
+    #[allow(unsafe_code)]
+    let ok = unsafe {
+        TzSpecificLocalTimeToSystemTimeEx(&raw const zone, &raw const local, &raw mut utc)
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000000Z",
+        utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn local_date_and_time_go_to_utc_and_back() {
+        let utc = local_datetime_to_utc_text("2026-12-07 15:50").unwrap();
+        assert!(
+            utc_text_local(&utc).starts_with("07/12/2026 15:50")
+                || utc_text_local(&utc).contains("15:50"),
+            "{utc}"
+        );
+        assert_eq!(
+            local_datetime_to_utc_text("2026-12-07T15:50:30").map(|u| u[17..19].to_owned()),
+            Some("30".into())
+        );
+        for bad in [
+            "2026-12-07",
+            "2026-02-31 10:00",
+            "2026-12-07 24:00",
+            "ontem 10:00",
+            "2026-12-07 10:0",
+        ] {
+            assert_eq!(local_datetime_to_utc_text(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn utc_text_roundtrips_through_filetime() {

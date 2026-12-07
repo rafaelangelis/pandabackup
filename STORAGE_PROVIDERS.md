@@ -48,8 +48,8 @@ credenciais em URL ou configuração exportada.
 
 ## 6. S3 e imutabilidade
 
-(Implementação atual na §11; multipart e Object Lock ficaram fora da
-Fase 9c, ADR-021.)
+(Implementação atual na §11; Object Lock na §12, Fase 11b, ADR-024;
+multipart ficou fora, ADR-021.)
 
 -   Suporte a multipart upload.
 -   ETag não deve ser tratado universalmente como checksum do conteúdo.
@@ -158,7 +158,9 @@ leitura, falta de espaço e remoção durante job.
   `x-amz-checksum-sha256` em todo PUT. ETag nunca é usado como checksum
   do conteúdo (só como versão para `If-Match`).
 - **Nunca apaga nada no servidor** (nenhum `DELETE`): reserva liberada
-  é regravada como livre; não há temporários (`clean_temp` = 0).
+  é regravada como livre; não há temporários (`clean_temp` = 0). Única
+  exceção (Fase 11b): o cadastro imutável manda dois `DELETE` no próprio
+  objeto de prova em `tmp/` (§12).
 - Concorrência: reserva por CAS (REPOSITORY_FORMAT §13.7).
 - Rede: conexão em até 15 s; cada pedido em até 60 s mais o tempo do
   corpo a 32 KiB/s (um objeto de 256 MiB tem até ~2 h); até 3 novas
@@ -187,3 +189,56 @@ leitura, falta de espaço e remoção durante job.
   1 PUT + 1 GET de releitura (o tamanho do arquivo em tráfego de saída);
   por envio, a conferência das condições (4 PUTs, 1 HEAD, 1 GET),
   listagens e 1 PUT por renovação da reserva (a cada 30 s).
+
+## 12. Implementação atual (Fase 11b: S3 imutável)
+
+- Destino imutável (ADR-024): `destino adicionar --s3 … --imutavel-dias
+  N`. O bucket tem versionamento e Object Lock com retenção padrão de
+  pelo menos N dias, configurados pelo dono (o app **nunca** muda a
+  configuração do bucket). Pasta do bucket vazia.
+- Prova no cadastro (`S3Provider::prove_lock`): objeto novo
+  `tmp/s3-trava-<uuid>.panda-tmp` precisa voltar com modo
+  (`COMPLIANCE`/`GOVERNANCE`) e data de retenção ≥ agora + N − 1 h;
+  `DELETE ?versionId` dele precisa ser recusado com 403; em GOVERNANCE,
+  o mesmo com `x-amz-bypass-governance-retention: true` também (chave
+  que contorna = recusada); trava estendida em 1 dia e conferida (sem
+  `s3:PutObjectRetention` = recusado); um `DELETE` sem versão diz se a
+  chave cria marca de exclusão (aviso); a data da versão de prova na
+  listagem de versões vira `proven_at` (relógio do servidor). Qualquer
+  falha = `destination.not_immutable`, nada cadastrado.
+- Envio: antes de gravar, a data garantida (`renewed_until`) desce para
+  agora + N − 1 h (a trava dos arquivos novos). A releitura de cada
+  objeto confere modo (COMPLIANCE exige COMPLIANCE) e data
+  (`require_lock`); objeto sem trava = `destination.not_immutable`,
+  fatal (nada publicado; data garantida apagada). Depois do envio
+  (`keep_lock`): se a menor trava garantida (a de antes do envio e a
+  menor relida nele) estiver a menos de N/2 dias, `ListObjectVersions` +
+  `PUT ?retention&versionId` em todas as versões dos arquivos da cópia
+  (cabeçalho, `keys/`, `objects/`, `manifests/`, `commits/`, `journal/`)
+  até agora + 1,5 × N; versão cuja trava já vai além (o servidor não
+  encurta) é só conferida. Falhas são contadas e o envio termina com
+  `destination.lock_not_renewed` (data garantida apagada). Fatias de
+  chave enviadas vão para a auditoria na hora (`destination.keys_sent`).
+- Leitura numa data (`DestAccess::as_of` → `view_as_of`): para cada nome,
+  a versão mais nova com `LastModified` ≤ DATA (marca de exclusão =
+  ausente); `list`, `head` e `get` leem dessa vista, gravações são
+  recusadas e nenhuma reserva é gravada (basta uma chave de leitura). `destino baixar --em`, `restore --copia --em`. Só S3
+  (`destination.as_of_unsupported`).
+- Linha do tempo (`destino historico`, `copy_history`): por minuto,
+  arquivos novos, gravados por cima, apagados e fatias de chave trocadas;
+  o app só cria arquivos novos (e troca fatias de chave, registradas na
+  auditoria), então gravação por cima, troca de chave sem registro ou
+  marca de exclusão vêm de fora: a data sugerida é um segundo antes da
+  primeira. Versões de antes da prova do cadastro não entram.
+- Testado no SeaweedFS 4.x com Object Lock real (buckets COMPLIANCE e
+  GOVERNANCE criados por `scripts/s3-teste/bucket-trava.py`, chave do app
+  com `PutObjectRetention`, chave sem ela). Comportamento verificado:
+  gravar por cima cria versão, DELETE cria marca, apagar versão é
+  recusado (até para o administrador em COMPLIANCE), encurtar a trava,
+  desligar o versionamento e mudar a regra são recusados para a chave do
+  app. AWS/R2/B2: não testados (pendente, ADR-024 decisão 7).
+- Custos (do serviço, não medidos aqui): cada versão fica guardada N
+  dias; cada envio grava ao menos 2 versões de `repo.lock` (reserva e
+  liberação) e mais 1 a cada 30 s de reserva; troca de senha deixa a
+  fatia antiga; a extensão custa 1 `PUT ?retention` por versão a cada
+  N/2 dias (mais a listagem das versões).

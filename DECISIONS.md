@@ -1224,3 +1224,160 @@ resolver antes). Repositório: sem mudança de formato.
 
 Cada decisão deve conter contexto, opções, escolha, consequências e
 testes.
+
+## ADR-024 --- Destino S3 imutável (Fase 11b, aceito)
+
+**Contexto.** Malware com os direitos do usuário pode apagar ou cifrar o
+repositório local e o catálogo (R79) e usar a chave S3 guardada (DPAPI)
+para estragar a cópia remota (R57, R61). A Fase 11b pede que uma
+credencial do computador atacado **não consiga apagar nem sobrescrever**
+o que já foi enviado dentro do prazo, e que a restauração a partir do
+remoto funcione depois de "perder" o local.
+
+**Opções.** (a) Só recomendar versionamento + chave sem `DeleteObject`
+(já feito na 9c): o app não sabe se está protegido; (b) o app configurar
+o bucket (versionamento, Object Lock): exigiria uma credencial com poder
+de mudar o bucket no computador atacado — o oposto do objetivo; (c) o
+dono do bucket configura versionamento + Object Lock com retenção
+padrão, e o app **prova** a trava no cadastro e **confere** cada objeto
+enviado. Ler a configuração do bucket (`GET ?object-lock`) exige outra
+permissão (o SeaweedFS responde 403 à chave do app): a prova é feita
+por objeto.
+
+**Escolha** (plano aprovado pelo usuário em 2026-12-07; implementação
+aprovada em 2026-12-07 com as 11 decisões do relatório final, seguindo
+as recomendações — inclusive a extensão de **todas** as versões, R87):
+1. Imutabilidade só **no cadastro** (`destino adicionar --s3 …
+   --imutavel-dias N`) e só em pasta **vazia** do bucket
+   (`destination.lock_needs_empty`): o que já estivesse lá não tem a trava
+   provada.
+2. **Prova por objeto**: no cadastro, um objeto de prova novo em `tmp/`
+   (`If-None-Match`) precisa voltar com `x-amz-object-lock-mode`
+   (COMPLIANCE ou GOVERNANCE) e `x-amz-object-lock-retain-until-date` ≥
+   agora + N dias − 1 h; apagar essa versão (`DELETE ?versionId`) precisa
+   ser recusado; a versão é relida; a trava dela é estendida em 1 dia e
+   conferida. Em cada envio, a releitura de **cada** objeto confere as
+   mesmas duas informações (`destination.not_immutable`, fatal: o envio
+   para e nenhum snapshot é publicado).
+3. **Extensão da trava** (essencial): os blocos são endereçados por
+   conteúdo e enviados uma vez só; os snapshots novos continuam usando
+   os antigos, cuja trava venceria N dias depois do primeiro envio. A
+   chave do app precisa de `s3:PutObjectRetention` (o servidor só deixa
+   **aumentar**). O catálogo guarda `renewed_until` (menor retenção
+   garantida de toda a cópia); se ela ficar a menos de N/2 dias, o envio
+   estende a trava de todas as versões (fora `tmp/` e a reserva) para
+   agora + 1,5 × N. Falhar nisso = `destination.lock_not_renewed`
+   (envio dado como falho, os arquivos ficam).
+4. Chave que consegue criar **marca de exclusão** (DELETE sem versão):
+   **aviso** (cadastro, `destino listar`), não recusa. As versões
+   travadas continuam; `destino historico` mostra e `--em` lê a cópia de
+   antes.
+5. **GOVERNANCE** aceito com aviso, **desde que a chave do app não
+   consiga contornar** (a prova tenta apagar a versão com
+   `x-amz-bypass-governance-retention: true`; se apagar, o cadastro é
+   recusado); COMPLIANCE recomendado. Destino provado em COMPLIANCE
+   recusa objeto que volte em GOVERNANCE.
+6. Leitura num ponto no tempo: `destino baixar … --em DATA` e `restore
+   --copia … --em DATA` (só leitura; envio com `--em` é recusado);
+   `destino historico` mostra, por minuto, o que apareceu, foi gravado
+   por cima ou apagado, e sugere a data de um segundo antes da primeira
+   alteração de fora.
+7. Validação em serviço real (AWS S3, R2, B2): **pendente** — depende de
+   uma conta do usuário. Testado no SeaweedFS (Object Lock real, os dois
+   modos), mesmo método da 9c.
+8. Exceção à regra "nunca apaga nada no S3" (9c): no cadastro imutável,
+   o app manda dois `DELETE`, **só no próprio objeto de prova** (um com
+   versão, que precisa ser recusado; um sem, que diz se a chave cria
+   marca de exclusão). Nada da cópia é apagado.
+9. Todo PUT passa a mandar `x-amz-sdk-checksum-algorithm: SHA256` (a AWS
+   exige integridade declarada em bucket com Object Lock); a soma
+   `x-amz-checksum-sha256` já ia desde a 9c.
+10. Catálogo: migração **0012** (`destination_lock`); formato do
+    repositório e da cópia **inalterados**; sem dependências novas.
+11. Achado durante a fase, no **script de teste** (não no app): o
+    `Start-Process` juntava os argumentos sem aspas e um caminho com
+    espaço fazia o `weed` ignorar o resto — inclusive `-ip=127.0.0.1`,
+    abrindo o servidor de teste em todas as interfaces. Corrigido
+    (argumentos entre aspas, `-admin.allowInsecureBind=false`) e o script
+    agora **para tudo** se qualquer porta do `weed` estiver fora de
+    127.0.0.1/::1.
+
+**Configuração (dono do bucket, AWS).** Criar o bucket com Object Lock
+habilitado (`x-amz-bucket-object-lock-enabled: true`; o versionamento
+liga junto); regra padrão `COMPLIANCE` com `Days` ≥ N; chave própria do
+PANDA BACKUP só com:
+
+```json
+{"Version":"2012-10-17","Statement":[
+  {"Effect":"Allow","Action":["s3:ListBucket","s3:ListBucketVersions"],
+   "Resource":"arn:aws:s3:::meu-bucket"},
+  {"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion","s3:PutObject",
+     "s3:PutObjectRetention","s3:GetObjectRetention"],
+   "Resource":"arn:aws:s3:::meu-bucket/pc/*"},
+  {"Effect":"Deny","Action":["s3:DeleteObject","s3:DeleteObjectVersion",
+     "s3:BypassGovernanceRetention","s3:PutBucketObjectLockConfiguration",
+     "s3:PutBucketVersioning","s3:PutLifecycleConfiguration","s3:PutBucketPolicy"],
+   "Resource":["arn:aws:s3:::meu-bucket","arn:aws:s3:::meu-bucket/*"]}
+]}
+```
+
+Sem `s3:DeleteObject` a chave não cria marca de exclusão (sem o aviso
+da decisão 4); a prova do cadastro aceita os dois casos.
+
+**Implementação.** `panda_storage::S3Provider`: `prove_lock`,
+`require_lock` (releitura com trava), `ensure_retention`/
+`extend_retention`, `lock_floor`, `list_versions` (ListObjectVersions,
+paginado por `key-marker`/`version-id-marker`), `view_as_of` (vista só
+leitura: para cada nome, a versão mais nova com data ≤ DATA; marca de
+exclusão = ausente); `StorageError::NotLocked`. Motor:
+`add_s3_destination_with`, `DestAccess::as_of`, `keep_lock` depois do
+envio, `copy_history`. Catálogo v12 (DATABASE §8.16). CLI:
+`--imutavel-dias`, `destino historico`, `--em` em `destino baixar` e
+`restore --copia`; `destino listar` e `destino enviar` mostram a trava.
+
+**Revisão independente** (2026-12-07, revisor sem o contexto da
+implementação, lendo o diff): 8 achados, todos tratados.
+1. A data garantida (`renewed_until`) podia prometer mais trava do que a
+   real: um envio que caía depois de gravar blocos novos (trava de N
+   dias) deixava a data da última extensão (1,5 × N), e um objeto
+   reprovado (`NotLocked`) ficava sem trava e era pulado nos envios
+   seguintes → o envio **rebaixa a data antes de gravar** (para agora +
+   N − 1 h) e, no fim, grava a menor entre a de antes e a relida; envio
+   que acha objeto sem trava ou não consegue estender **apaga a data**
+   (o próximo estende tudo, inclusive o objeto reprovado). Testes
+   `a_send_dropped_midway_does_not_leave_a_promise_bigger_than_the_lock`
+   e `a_compliance_destination_refuses_objects_locked_in_governance`.
+2. Em GOVERNANCE a prova passava com uma chave que pode contornar a
+   trava → a prova tenta o contorno e recusa se apagar (teste com a
+   chave do administrador: `a_key_that_can_bypass_governance_is_refused`).
+3. Fatia de chave trocada por outro programa não aparecia na linha do
+   tempo → o envio grava na auditoria (`destination.keys_sent`) logo
+   depois de mandar as chaves; troca sem registro (±15/30 min) conta como
+   gravação por cima. Sem o catálogo, toda troca parece de fora (sugere
+   uma data mais antiga: seguro).
+4. A prova aceitava qualquer resposta não-2xx como "apagar recusado" →
+   só 403 prova; outra resposta = erro.
+5. O modo não era conferido depois do cadastro → COMPLIANCE exige
+   COMPLIANCE; a extensão confere também o modo.
+6. Ler a cópia numa data gravava a reserva no bucket (versões travadas,
+   e uma chave só de leitura não restaurava) → na vista do passado não
+   há reserva; a auditoria da conferência diz a data vista.
+7. Uma versão que não aceita extensão (ex.: plantada com trava própria)
+   abortava a extensão → só arquivos da cópia (cabeçalho, `keys/`,
+   `objects/`, `manifests/`, `commits/`, `journal/`) e a extensão
+   continua, relatando quantas falharam (`destination.lock_not_renewed`,
+   auditoria com a primeira).
+8. Versões de antes do cadastro (pasta reaproveitada, vazia na listagem
+   comum) apareciam como ataque → a linha do tempo começa na versão de
+   prova, pelo **relógio do servidor** (`proven_at` = data dela no
+   bucket). Teste `versions_from_before_the_registration_are_not_an_attack`.
+
+**Consequências.** Com COMPLIANCE e a chave sem `DeleteObjectVersion`,
+nem o malware no computador nem quem roubar a chave apaga ou troca o
+que foi enviado antes do prazo: gravar por cima cria versão nova, apagar
+cria marca, e as versões de antes continuam e restauram (teste de
+aceite). Custos e brechas restantes em RISKS R83–R90: marcas de
+exclusão, versões que se acumulam (reserva e chaves), custo da
+extensão, proteção que vence sem envios, troca de senha que não revoga
+a fatia antiga dentro do prazo, GOVERNANCE, falta de teste em serviço
+real.
