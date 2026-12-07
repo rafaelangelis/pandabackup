@@ -298,6 +298,11 @@ impl Catalog {
         let tx = self.conn.unchecked_transaction()?;
         let events = tx.execute("DELETE FROM monitor_events WHERE folder_id = ?1", [id])?;
         let gaps = tx.execute("DELETE FROM monitor_gaps WHERE folder_id = ?1", [id])?;
+        // Pausa e configuração da detecção vão junto; os alertas ficam no
+        // histórico (sem chave estrangeira para a pasta).
+        tx.execute("DELETE FROM monitor_pauses WHERE folder_id = ?1", [id])?;
+        tx.execute("DELETE FROM security_settings WHERE folder_id = ?1", [id])?;
+        tx.execute("DELETE FROM security_exclusions WHERE folder_id = ?1", [id])?;
         let n = tx.execute("DELETE FROM monitored_folders WHERE id = ?1", [id])?;
         if n == 0 {
             return Ok(None);

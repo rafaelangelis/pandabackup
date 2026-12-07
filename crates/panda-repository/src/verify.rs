@@ -113,6 +113,16 @@ impl VerifyReport {
     }
 }
 
+/// Problema de leitura que não é do repositório (pasta de rede que caiu,
+/// arquivo preso por outro programa): o snapshot não é rebaixado por ele.
+pub const UNREADABLE_NOW: &str = "io.unreadable_now";
+
+/// Erro de E/S que não diz nada sobre o conteúdo (sumido e corrompido têm
+/// erros próprios).
+fn is_transient(e: &RepoError) -> bool {
+    matches!(e, RepoError::Io { .. } | RepoError::Fs(_))
+}
+
 /// Manifests (id, bytes) e nomes fora do padrão em `manifests\`.
 pub(crate) type ManifestScan = (Vec<(Id, u64)>, Vec<String>);
 
@@ -156,9 +166,12 @@ impl Repository {
         let commit = match self.read_commit(snapshot_id) {
             Ok(c) => c,
             Err(e) => {
-                check
-                    .problems
-                    .push(Problem::new("commit.unreadable", e.to_string()));
+                let code = if is_transient(&e) {
+                    UNREADABLE_NOW
+                } else {
+                    "commit.unreadable"
+                };
+                check.problems.push(Problem::new(code, e.to_string()));
                 return check;
             }
         };
@@ -174,6 +187,7 @@ impl Repository {
             Ok(m) => m,
             Err(e) => {
                 let code = match e {
+                    _ if is_transient(&e) => UNREADABLE_NOW,
                     RepoError::FileMissing(_) => "manifest.missing",
                     RepoError::UnsupportedRecordVersion { .. } => "manifest.unsupported_version",
                     _ => "manifest.corrupt",
@@ -244,11 +258,20 @@ impl Repository {
                                 format!("{path}: objeto {id} com tamanho errado"),
                             ));
                         }
-                        Err(_) => {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             complete = false;
                             check.problems.push(Problem::new(
                                 "object.missing",
                                 format!("{path}: objeto {id} ausente"),
+                            ));
+                        }
+                        // Outro erro (pasta de rede caiu, acesso negado por
+                        // um instante): "ilegível agora", não "ausente".
+                        Err(e) => {
+                            complete = false;
+                            check.problems.push(Problem::new(
+                                UNREADABLE_NOW,
+                                format!("{path}: objeto {id} ilegível agora: {e}"),
                             ));
                         }
                     },
@@ -260,6 +283,14 @@ impl Repository {
                                 check.problems.push(Problem::new(
                                     "object.missing",
                                     format!("{path}: objeto {id} ausente"),
+                                ));
+                                continue;
+                            }
+                            Err(e @ (RepoError::Io { .. } | RepoError::Fs(_))) => {
+                                complete = false;
+                                check.problems.push(Problem::new(
+                                    UNREADABLE_NOW,
+                                    format!("{path}: objeto {id} ilegível agora: {e}"),
                                 ));
                                 continue;
                             }

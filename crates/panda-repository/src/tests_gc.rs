@@ -539,3 +539,60 @@ fn folders_with_object_names_and_strange_manifest_names_are_listed_never_deleted
     assert_eq!(run.removed_snapshots, vec![sc.s2.clone()]);
     assert_eq!(contents(&repo, &sc.s3)["comum"], sc.shared);
 }
+
+/// Conferência de um objeto tocado (alarme do repositório, Fase 11): o
+/// íntegro passa; sumido, alterado ou trocado por outro objeto válido não.
+#[test]
+fn check_object_file_tells_missing_changed_and_swapped_objects() {
+    for fmt in FORMATS {
+        let (_dir, root) = new_repo(fmt);
+        let mut repo = open(&root, fmt);
+        let a = noise(b"a", 20_000);
+        let b = noise(b"b", 20_000);
+        let snap = backup(&mut repo, &[("a.bin", &a), ("b.bin", &b)]);
+        let mut ids: Vec<String> = objects_of(&repo, &snap).into_iter().collect();
+        ids.sort();
+        assert!(ids.len() >= 2, "{fmt:?}");
+        let id = |s: &str| Id::parse(s).unwrap();
+        for i in &ids {
+            repo.check_object_file(id(i)).unwrap();
+        }
+        let (x, y) = (&ids[0], &ids[1]);
+        let px = repo.paths().object(id(x));
+        let py = repo.paths().object(id(y));
+        let original = std::fs::read(&px).unwrap();
+
+        // Trocado por outro objeto válido do mesmo repositório.
+        std::fs::copy(&py, &px).unwrap();
+        assert!(
+            matches!(
+                repo.check_object_file(id(x)),
+                Err(RepoError::ObjectCorrupt(_))
+            ),
+            "{fmt:?}: objeto trocado"
+        );
+        // Um byte alterado.
+        let mut bad = original.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        std::fs::write(&px, &bad).unwrap();
+        assert!(
+            matches!(
+                repo.check_object_file(id(x)),
+                Err(RepoError::ObjectCorrupt(_))
+            ),
+            "{fmt:?}: byte alterado"
+        );
+        // Sumido.
+        std::fs::remove_file(&px).unwrap();
+        assert!(
+            matches!(
+                repo.check_object_file(id(x)),
+                Err(RepoError::ObjectMissing(_))
+            ),
+            "{fmt:?}: sumido"
+        );
+        std::fs::write(&px, &original).unwrap();
+        repo.check_object_file(id(x)).unwrap();
+    }
+}

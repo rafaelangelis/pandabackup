@@ -14,11 +14,13 @@
 //! que o repositório realmente tem: sem commit válido, o snapshot é
 //! `failed`; com commit, `committed` (ou `degraded` se faltar algo).
 
+pub mod activity;
 mod backup;
 pub mod chunks;
 pub mod destination;
 pub mod history;
 pub mod retention;
+pub mod security;
 
 pub use backup::{
     FolderBackup, FolderBackupResult, FolderSnapshotOutcome, KEPT_PREVIOUS, SkippedItem, VssMode,
@@ -98,6 +100,8 @@ pub enum EngineError {
     /// apagado.
     #[error("{1}")]
     Retention(&'static str, String),
+    #[error("{1}")]
+    Security(&'static str, String),
 }
 
 impl EngineError {
@@ -114,7 +118,7 @@ impl EngineError {
             Self::Downgraded { .. } => "engine.repository_downgraded",
             Self::Vss(e) => e.code(),
             Self::Storage(e) => e.code(),
-            Self::Destination(code, _) | Self::Retention(code, _) => code,
+            Self::Destination(code, _) | Self::Retention(code, _) | Self::Security(code, _) => code,
         }
     }
 }
@@ -134,6 +138,14 @@ pub struct SyncReport {
     /// Marcados para remoção cujo registro já saiu do repositório (coleta
     /// interrompida antes de atualizar o catálogo) → removidos do catálogo.
     pub removals_finished: u32,
+    /// Snapshots que estavam íntegros e passaram a ter problema (Fase 11):
+    /// abrem um alerta de repositório.
+    pub newly_damaged: Vec<String>,
+    /// Alerta aberto (ou completado) por eles.
+    pub alert_id: Option<String>,
+    /// Snapshots que não puderam ser lidos agora (erro de leitura, não de
+    /// conteúdo): estado registrado mantido.
+    pub unreadable_now: u32,
 }
 
 #[derive(Debug)]
@@ -381,10 +393,27 @@ pub fn sync_catalog_with(
         .map(|r| r.snapshot_id)
         .collect();
     let mut finished = Vec::new();
+    let mut damaged: Vec<(String, String)> = Vec::new();
 
     for c in checks {
         in_repo.insert(c.snapshot_id.clone());
         let old = existing.get(&c.snapshot_id);
+        // Só "ilegível agora" (pasta de rede caiu, arquivo preso): o estado
+        // registrado fica como está; nada é rebaixado nem vira alerta por
+        // um problema que não é do repositório. A próxima abertura confere.
+        if old.is_some()
+            && !c.problems.is_empty()
+            && c.problems
+                .iter()
+                .all(|p| p.code == panda_repository::UNREADABLE_NOW)
+        {
+            report.unreadable_now += 1;
+            tracing::warn!(
+                snapshot = %c.snapshot_id,
+                "snapshot ilegível agora (erro de leitura); estado mantido"
+            );
+            continue;
+        }
         let commit = c.commit.as_ref();
         let rec = SnapshotRecord {
             id: c.snapshot_id.clone(),
@@ -413,6 +442,14 @@ pub fn sync_catalog_with(
             && old.is_some_and(|o| o.status == SnapshotStatus::Degraded);
         if keeps_degraded {
             continue;
+        }
+        if rec.status == SnapshotStatus::Degraded
+            && old.is_some_and(|o| o.status == SnapshotStatus::Committed)
+        {
+            damaged.push((
+                rec.id.clone(),
+                rec.status_detail.clone().unwrap_or_default(),
+            ));
         }
         match old {
             None => {
@@ -446,6 +483,10 @@ pub fn sync_catalog_with(
                 rec.status = SnapshotStatus::Degraded;
                 rec.status_detail = Some("registro de commit ausente no repositório".into());
                 report.marked_missing += 1;
+                damaged.push((
+                    rec.id.clone(),
+                    "registro de commit sumiu do repositório sem passar pela coleta".into(),
+                ));
             }
             SnapshotStatus::Failed | SnapshotStatus::Degraded => continue,
         }
@@ -463,6 +504,18 @@ pub fn sync_catalog_with(
                 finished.len()
             )),
         )?;
+    }
+    // Snapshot íntegro que passou a ter problema: o alerta de repositório
+    // (congela as exclusões até o usuário decidir) é gravado ANTES da
+    // mudança de estado. Uma queda entre os dois deixa o snapshot
+    // `committed`: a próxima sincronização acha o dano de novo e junta ao
+    // alerta aberto. Na ordem inversa, o dano ficaria sem alerta para
+    // sempre (já `degraded`).
+    if !damaged.is_empty() {
+        damaged.sort();
+        report.newly_damaged = damaged.iter().map(|(id, _)| id.clone()).collect();
+        report.alert_id =
+            security::record_repository_alert(catalog, &repo_id, &damaged, &[])?.map(|a| a.id);
     }
     if !changes.is_empty() {
         catalog.put_snapshots(&changes)?;
@@ -615,7 +668,7 @@ pub fn create_snapshot_from_files(
         for src in &sources {
             let result =
                 match backup::capture(&mut writer, &src.path, vec![src.name.clone()], src.attrs) {
-                    Ok(Ok((a, _, _))) => {
+                    Ok(Ok((a, _, _, _))) => {
                         entries.push(a);
                         continue;
                     }

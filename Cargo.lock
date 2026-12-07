@@ -2992,6 +2992,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "panda-catalog",
+ "panda-crypto",
  "panda-engine",
  "panda-fs-windows",
  "panda-repository",
@@ -3045,6 +3046,7 @@ name = "panda-monitor"
 version = "0.1.0"
 dependencies = [
  "panda-catalog",
+ "panda-crypto",
  "panda-engine",
  "panda-fs-windows",
  "panda-monitor",

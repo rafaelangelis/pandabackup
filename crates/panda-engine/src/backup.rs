@@ -35,6 +35,10 @@
 //! cópia em andamento) faz o backup normal e registra o motivo em
 //! [`VssReport`]; `Always` recusa sem gravar nada.
 
+use crate::activity::{
+    ActivityExclusions, ActivityObserver, ActivitySignals, ContentSample, ObservedFile, Sampler,
+    extension_of,
+};
 use crate::{EngineError, finish_snapshot, source_err};
 use panda_catalog::Catalog;
 use panda_fs_windows::identity::{FileIdentity, identity_of, identity_of_file};
@@ -88,6 +92,10 @@ pub struct FolderSnapshotOutcome {
     pub kept_previous: u64,
     pub commit: CommitOutcome,
     pub vss: VssReport,
+    /// Sinais de atividade suspeita (Fase 11): só num backup incremental
+    /// pedido com [`FolderBackup::activity`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<ActivitySignals>,
 }
 
 /// Uso da cópia de sombra (VSS).
@@ -136,6 +144,9 @@ pub struct FolderBackup<'a> {
     pub stop: Option<&'a AtomicBool>,
     /// Cópia de sombra (VSS).
     pub vss: VssMode,
+    /// Medir sinais de atividade suspeita (Fase 11), com estas exceções.
+    /// Só vale com snapshot-base.
+    pub activity: Option<&'a ActivityExclusions>,
 }
 
 impl<'a> FolderBackup<'a> {
@@ -149,6 +160,7 @@ impl<'a> FolderBackup<'a> {
             only_if_changed: false,
             stop: None,
             vss: VssMode::Never,
+            activity: None,
         }
     }
 }
@@ -240,6 +252,7 @@ struct Walked {
     kept_previous: u64,
     skipped: Vec<SkippedItem>,
     changed: bool,
+    activity: Option<ActivitySignals>,
 }
 
 /// Backup de pasta, completo ou incremental (ver [`FolderBackup`]).
@@ -323,6 +336,10 @@ pub fn backup_folder(
         Committed(Box<CommitOutcome>, Walked),
         Unchanged(Walked),
     }
+    let observer = match (req.activity, &base) {
+        (Some(ex), Some(b)) => Some(ActivityObserver::new(ex.clone(), b.extensions())),
+        _ => None,
+    };
     let written = (|| {
         let mut writer = repo.begin_snapshot(&snapshot_id, app_version)?;
         let mut walk = Walk {
@@ -334,6 +351,7 @@ pub fn backup_folder(
             dirty: req.dirty,
             stop: req.stop,
             seen_keys: HashSet::new(),
+            observer,
             out: Walked {
                 files: 0,
                 directories: 0,
@@ -342,6 +360,7 @@ pub fn backup_folder(
                 kept_previous: 0,
                 skipped: Vec::new(),
                 changed: base.is_none(),
+                activity: None,
             },
         };
         let walked = walk
@@ -357,11 +376,16 @@ pub fn backup_folder(
                 None => Ok(()),
             });
         let seen = std::mem::take(&mut walk.seen_keys);
+        let observer = walk.observer.take();
         let mut out = walk.out;
         if walked.is_ok()
             && let Some(b) = &base
         {
             out.changed |= b.differs(&seen, &out.skipped);
+            out.activity = observer.map(|o| {
+                let gone = b.files_gone(&seen, |path| !o.excludes_path(path));
+                o.finish(gone)
+            });
         }
         match walked {
             Ok(()) if !out.changed && req.only_if_changed => {
@@ -438,6 +462,7 @@ pub fn backup_folder(
             kept_previous: out.kept_previous,
             commit,
             vss,
+            activity: out.activity,
         },
     )))
 }
@@ -681,6 +706,47 @@ impl<'m> BaseIndex<'m> {
         self.by_key.get(key).map(|&i| &self.manifest.entries[i])
     }
 
+    /// Extensões (minúsculas) dos arquivos do snapshot-base.
+    fn extensions(&self) -> HashSet<String> {
+        self.manifest
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir())
+            .filter_map(|e| e.path.last().map(|n| extension_of(&n.display())))
+            .filter(|e| !e.is_empty())
+            .collect()
+    }
+
+    /// Arquivos do snapshot-base que não entraram neste backup (só os que
+    /// `counts` aceita: as exceções da detecção ficam de fora).
+    fn files_gone(&self, seen: &HashSet<Vec<Vec<u16>>>, counts: impl Fn(&[Name]) -> bool) -> u64 {
+        self.by_key
+            .iter()
+            .filter(|(k, i)| {
+                let e = &self.manifest.entries[**i];
+                !e.is_dir() && !seen.contains(*k) && counts(&e.path)
+            })
+            .count() as u64
+    }
+
+    /// Existia um arquivo com este nome sem a última extensão, na mesma
+    /// pasta? (`foto.jpg.locked` → `foto.jpg`)
+    fn stem_existed(&self, rel: &[Name]) -> bool {
+        let Some((last, dir)) = rel.split_last() else {
+            return false;
+        };
+        let name = last.display();
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            return false;
+        };
+        if stem.is_empty() || ext.is_empty() {
+            return false;
+        }
+        let mut p = dir.to_vec();
+        p.push(Name::Text(stem.to_owned()));
+        self.get(&format::path_key(&p)).is_some_and(|e| !e.is_dir())
+    }
+
     /// Entradas dentro de `prefix` (sem ele), na ordem do manifest
     /// (pastas antes do conteúdo).
     fn inside(&self, prefix: &[Vec<u16>]) -> Vec<&'m Entry> {
@@ -731,6 +797,8 @@ struct Walk<'w, 'r, 'm> {
     stop: Option<&'m AtomicBool>,
     /// Caminhos que entraram no manifest.
     seen_keys: HashSet<Vec<Vec<u16>>>,
+    /// Sinais de atividade suspeita (Fase 11).
+    observer: Option<ActivityObserver>,
     out: Walked,
 }
 
@@ -984,7 +1052,25 @@ impl Walk<'_, '_, '_> {
             }
         }
         match capture(self.writer, &child.path, rel.clone(), attrs)? {
-            Ok((added, times, a)) => {
+            Ok((added, times, a, sample)) => {
+                // Conteúdo igual ao do snapshot-base (só as datas mudaram):
+                // nada a medir.
+                let same_content = self.base_entry(&key).is_some_and(|b| {
+                    !b.is_dir() && b.content_hash.as_deref() == Some(added.content_hash.as_str())
+                });
+                if let Some(o) = &mut self.observer
+                    && !same_content
+                {
+                    let base = self.base;
+                    o.observe(&ObservedFile {
+                        path: &rel,
+                        is_new: base.and_then(|b| b.get(&key)).is_none(),
+                        stem_existed: base.is_some_and(|b| b.stem_existed(&rel)),
+                        size: added.size,
+                        content_hash: &added.content_hash,
+                        sample: &sample,
+                    });
+                }
                 let same = self.base_entry(&key).is_some_and(|b| {
                     !b.is_dir()
                         && b.content_hash.as_deref() == Some(added.content_hash.as_str())
@@ -1067,7 +1153,8 @@ fn base_id(e: &Entry) -> Option<u128> {
 /// Resultado da captura de um arquivo: entrada adicionada (com as datas e
 /// atributos gravados), ou motivo para não copiar (o conteúdo eventualmente
 /// lido é descartado).
-pub(crate) type Captured = Result<(AddedEntry, Times, u32), (SkipReason, Option<String>)>;
+pub(crate) type Captured =
+    Result<(AddedEntry, Times, u32, ContentSample), (SkipReason, Option<String>)>;
 
 /// Lê um arquivo para o snapshot. Erro externo = falha do repositório.
 pub(crate) fn capture(
@@ -1102,10 +1189,13 @@ pub(crate) fn capture(
             Some("virou link durante o backup".into()),
         )));
     }
-    let captured = match writer.capture_file(rel, &mut file)? {
+    // As amostras da detecção (Fase 11) saem desta mesma leitura.
+    let mut sampler = Sampler::new(&mut file, before.len());
+    let captured = match writer.capture_file(rel, &mut sampler)? {
         Ok(c) => c,
         Err(e) => return Ok(Err((reason_for(&e), Some(e.to_string())))),
     };
+    let sample = sampler.finish();
     let after = match file.metadata() {
         Ok(m) => m,
         Err(e) => return Ok(Err((reason_for(&e), Some(e.to_string())))),
@@ -1129,7 +1219,7 @@ pub(crate) fn capture(
     let times = times_of(&before);
     let id = identity_of_file(&file).ok().map(|i| i.file_id);
     let added = writer.push_file(captured, Some(times), Some(attrs), id)?;
-    Ok(Ok((added, times, attrs)))
+    Ok(Ok((added, times, attrs, sample)))
 }
 
 #[cfg(test)]

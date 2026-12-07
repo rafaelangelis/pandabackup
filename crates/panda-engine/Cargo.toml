@@ -20,17 +20,21 @@ panda-restore.workspace = true
 panda-storage.workspace = true
 zeroize.workspace = true
 serde.workspace = true
+# Resumo dos alertas (Fase 11); já usado no workspace.
+serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# Laboratório da Fase 11: cifragem real (XChaCha20) nos ataques simulados
+# dos testes; crate do próprio workspace.
+panda-crypto.workspace = true
 blake3.workspace = true
 panda-engine = { path = ".", features = ["fault-injection"] }
 panda-repository = { workspace = true, features = ["fault-injection"] }
 panda-restore = { workspace = true, features = ["fault-injection"] }
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

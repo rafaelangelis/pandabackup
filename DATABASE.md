@@ -115,7 +115,7 @@ O SQL acima é ilustrativo, não esquema final. Definir tratamento de
 `INTEGER` para tamanhos grandes, criptografia de campos, normalização e
 índices antes de congelar o esquema.
 
-## 8. Implementação atual (Fases 1–9c)
+## 8. Implementação atual (Fases 1–11)
 
 Fundação (Fase 1), repositórios/snapshots (Fase 2, migração 0002) e
 origem dos snapshots (Fase 3, migração 0003).
@@ -478,3 +478,65 @@ a partir dos manifests do repositório (o teste
   "sem registro de commit" (`degraded`), porque ela não conhece as marcas;
   os que ficaram continuam íntegros e restauráveis (REPOSITORY_FORMAT
   §14.6).
+
+### 8.15 Esquema v11 (`0011_security.sql`, Fase 11)
+
+- `security_alerts` (`STRICT`): um alerta — `id` (36), `repository_id`
+  (FK), `kind` (`activity` | `repository`), `folder_id`, `folder_path` e
+  `snapshot_id` (**sem FK**: o alerta continua no histórico depois que a
+  pasta sai do monitor ou o snapshot é removido), `opened_at`, `summary`
+  (JSON só com contagens e limites, 2–16 384), `status` (`open` |
+  `false_positive` | `confirmed`) e `resolved_at`. CHECKs: aberto ⇔
+  `resolved_at` nulo; alerta de atividade exige pasta e snapshot.
+  Índice `security_alerts_by_repository (repository_id, status)`.
+- `security_evidence` (`STRICT`): exemplos de cada sinal (`type_mismatch`,
+  `text_random`, `new_extension`, `ransom_note`, `repository_damage`,
+  `repository_file`), `item` (caminho **relativo** à pasta monitorada ou
+  ao repositório) e `detail` (≤ 1024). No máximo 20 por sinal (código).
+- `monitor_pauses` (`STRICT`, PK = FK → `monitored_folders`): `reason`
+  (`manual` | `alert`), `alert_id` (FK; obrigatório ⇔ `alert`) e
+  `since`. Pausa não apaga nem deixa de gravar a fila (`monitor_events`).
+- `repository_freezes` (`STRICT`, PK = FK → `repositories`): congelamento
+  **manual**. Alerta aberto congela sem linha aqui (`freeze_state` junta
+  os dois).
+- `security_settings` (`STRICT`, PK = FK → `monitored_folders`):
+  sensibilidade `low` | `medium` | `high` (sem linha = média).
+- `security_exclusions` (`STRICT`): `kind` (`extension` | `subfolder`),
+  `value` (`COLLATE NOCASE`), `UNIQUE (folder_id, kind, value)`.
+- Transações: abrir um alerta de atividade grava, numa transação só, o
+  alerta, as evidências, a pausa da pasta **e** o fechamento do ciclo do
+  monitor (fila até a marca d'água, `last_snapshot_id` = snapshot do
+  alerta): uma queda nunca deixa um sem o outro (teste
+  `a_crash_right_after_the_alert_keeps_it_consistent`). Alerta de
+  repositório com outro aberto do mesmo repositório **junta** as
+  evidências novas nele (sem repetir sinal+item; o limite de 20 por
+  sinal vale depois de tirar as conhecidas) e refaz o resumo com as
+  contagens de tudo o que ele juntou (`json_object`). Resolver como falso
+  positivo apaga as pausas por esse alerta na mesma transação; confirmado
+  mantém a pausa. Cada mudança vai para a auditoria
+  (`security.alert_opened`, `security.alert_resolved`, `security.frozen`,
+  `security.unfrozen`, `security.settings_changed`, `monitor.paused`,
+  `monitor.resumed`).
+- `remove_monitored_folder` também apaga pausa, sensibilidade e exceções
+  da pasta (os alertas ficam); a CLI recusa remover pasta pausada por
+  alerta. `resume_folder` só apaga a pausa se motivo e alerta forem os
+  conferidos (`DELETE … WHERE reason = ? AND alert_id IS ?`).
+- Snapshots "suspeitos" (`suspect_snapshots`): os de alertas de atividade
+  abertos ou confirmados **e** os da mesma pasta com commit depois do
+  snapshot-base do alerta (`json_extract(summary, '$.baseCommittedAt')`)
+  e antes do snapshot do alerta (ciclo que caiu entre o commit e o
+  alerta); a retenção os mantém sem contar (ADR-023).
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v10-pre-v11-….db`); tabelas novas vazias; nada existente
+  muda. Testes `v10_catalog_migrates_to_v11_without_alerts`,
+  `an_activity_alert_pauses_the_folder_freezes_and_marks_the_snapshot`,
+  `a_confirmed_attack_keeps_the_folder_paused_and_the_snapshot_suspect`,
+  `repository_alerts_add_new_evidence_to_the_open_one` e
+  `manual_freeze_pause_and_detection_settings`; checksum congelado em
+  `published_migration_checksums_are_frozen`.
+- Rollback: o binário da Fase 10 recusa o catálogo v11 (esquema mais
+  novo). Voltando pela cópia `catalog-v10-pre-v11-….db` (§8.4), perdem-se
+  alertas, pausas, congelamentos e ajustes da detecção — inclusive a
+  proteção dos snapshots suspeitos contra a retenção. Por isso: resolver
+  os alertas (ou anotar os snapshots suspeitos) **antes** de voltar.
+  Repositório e snapshots não mudam (formato inalterado).

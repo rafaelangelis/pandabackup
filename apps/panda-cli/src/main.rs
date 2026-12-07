@@ -15,6 +15,7 @@ mod monitor_cmds;
 mod repo_cmds;
 mod retention_cmds;
 mod secrets;
+mod security_cmds;
 
 use clap::{Parser, Subcommand};
 use panda_catalog::{Catalog, CatalogError, CatalogPaths, CatalogStatus};
@@ -101,6 +102,13 @@ enum Command {
     /// pasta de rede).
     #[command(subcommand)]
     Destino(dest_cmds::DestCmd),
+    /// Alertas de atividade suspeita, congelamento das exclusões e
+    /// ajustes da detecção.
+    #[command(subcommand)]
+    Seguranca(security_cmds::SegurancaCmd),
+    /// Registro de auditoria deste computador.
+    #[command(subcommand)]
+    Auditoria(security_cmds::AuditoriaCmd),
 }
 
 #[derive(Subcommand, Debug)]
@@ -196,6 +204,8 @@ fn run(cli: &Cli, dirs: &AppDirs) -> CmdResult {
         Command::Monitor(cmd) => monitor_cmds::run(cli.json, dirs, cmd),
         Command::History(cmd) => history_cmds::run(cli.json, dirs, cmd),
         Command::Destino(cmd) => dest_cmds::run(cli.json, dirs, cmd),
+        Command::Seguranca(cmd) => security_cmds::run_seguranca(cli.json, dirs, cmd),
+        Command::Auditoria(cmd) => security_cmds::run_auditoria(cli.json, dirs, cmd),
         Command::Catalog(CatalogCmd::Sync { repo }) => repo_cmds::run_sync(cli.json, dirs, repo),
         Command::Paths => {
             #[derive(Serialize)]

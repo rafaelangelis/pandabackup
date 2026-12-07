@@ -341,6 +341,13 @@ pub(crate) fn open_repo(
                 s.discovered, s.updated, s.marked_failed, s.marked_missing
             );
         }
+        if let Some(a) = &s.alert_id {
+            println!(
+                "ATENÇÃO: {} snapshot(s) que estavam íntegros passaram a ter problema agora ({}). Alerta {a} aberto: as exclusões do repositório estão congeladas; veja `seguranca status`.",
+                s.newly_damaged.len(),
+                s.newly_damaged.join(", ")
+            );
+        }
     }
     Ok(opened)
 }
@@ -692,6 +699,7 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                 let empty = std::collections::HashSet::new();
                 let req = panda_engine::FolderBackup {
                     vss: crate::vss_mode(),
+                    activity: None,
                     ..panda_engine::FolderBackup::full(dir, &empty)
                 };
                 let out =

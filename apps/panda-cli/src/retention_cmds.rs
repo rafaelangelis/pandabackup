@@ -63,7 +63,7 @@ fn eng_err(e: EngineError) -> Err {
 }
 
 /// Identificador do repositório registrado nesta pasta (sem senha).
-fn registered_id(cat: &Catalog, path: &Path) -> Result<String, Err> {
+pub(crate) fn registered_id(cat: &Catalog, path: &Path) -> Result<String, Err> {
     let header = Repository::probe(path).map_err(|e| (e.code(), e.to_string()))?;
     let known = cat
         .repositories()
@@ -85,6 +85,7 @@ fn rule_pt(r: KeepRule) -> &'static str {
         KeepRule::Newest => "mais recente",
         KeepRule::NewestIntact => "último íntegro",
         KeepRule::FutureDate => "data no futuro (relógio errado?)",
+        KeepRule::Suspect => "atividade suspeita (alerta)",
         KeepRule::Last => "últimos",
         KeepRule::Daily => "diário",
         KeepRule::Weekly => "semanal",
@@ -310,6 +311,7 @@ pub fn run_retencao(json: bool, cat: &Catalog, cmd: &RetencaoCmd) -> CmdResult {
             } else {
                 println!("PRÉVIA: nada foi marcado.");
                 print_preview(&p);
+                print_frozen(cat, o.repo.id())?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -324,6 +326,22 @@ pub fn run_retencao(json: bool, cat: &Catalog, cmd: &RetencaoCmd) -> CmdResult {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Aviso de congelamento (prévias: nada roda enquanto durar).
+fn print_frozen(cat: &Catalog, repository_id: &str) -> Result<(), Err> {
+    let f = cat.freeze_state(repository_id).map_err(cat_err)?;
+    if f.is_frozen() {
+        println!(
+            "ATENÇÃO: as exclusões deste repositório estão CONGELADAS ({}). Aplicar, marcar e coletar ficam recusados até resolver; veja `seguranca status`.",
+            if f.open_alerts.is_empty() {
+                "congelamento manual".to_owned()
+            } else {
+                format!("{} alerta(s) aberto(s)", f.open_alerts.len())
+            }
+        );
+    }
+    Ok(())
 }
 
 pub fn run_forget(
@@ -458,6 +476,7 @@ pub fn run_gc(json: bool, cat: &Catalog, repo: &Path, simulate: bool) -> CmdResu
             print_json(&p);
         } else {
             print_gc_preview(&p);
+            print_frozen(cat, o.repo.id())?;
         }
         return Ok(ExitCode::SUCCESS);
     }

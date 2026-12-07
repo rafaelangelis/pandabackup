@@ -21,6 +21,7 @@ pub mod migrations;
 mod monitor;
 mod records;
 mod retention;
+mod security;
 
 pub use chunks::{ChunkPending, ChunkRow, ChunkSummary, SnapshotMetrics};
 pub use destinations::{DestinationRecord, NewDestination, S3Details, SendResult, SftpDetails};
@@ -32,6 +33,11 @@ pub use monitor::{
 pub use records::{RepositoryRecord, SnapshotRecord, SnapshotStatus};
 pub use retention::{
     DEFAULT_SAFETY_DAYS, NewRemoval, RemovalReason, RetentionPolicy, SnapshotRemoval,
+};
+pub use security::{
+    AlertKind, AlertStatus, Evidence, ExclusionKind, FolderSecurity, FreezeState,
+    MAX_EVIDENCE_PER_SIGNAL, MonitorPause, NewAlert, OpenedAlert, PauseReason, SecurityAlert,
+    Sensitivity, Signal,
 };
 
 use migrations::{MIGRATIONS, Migration};

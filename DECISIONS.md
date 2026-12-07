@@ -1092,6 +1092,129 @@ com marca" e conclui a remoção (sem a marca, continuaria `degraded`).
 
 **Testes.** Ver TESTING.md (Fase 10).
 
+## ADR-023 --- Atividade suspeita, pausa, congelamento e alarme do repositório (Fase 11, aceito)
+
+**Contexto.** Um ataque que cifra a pasta monitorada vira, minutos
+depois, um backup "novo" cheio de lixo; com retenção ligada, os backups
+bons poderiam sair com o tempo, e um ataque que apaga arquivos do
+repositório local poderia passar despercebido até a restauração. A Fase
+11 pede detecção de anomalias, pausa segura, proteção do repositório e
+auditoria/alertas, sem declarar "ransomware detectado" sem evidência e
+tratando falsos positivos.
+
+**Opções.** (a) Sinais medidos no próprio backup (amostras do que já é
+lido) — sem E/S extra, só na pasta monitorada; (b) leitura extra de
+arquivos ou hooks no sistema (minifiltro) — exige driver/serviço, fora
+do escopo; (c) só volume de mudanças — muitos falsos positivos (build,
+descompactar, renomear fotos). Para o repositório: (a) vigiar a pasta e
+conferir o que muda; (b) conferir tudo periodicamente — caro.
+
+**Escolha** (plano aprovado pelo usuário em 2026-12-06, 10 decisões):
+1. Divisão: **11** = detecção, pausa, congelamento, alarme do
+   repositório, auditoria/alertas; **11b** = imutabilidade remota (S3
+   versionamento/Object Lock + credencial sem apagar, em servidor real);
+   **fase "Agente"** antes da 12 (serviço Windows com identidade própria
+   dona do repositório, início automático, bandeja, agendas, alertas do
+   Windows); **USN + R24** antes da 13.
+2. O snapshot do ciclo suspeito é **gravado e marcado** (nada se perde;
+   ele mostra o estado atacado e o anterior continua lá).
+3. Pausa **só a pasta** suspeita (as outras seguem).
+4. **Congela** retenção e coleta do **repositório inteiro** enquanto
+   houver alerta aberto.
+5. O envio para cópias **continua** (as cópias já recebem tudo e não são
+   podadas, R70).
+6. Limites padrão ≈ 20 arquivos **e** 10% dos lidos; bilhete em 5+
+   pastas; qualquer adulteração do repositório. Sensibilidade e exceções
+   por pasta.
+7. Resolver exige **abrir o repositório** (senha ou chave lembrada).
+8. Exportação da auditoria **sem caminhos** por padrão
+   (`--com-caminhos` inclui).
+9. Alarme do repositório **só com o monitor rodando** (além da
+   sincronização em toda abertura).
+10. Migração 0011, sem dependências novas, branch `fase11-wip`.
+
+**Implementação.** `panda-engine::activity` (amostragem pelo `Sampler`
+durante a captura, sinais, `assess`); `panda-engine::security`
+(registrar/resolver alertas, `refuse_if_frozen`, retomar); catálogo
+v11 (DATABASE §8.15); monitor: pausa relida a cada 5 s e no início de
+cada ciclo, alerta + pausa + fechamento do ciclo numa transação (ponto
+de queda `AlertRecorded`), vigia da pasta do repositório; retenção:
+`KeepRule::Suspect` (mantido sem contar; nunca "o mais recente"/"último
+íntegro"); `Repository::check_object_file`; CLI `seguranca`,
+`auditoria`, `monitor pausar|retomar`. Formato do repositório
+**inalterado**.
+
+**Desvios do plano (para confirmar).**
+- **Pausa não grava lacuna** (nem refaz `monitor_gaps`): os avisos
+  continuam na fila durante a pausa, então nada deixa de ser visto; a
+  lacuna continua significando "período em que mudanças podem não ter
+  sido vistas".
+- **Bilhete de resgate só corrobora**: árvores legítimas (ex.:
+  `node_modules`, com o mesmo `LICENSE` em centenas de pastas, ou um
+  `desktop.ini` igual em cada pasta) abririam alerta sozinhas.
+- `serde_json` passou de dependência de teste para dependência normal do
+  `panda-engine` (resumo JSON do alerta); já é dependência do workspace,
+  nenhum crate novo. `panda-crypto` virou dependência **de teste** do
+  motor e do monitor (cifragem real no laboratório).
+- Comportamento da Fase 10 muda num caso: um snapshot íntegro que passa
+  a ter problema agora **abre alerta e congela a coleta**; o teste da
+  Fase 10 que exercitava isso resolve o alerta antes de coletar.
+
+**Consequências.** Nenhum ataque é "detectado com certeza": o texto é
+"atividade suspeita" com contagens e exemplos. Um ataque abaixo dos
+limites, lento, ou que poupa as partes amostradas passa (RISKS
+R76–R78); a defesa para isso é a retenção longa + cópias (e na 11b a
+imutabilidade). Malware com os direitos do usuário pode apagar o
+repositório local e o catálogo (R79) ou capturar a senha digitada
+(R80); a cópia remota imutável (11b) e o agente com identidade própria
+tratam isso. Pastas de build e cofres cifrados do próprio usuário
+precisam de exceção (R81).
+
+**Revisão independente** (2026-12-06, revisor sem o contexto da
+implementação, lendo o diff): 10 achados, todos tratados.
+1. `seguranca resolver` podia fechar dano novo achado **na mesma
+   abertura** sem o usuário ver → recusado (`security.alert_changed`); a
+   abertura mostra o dano novo; o resumo do alerta passa a contar tudo o
+   que ele juntou; o limite de evidências vale depois de tirar as já
+   conhecidas.
+2. Alerta de repositório gravado **depois** da mudança para `degraded`:
+   uma queda no meio perdia o alerta para sempre → agora o alerta é
+   gravado antes (queda no meio = próxima abertura acha de novo e junta).
+3. "Exige senha" não vale para repositório **sem criptografia** nem com
+   **chave lembrada**: comportamento da decisão 7 ("senha ou chave
+   lembrada"); documentado (RISKS R79) e listado para confirmação.
+4. `monitor remove` tirava a pausa do alerta sem senha → recusado
+   (`security.alert_pause`); retomar só desfaz a pausa que foi conferida
+   (uma pausa por alerta gravada no meio-tempo fica).
+5. Erro passageiro de leitura (pasta de rede, arquivo preso) virava
+   "objeto ausente" → snapshot rebaixado e alerta permanentes → agora é
+   `io.unreadable_now` e a sincronização mantém o estado. E as gravações
+   do próprio monitor (avisos "alterado" de arquivos novos e da pasta de
+   prefixo) faziam uma abertura extra a cada ciclo → ignoradas por 2 s
+   depois do ciclo (sumiço e renomeação nunca são ignorados).
+6. Queda entre o commit do snapshot atacado e o alerta deixava esse
+   snapshot sem marca → o alerta guarda o commit do snapshot-base, e os
+   snapshots da pasta entre o base e o do alerta também são suspeitos.
+7. Repositório que deixa de abrir (cabeçalho, `keys\` apagados) não
+   avisava → após 3 tentativas seguidas, alerta de repositório; `keys\`,
+   o cabeçalho e `index.key` passam a ser vigiados.
+8. A exportação da auditoria vazava parte de caminhos com vírgula, `;`
+   ou parênteses no nome → o caminho vai até aspas, fim de linha ou
+   ` chave=`; `//servidor/...` também.
+9. Falsos positivos: arquivo relido com o **mesmo conteúdo** (só a data
+   mudou) era medido → não é mais; tipo com assinatura válida
+   (`x.log.gz`) contava como extensão nova → não conta; arquivos sumidos
+   das exceções contavam → não contam.
+10. `seguranca status --json` saía 0 com alerta aberto → sai 2;
+    `resolver --ataque` num alerta de repositório falava em pasta pausada
+    → mensagem própria.
+
+**Rollback.** Catálogo: cópia `catalog-v10-pre-v11-….db` (DATABASE
+§8.15; perder os alertas tira a proteção dos snapshots suspeitos —
+resolver antes). Repositório: sem mudança de formato.
+
+**Testes.** Ver TESTING.md (Fase 11).
+
 ## ADRs pendentes
 
 -   Limites de concorrência.

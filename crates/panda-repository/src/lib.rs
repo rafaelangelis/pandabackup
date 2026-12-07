@@ -52,7 +52,8 @@ pub use format::{
 pub use gc::GcRun;
 pub use panda_crypto::{KdfParams, RecoveryKey, SecretKey};
 pub use verify::{
-    GcItem, GcPlan, NonceAudit, Problem, SnapshotCheck, SnapshotState, VerifyLevel, VerifyReport,
+    GcItem, GcPlan, NonceAudit, Problem, SnapshotCheck, SnapshotState, UNREADABLE_NOW, VerifyLevel,
+    VerifyReport,
 };
 pub use writer::{AddedEntry, CapturedFile, CommitOutcome, SnapshotWriter};
 
@@ -1329,6 +1330,29 @@ impl Repository {
         let bytes = read_file(&path, self.object_file_limit(len), "objeto")?;
         self.decode_object(id, len, &bytes)
             .map_err(|_| RepoError::ObjectCorrupt(id.to_hex()))
+    }
+
+    /// Confere um arquivo de objeto pelo nome, sem saber o tamanho esperado
+    /// (Fase 11: arquivo tocado no repositório enquanto o monitor vigia).
+    /// Sumiu: `ObjectMissing`; não confere: `ObjectCorrupt`.
+    pub fn check_object_file(&self, id: Id) -> Result<(), RepoError> {
+        let max = self.segment_rule().max();
+        let path = self.paths.object(id);
+        // Outros erros de leitura (arquivo preso por outro programa) voltam
+        // como estão: quem chama tenta de novo depois.
+        let bytes = match read_file(&path, self.object_file_limit(max), "objeto") {
+            Ok(b) => b,
+            Err(RepoError::FileMissing(_)) => return Err(RepoError::ObjectMissing(id.to_hex())),
+            Err(RepoError::Envelope(_)) => return Err(RepoError::ObjectCorrupt(id.to_hex())),
+            Err(e) => return Err(e),
+        };
+        let (plain, envelope_id) = self
+            .open_record(Kind::Object, &id.to_hex(), &bytes, max as usize)
+            .map_err(|_| RepoError::ObjectCorrupt(id.to_hex()))?;
+        if self.chunk_id(&plain, envelope_id) != id {
+            return Err(RepoError::ObjectCorrupt(id.to_hex()));
+        }
+        Ok(())
     }
 
     /// Identificadores dos snapshots com registro de commit (nomes válidos),

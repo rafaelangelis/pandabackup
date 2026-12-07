@@ -50,6 +50,10 @@ pub enum KeepRule {
     /// Data no futuro (relógio errado quando foi feito): fica e não entra
     /// na contagem, para não tomar o lugar dos backups de verdade.
     FutureDate,
+    /// Gravado num ciclo com atividade suspeita (alerta aberto ou ataque
+    /// confirmado, Fase 11): fica e não entra na contagem, para cópias
+    /// cifradas não empurrarem os backups bons para fora.
+    Suspect,
 }
 
 /// Datas até este tanto à frente do relógio ainda contam como normais.
@@ -80,6 +84,8 @@ pub struct Candidate {
     pub source_label: Option<String>,
     pub committed_at: String,
     pub degraded: bool,
+    /// De um alerta de atividade aberto ou confirmado (Fase 11).
+    pub suspect: bool,
 }
 
 /// Formato de data/hora do catálogo. Falha (ano fora de 0000–9999) é
@@ -153,13 +159,26 @@ pub fn evaluate(
             .map(|s| parse_utc(&s.committed_at).is_some_and(|t| t > future_limit))
             .collect();
         // O mais recente da pasta fica sempre, mesmo danificado; data no
-        // futuro não toma o lugar dele.
-        let newest = future.iter().position(|f| !f).unwrap_or(0);
+        // futuro e snapshot suspeito não tomam o lugar dele.
+        let newest = snaps
+            .iter()
+            .zip(&future)
+            .position(|(s, f)| !f && !s.suspect)
+            .unwrap_or(0);
         rules[newest].push(KeepRule::Newest);
         // Datas válidas dos que entram na contagem.
         let mut dated: Vec<(usize, OffsetDateTime, Date)> = Vec::new();
         let mut intact_seen = false;
         for (i, s) in snaps.iter().enumerate() {
+            if s.suspect {
+                if i != newest {
+                    rules[i].push(KeepRule::Suspect);
+                }
+                if s.degraded {
+                    rules[i].push(KeepRule::Degraded);
+                }
+                continue;
+            }
             if future[i] {
                 rules[i].push(KeepRule::FutureDate);
                 if s.degraded {
@@ -239,6 +258,7 @@ pub fn evaluate(
 /// índice incompleto) o snapshot vira uma linha só dele: é o mais recente
 /// dela e fica.
 fn candidates(catalog: &Catalog, repository_id: &str) -> Result<Vec<Candidate>, EngineError> {
+    let suspect = catalog.suspect_snapshots(repository_id)?;
     Ok(catalog
         .history_snapshots(repository_id)?
         .into_iter()
@@ -246,6 +266,7 @@ fn candidates(catalog: &Catalog, repository_id: &str) -> Result<Vec<Candidate>, 
             let committed_at = h.committed_at?;
             Some(Candidate {
                 line: h.line.unwrap_or_else(|| format!("snap:{}", h.id)),
+                suspect: suspect.contains(&h.id),
                 id: h.id,
                 source_label: h.source_label,
                 committed_at,
@@ -376,6 +397,7 @@ pub fn apply(
     repo: &Repository,
     now: OffsetDateTime,
 ) -> Result<Marked, EngineError> {
+    crate::security::refuse_if_frozen(catalog, repo.id())?;
     let policy = stored_policy(catalog, repo.id())?;
     let preview = preview_with(catalog, repo, &policy, now)?;
     let marked_at = utc_text(now)?;
@@ -422,6 +444,7 @@ pub fn forget(
     include_newest: bool,
     now: OffsetDateTime,
 ) -> Result<Marked, EngineError> {
+    crate::security::refuse_if_frozen(catalog, repo.id())?;
     let all = candidates(catalog, repo.id())?;
     let Some(target) = all.iter().find(|c| c.id == snapshot_id) else {
         return Err(EngineError::Retention(
@@ -700,6 +723,9 @@ pub fn collect_garbage(
     now: OffsetDateTime,
 ) -> Result<GcReport, EngineError> {
     refuse_two_places(opened)?;
+    // Congelado (alerta aberto ou pedido): nem as sobras saem. Um commit
+    // apagado por um ataque deixa os dados dele como "sobra".
+    crate::security::refuse_if_frozen(catalog, opened.repo.id())?;
     let repo = &mut opened.repo;
     let pending = catalog.pending_removals(repo.id())?;
     let (due_ids, next) = due(&pending, now);
@@ -796,6 +822,7 @@ mod tests {
             source_label: None,
             committed_at: at.into(),
             degraded: false,
+            suspect: false,
         }
     }
 
@@ -955,6 +982,29 @@ mod tests {
         // O danificado não ocupa vaga de "últimos 2": o velho entra.
         assert!(by_id["velho"].rules.contains(&KeepRule::Last));
         assert!(by_id["novo"].rules.contains(&KeepRule::Newest));
+    }
+
+    #[test]
+    fn suspect_snapshots_stay_without_counting_nor_being_the_newest() {
+        let mut cs = vec![
+            cand("velho", "L", "2026-01-01T00:00:00.000000Z"),
+            cand("bom", "L", "2026-02-01T00:00:00.000000Z"),
+            cand("atacado", "L", "2026-03-01T00:00:00.000000Z"),
+        ];
+        cs[2].suspect = true;
+        let p = RetentionPolicy {
+            keep_last: Some(1),
+            ..RetentionPolicy::default()
+        };
+        let ds = evaluate(&p, &cs, now(), &utc_date);
+        let by_id: HashMap<&str, &RetentionDecision> =
+            ds.iter().map(|d| (d.snapshot_id.as_str(), d)).collect();
+        assert!(by_id["atacado"].keep);
+        assert!(by_id["atacado"].rules.contains(&KeepRule::Suspect));
+        assert!(!by_id["atacado"].rules.contains(&KeepRule::Newest));
+        // O de antes do ataque é o "mais recente" e ocupa a vaga.
+        assert!(by_id["bom"].rules.contains(&KeepRule::Newest));
+        assert!(!by_id["velho"].keep);
     }
 
     #[test]

@@ -2,14 +2,16 @@
 //! decide quando rodar um ciclo e trata pastas que somem e voltam.
 
 use crate::MonitorError;
-use panda_catalog::{Catalog, GapReason, MonitorState, MonitoredFolder};
+use panda_catalog::{AlertKind, Catalog, GapReason, MonitorState, MonitoredFolder, PauseReason};
+use panda_engine::activity::{ActivityExclusions, Thresholds, assess};
 use panda_engine::{
     EngineError, FolderBackup, FolderBackupResult, VssMode, backup_folder, open_repository_with,
+    security,
 };
 use panda_fs_windows::identity::{FileIdentity, identity_of};
 use panda_fs_windows::watch::{DEFAULT_BUFFER_BYTES, DirWatcher, WatchMessage};
-use panda_repository::Name;
 use panda_repository::format::path_key;
+use panda_repository::{Id, Name, RepoError};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,14 +31,17 @@ pub enum CrashPoint {
     SnapshotCommitted,
     /// Ciclo fechado (fila limpa).
     CycleFinished,
+    /// Alerta de atividade gravado (com a pausa); o ciclo ainda não fechou.
+    AlertRecorded,
 }
 
 #[cfg(feature = "fault-injection")]
 impl CrashPoint {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::EventsPersisted,
         Self::SnapshotCommitted,
         Self::CycleFinished,
+        Self::AlertRecorded,
     ];
 
     pub fn name(self) -> &'static str {
@@ -44,6 +49,7 @@ impl CrashPoint {
             Self::EventsPersisted => "events_persisted",
             Self::SnapshotCommitted => "snapshot_committed",
             Self::CycleFinished => "cycle_finished",
+            Self::AlertRecorded => "alert_recorded",
         }
     }
 
@@ -65,6 +71,12 @@ pub struct MonitorOptions {
     pub unavailable_poll: Duration,
     /// Espera quando o repositório está ocupado por outro processo.
     pub busy_retry: Duration,
+    /// De quanto em quanto tempo a pausa de cada pasta é relida (a CLI
+    /// pausa e retoma em outro processo).
+    pub pause_poll: Duration,
+    /// Silêncio, depois de arquivos do repositório mudarem ou sumirem,
+    /// antes de conferi-los (Fase 11).
+    pub repo_check_delay: Duration,
     /// Novas tentativas para arquivos em uso / erros: começa aqui, dobra,
     /// até o máximo.
     pub retry_min: Duration,
@@ -99,6 +111,8 @@ impl MonitorOptions {
             heartbeat: Duration::from_secs(30),
             unavailable_poll: Duration::from_secs(30),
             busy_retry: Duration::from_secs(5),
+            pause_poll: Duration::from_secs(5),
+            repo_check_delay: Duration::from_secs(2),
             retry_min: Duration::from_secs(30),
             retry_max: Duration::from_secs(15 * 60),
             credentials: HashMap::new(),
@@ -128,6 +142,7 @@ enum Point {
     EventsPersisted,
     SnapshotCommitted,
     CycleFinished,
+    AlertRecorded,
 }
 #[cfg(feature = "fault-injection")]
 use CrashPoint as Point;
@@ -178,6 +193,22 @@ pub enum Notice {
         code: &'static str,
         message: String,
     },
+    /// Atividade suspeita numa pasta, ou dano no repositório (Fase 11).
+    Alert {
+        /// `None` = alerta do repositório.
+        folder: Option<String>,
+        alert_id: String,
+        kind: AlertKind,
+        reasons: Vec<String>,
+    },
+    /// Pasta pausada: os avisos continuam na fila, sem backup.
+    Paused {
+        folder: String,
+        reason: PauseReason,
+    },
+    Resumed {
+        folder: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -214,6 +245,59 @@ struct Live {
     error_delay: Duration,
     next_poll: Instant,
     queue_full_noted: bool,
+    /// Pausada (manual ou por alerta): sem ciclos.
+    paused: bool,
+    next_pause_check: Instant,
+}
+
+/// Vigia da pasta de um repositório: arquivos de `objects\`, `manifests\`
+/// e `commits\` não mudam depois de gravados, e só a coleta os apaga.
+/// Mudança ou sumiço dispara uma conferência (Fase 11).
+struct RepoWatch {
+    path: PathBuf,
+    watcher: Option<DirWatcher>,
+    /// Objetos alterados ou apagados (nome = identificador).
+    touched: HashSet<String>,
+    /// Commits/manifests tocados ou eventos perdidos: abrir e sincronizar.
+    dirty: bool,
+    last_event: Option<Instant>,
+    hold_until: Option<Instant>,
+    next_start: Instant,
+    /// Até quando avisos de "alterado" são das gravações do próprio
+    /// monitor (arquivo novo sendo escrito): ignorados. Sumiço e
+    /// renomeação nunca são ignorados.
+    own_until: Option<Instant>,
+    /// Aberturas seguidas que falharam (sem ser "ocupado").
+    open_failures: u32,
+}
+
+/// Aberturas seguidas que falham antes de virar alerta (uma pasta de rede
+/// que cai por segundos não é ataque).
+const OPEN_FAILURES_BEFORE_ALERT: u32 = 3;
+
+/// O que um aviso do vigia do repositório pede.
+fn repo_touch(path: &[u16], action: &str) -> Option<Option<String>> {
+    if !matches!(action, "removed" | "modified" | "renamed_old") {
+        return None;
+    }
+    let text = String::from_utf16_lossy(path);
+    let parts: Vec<&str> = text.split('\\').filter(|c| !c.is_empty()).collect();
+    let first = parts.first().map(|c| c.to_ascii_lowercase());
+    match (first.as_deref(), parts.len()) {
+        (Some("objects"), 3) => Some(Some(parts[2].to_owned())),
+        // A pasta de um prefixo "alterada" = um arquivo dentro dela mudou
+        // (o aviso do arquivo vem junto); sumida ou renomeada = sincronizar.
+        (Some("objects"), 2) if action == "modified" => None,
+        (Some("objects" | "manifests" | "commits" | "keys"), _) => Some(None),
+        // Cabeçalho e chave do índice (formato 2); o lock muda sempre.
+        (Some(name), 1)
+            if name.eq_ignore_ascii_case(panda_repository::HEADER_FILE)
+                || name.eq_ignore_ascii_case(panda_repository::KEY_FILE) =>
+        {
+            Some(None)
+        }
+        _ => None,
+    }
 }
 
 /// Chave (sem maiúsculas) de um caminho relativo vindo do vigia.
@@ -244,6 +328,7 @@ struct Runner<'a> {
     notify: &'a mut dyn FnMut(Notice),
     tx: mpsc::Sender<(usize, WatchMessage)>,
     lives: Vec<Live>,
+    repos: Vec<RepoWatch>,
     summary: RunSummary,
 }
 
@@ -298,11 +383,33 @@ pub fn run(
             error_delay: opts.retry_min,
             next_poll: now,
             queue_full_noted: false,
+            paused: false,
+            next_pause_check: now,
             root,
             repo_path,
             rec,
         });
     }
+    let mut repo_paths: Vec<PathBuf> = Vec::new();
+    for l in &lives {
+        if !repo_paths.contains(&l.repo_path) {
+            repo_paths.push(l.repo_path.clone());
+        }
+    }
+    let repos = repo_paths
+        .into_iter()
+        .map(|path| RepoWatch {
+            path,
+            watcher: None,
+            touched: HashSet::new(),
+            dirty: false,
+            last_event: None,
+            hold_until: None,
+            next_start: now,
+            own_until: None,
+            open_failures: 0,
+        })
+        .collect();
     let (tx, rx) = mpsc::channel();
     let mut r = Runner {
         catalog,
@@ -311,6 +418,7 @@ pub fn run(
         notify,
         tx,
         lives,
+        repos,
         summary: RunSummary::default(),
     };
     let result = r.main_loop(&rx);
@@ -325,6 +433,9 @@ impl Runner<'_> {
     ) -> Result<(), MonitorError> {
         for i in 0..self.lives.len() {
             self.startup(i)?;
+        }
+        for r in 0..self.repos.len() {
+            self.start_repo_watch(r);
         }
         let mut next_beat = Instant::now();
         while !self.stop.load(Ordering::SeqCst) {
@@ -342,6 +453,12 @@ impl Runner<'_> {
                 }
                 self.step(i)?;
             }
+            for r in 0..self.repos.len() {
+                if self.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                self.step_repo(r)?;
+            }
             if Instant::now() >= next_beat {
                 for l in &self.lives {
                     self.catalog.monitor_heartbeat(&l.rec.id)?;
@@ -353,6 +470,11 @@ impl Runner<'_> {
     }
 
     fn shutdown(&mut self) {
+        for w in &mut self.repos {
+            if let Some(watcher) = w.watcher.take() {
+                watcher.stop();
+            }
+        }
         for l in &mut self.lives {
             if let Some(w) = l.watcher.take() {
                 w.stop();
@@ -401,7 +523,176 @@ impl Runner<'_> {
             self.gap(i, &since, Some(&now), reason)?;
         }
         self.catalog.monitor_heartbeat(&id)?;
-        self.poll_root(i)
+        self.poll_root(i)?;
+        self.refresh_pause(i)?;
+        Ok(())
+    }
+
+    /// Relê a pausa da pasta (a CLI pausa e retoma em outro processo).
+    /// Devolve se está pausada.
+    fn refresh_pause(&mut self, i: usize) -> Result<bool, MonitorError> {
+        let id = self.lives[i].rec.id.clone();
+        let p = self.catalog.folder_pause(&id)?;
+        self.lives[i].next_pause_check = Instant::now() + self.opts.pause_poll;
+        let paused = p.is_some();
+        if paused != self.lives[i].paused {
+            self.lives[i].paused = paused;
+            let folder = self.folder(i);
+            match p {
+                Some(p) => (self.notify)(Notice::Paused {
+                    folder,
+                    reason: p.reason,
+                }),
+                None => {
+                    // A fila acumulada vira backup na retomada.
+                    self.lives[i].reconcile_due = true;
+                    (self.notify)(Notice::Resumed { folder });
+                }
+            }
+        }
+        Ok(paused)
+    }
+
+    fn notify_repo_alert(&mut self, alert_id: &str, reasons: Vec<String>) {
+        (self.notify)(Notice::Alert {
+            folder: None,
+            alert_id: alert_id.to_owned(),
+            kind: AlertKind::Repository,
+            reasons,
+        });
+    }
+
+    /// O repositório parou de abrir depois de avisos na pasta dele
+    /// (cabeçalho, chaves ou a pasta apagados ou cifrados): alerta.
+    fn repo_unopenable(&mut self, path: &Path, code: &str, msg: &str) -> Result<(), MonitorError> {
+        let Some(repo_id) = self
+            .lives
+            .iter()
+            .find(|l| l.repo_path == path)
+            .map(|l| l.rec.repository_id.clone())
+        else {
+            return Ok(());
+        };
+        let files = [(
+            "(repositório)".to_owned(),
+            format!("o repositório não abre mais [{code}]: {msg}"),
+        )];
+        if let Some(a) = security::record_repository_alert(self.catalog, &repo_id, &[], &files)? {
+            self.notify_repo_alert(&a.id, vec![format!("o repositório não abre mais [{code}]")]);
+        }
+        Ok(())
+    }
+
+    fn start_repo_watch(&mut self, r: usize) {
+        let base = self.lives.len();
+        let tx = self.tx.clone();
+        let w = &mut self.repos[r];
+        if w.watcher.is_some() {
+            return;
+        }
+        match DirWatcher::start(&w.path, self.opts.watcher_buffer, move |m| {
+            let _ = tx.send((base + r, m));
+        }) {
+            Ok(watcher) => {
+                w.watcher = Some(watcher);
+                // Pode ter mudado algo enquanto ninguém vigiava.
+                w.dirty = true;
+            }
+            Err(e) => {
+                w.next_start = Instant::now() + self.opts.unavailable_poll;
+                tracing::warn!(error = %e, "pasta do repositório não pôde ser vigiada; nova tentativa");
+            }
+        }
+    }
+
+    fn step_repo(&mut self, r: usize) -> Result<(), MonitorError> {
+        let now = Instant::now();
+        if self.repos[r].watcher.is_none() && now >= self.repos[r].next_start {
+            self.start_repo_watch(r);
+        }
+        let w = &self.repos[r];
+        let pending = w.dirty || !w.touched.is_empty();
+        let waiting = w.hold_until.is_some_and(|t| now < t)
+            || w.last_event
+                .is_some_and(|t| now - t < self.opts.repo_check_delay);
+        if !pending || waiting {
+            return Ok(());
+        }
+        self.check_repo(r)
+    }
+
+    /// Abre o repositório (a sincronização acusa snapshot que passou a ter
+    /// problema) e confere os objetos tocados.
+    fn check_repo(&mut self, r: usize) -> Result<(), MonitorError> {
+        let path = self.repos[r].path.clone();
+        let creds = self
+            .opts
+            .credentials
+            .get(&path)
+            .cloned()
+            .unwrap_or_default();
+        let opened = match open_repository_with(self.catalog, &path, &creds) {
+            Ok(o) => {
+                self.repos[r].open_failures = 0;
+                o
+            }
+            Err(e) if e.code() == "repo.busy" => {
+                self.repos[r].hold_until = Some(Instant::now() + self.opts.busy_retry);
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    code = e.code(),
+                    "conferência do repositório falhou; nova tentativa"
+                );
+                let w = &mut self.repos[r];
+                w.open_failures += 1;
+                w.hold_until = Some(Instant::now() + self.opts.retry_min);
+                if w.open_failures == OPEN_FAILURES_BEFORE_ALERT {
+                    self.repo_unopenable(&path, e.code(), &e.to_string())?;
+                }
+                return Ok(());
+            }
+        };
+        if let Some(a) = opened.sync.alert_id.clone() {
+            let n = opened.sync.newly_damaged.len();
+            self.notify_repo_alert(&a, vec![format!("{n} snapshot(s) passaram a ter problema")]);
+        }
+        let touched = std::mem::take(&mut self.repos[r].touched);
+        let mut bad = Vec::new();
+        let mut retry = HashSet::new();
+        for name in touched {
+            let Some(id) = Id::parse(&name) else { continue };
+            match opened.repo.check_object_file(id) {
+                // Sumiço: a sincronização já conferiu quem usa o objeto (a
+                // coleta apaga os que ninguém usa).
+                Ok(()) | Err(RepoError::ObjectMissing(_)) => {}
+                Err(RepoError::ObjectCorrupt(_)) => bad.push((
+                    format!("objects\\{}\\{name}", &name[..2]),
+                    "objeto alterado: o conteúdo não confere com o nome".to_owned(),
+                )),
+                Err(e) => {
+                    tracing::warn!(code = e.code(), "objeto ilegível agora; nova tentativa");
+                    retry.insert(name);
+                }
+            }
+        }
+        let w = &mut self.repos[r];
+        w.dirty = false;
+        if !retry.is_empty() {
+            w.touched = retry;
+            w.hold_until = Some(Instant::now() + self.opts.retry_min);
+        }
+        if let Some(a) =
+            security::record_repository_alert(self.catalog, opened.repo.id(), &[], &bad)?
+        {
+            let n = bad.len();
+            self.notify_repo_alert(
+                &a.id,
+                vec![format!("{n} arquivo(s) do repositório alterado(s)")],
+            );
+        }
+        Ok(())
     }
 
     /// Procura a pasta: mesma identidade → ativa; outra → recusa; ausente
@@ -505,6 +796,39 @@ impl Runner<'_> {
         let now = Instant::now();
         for (i, m) in msgs {
             if i >= self.lives.len() {
+                let Some(w) = self.repos.get_mut(i - self.lives.len()) else {
+                    continue;
+                };
+                match m {
+                    WatchMessage::Changes(list) => {
+                        let own = w.own_until.is_some_and(|t| now < t);
+                        for c in list {
+                            if own && c.action.as_str() == "modified" {
+                                continue;
+                            }
+                            match repo_touch(&c.path, c.action.as_str()) {
+                                Some(Some(name)) => {
+                                    w.touched.insert(name);
+                                }
+                                Some(None) => w.dirty = true,
+                                None => continue,
+                            }
+                            w.last_event = Some(now);
+                        }
+                    }
+                    WatchMessage::Overflow => {
+                        w.dirty = true;
+                        w.last_event = Some(now);
+                    }
+                    WatchMessage::Failed(code) => {
+                        if let Some(watcher) = w.watcher.take() {
+                            watcher.stop();
+                        }
+                        w.dirty = true;
+                        w.next_start = now;
+                        tracing::warn!(code, "vigia do repositório parou; reiniciando");
+                    }
+                }
                 continue;
             }
             match m {
@@ -601,8 +925,11 @@ impl Runner<'_> {
                         Err(e) => return self.go_unavailable(i, e.to_string()),
                     }
                 }
+                if now >= self.lives[i].next_pause_check {
+                    self.refresh_pause(i)?;
+                }
                 let l = &self.lives[i];
-                if l.hold_until.is_some_and(|t| now < t) {
+                if l.paused || l.hold_until.is_some_and(|t| now < t) {
                     return Ok(());
                 }
                 let quiet = l.last_event.is_none_or(|t| now - t >= l.stability);
@@ -612,7 +939,14 @@ impl Runner<'_> {
                     || (quiet && l.retry_at.is_some_and(|t| now >= t))
                     || now >= l.next_reconcile;
                 if due {
-                    self.cycle(i)?;
+                    let r = self.cycle(i);
+                    // Os avisos das gravações deste ciclo chegam depois dele.
+                    let path = self.lives[i].repo_path.clone();
+                    let until = Instant::now() + self.opts.repo_check_delay;
+                    if let Some(w) = self.repos.iter_mut().find(|w| w.path == path) {
+                        w.own_until = Some(until);
+                    }
+                    r?;
                 }
                 Ok(())
             }
@@ -660,7 +994,15 @@ impl Runner<'_> {
             Ok(_) => return self.go_mismatch(i),
             Err(e) => return self.go_unavailable(i, e.to_string()),
         }
+        // Pausada agora há pouco (outro processo)?
+        if self.refresh_pause(i)? {
+            return Ok(());
+        }
         self.summary.cycles += 1;
+        let sec = self.catalog.folder_security(&id)?;
+        let exclusions =
+            ActivityExclusions::new(&sec.excluded_extensions, &sec.excluded_subfolders);
+        let thresholds = Thresholds::for_sensitivity(sec.sensitivity);
         let watermark = self.catalog.monitor_event_watermark(&id)?;
         let dirty: HashSet<Vec<Vec<u16>>> = match watermark {
             Some(w) => self
@@ -678,7 +1020,16 @@ impl Runner<'_> {
             .cloned()
             .unwrap_or_default();
         let mut repo = match open_repository_with(self.catalog, &repo_path, &creds) {
-            Ok(o) => o.repo,
+            Ok(o) => {
+                if let Some(a) = &o.sync.alert_id {
+                    let n = o.sync.newly_damaged.len();
+                    self.notify_repo_alert(
+                        a,
+                        vec![format!("{n} snapshot(s) passaram a ter problema")],
+                    );
+                }
+                o.repo
+            }
             Err(e) if e.code() == "repo.busy" => {
                 self.lives[i].hold_until = Some(Instant::now() + self.opts.busy_retry);
                 return Ok(());
@@ -697,6 +1048,10 @@ impl Runner<'_> {
                 ),
             );
         }
+        let base_committed_at = match &self.lives[i].rec.last_snapshot_id {
+            Some(s) => self.catalog.snapshot(s)?.and_then(|r| r.committed_at),
+            None => None,
+        };
         let base = match self.lives[i].rec.last_snapshot_id.clone() {
             Some(s) => match repo.read_snapshot(&s) {
                 Ok((_, m)) => Some(m),
@@ -719,6 +1074,7 @@ impl Runner<'_> {
             only_if_changed: base.is_some(),
             stop: Some(self.stop),
             vss,
+            activity: Some(&exclusions),
         };
         let result = backup_folder(self.catalog, &mut repo, &req, &self.opts.app_version);
         drop(repo);
@@ -742,9 +1098,38 @@ impl Runner<'_> {
             }
             FolderBackupResult::Unchanged { .. } => None,
         };
-        self.catalog
-            .finish_monitor_cycle(&id, snapshot.as_deref(), watermark)?;
-        self.opts.crash_if(Point::CycleFinished);
+        // Atividade suspeita: alerta, pausa e fechamento do ciclo numa
+        // transação só.
+        let mut alert = None;
+        if let FolderBackupResult::Committed(o) = &outcome
+            && let Some(signals) = &o.activity
+        {
+            let a = assess(signals, thresholds);
+            if a.suspicious {
+                let repo_id = self.lives[i].rec.repository_id.clone();
+                match security::record_activity_alert(
+                    self.catalog,
+                    &repo_id,
+                    &id,
+                    &folder,
+                    &o.snapshot_id,
+                    base_committed_at.as_deref(),
+                    watermark,
+                    &a,
+                ) {
+                    Ok(opened) => {
+                        self.opts.crash_if(Point::AlertRecorded);
+                        alert = Some((opened.id, a.reasons));
+                    }
+                    Err(e) => return self.error(i, e.code(), e.to_string()),
+                }
+            }
+        }
+        if alert.is_none() {
+            self.catalog
+                .finish_monitor_cycle(&id, snapshot.as_deref(), watermark)?;
+            self.opts.crash_if(Point::CycleFinished);
+        }
         if vss != VssMode::Never {
             let report = match &outcome {
                 FolderBackupResult::Committed(o) => &o.vss,
@@ -790,6 +1175,20 @@ impl Runner<'_> {
         let l = &mut self.lives[i];
         if let Some(s) = snapshot {
             l.rec.last_snapshot_id = Some(s);
+        }
+        if let Some((alert_id, reasons)) = alert {
+            l.paused = true;
+            (self.notify)(Notice::Alert {
+                folder: Some(folder.clone()),
+                alert_id,
+                kind: AlertKind::Activity,
+                reasons,
+            });
+            (self.notify)(Notice::Paused {
+                folder,
+                reason: PauseReason::Alert,
+            });
+            return Ok(());
         }
         l.reconcile_due = false;
         l.queue_full_noted = false;

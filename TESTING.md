@@ -73,7 +73,7 @@ otimizar sem baseline.
 -   Formato e migrações documentados.
 -   Instalador/atualizador verificados.
 
-## 10. Cobertura atual (Fases 1–10)
+## 10. Cobertura atual (Fases 1–11)
 
 Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 (ou `scripts/ci-local.ps1` para tudo).
@@ -152,6 +152,15 @@ Executar: `cargo test --workspace` e `pnpm test` em `apps/desktop`
 | Monitor × coleta (Fase 10) | com uma coleta segurando o repositório, o monitor só adia o ciclo (sem erro, sem gravar), e copia a alteração assim que ele é liberado |
 | CLI retenção (Fase 10) | `repo retencao definir/mostrar/previa/aplicar`, `repo esquecer [--desfazer]`, `repo gc [--simular]` ponta a ponta: sem regras recusado, limites dos argumentos, prévia não marca, mais recente recusado, desfazer sem senha, coleta dentro do prazo não remove, depois do prazo remove 1 e diz que as cópias não mudaram, `verify --full`, lista e restauração dos que ficam |
 | Catálogo v10 (Fase 10) | migração v9 → v10 com destinos S3 e snapshots preservados (e v7/v8 direto); regras ida e volta com os limites; marca guarda o primeiro prazo e pode ser desfeita até a remoção; marca de snapshot desconhecido/de outro repositório não marca nada; concluir a remoção tira o snapshot, métricas e índices do catálogo e solta a pasta monitorada |
+| Detecção: sinais (Fase 11) | entropia; assinaturas; amostragem pelo `Sampler` igual ao lido; exceções; volume exige número **e** percentual; bilhete sozinho não alerta (só corrobora); extensão nunca vista só conta com arquivos sumidos (≥ metade) |
+| Laboratório de ataque (Fase 11) | pasta de usuário (6 pastas × 10 arquivos: txt, csv, md, docx, xlsx, pptx, jpg, png, pdf) cifrada com **XChaCha20 real** (`panda-crypto`) de 4 formas — no lugar, extensão acrescentada + original apagado, nome aleatório com extensão nova + bilhete em cada pasta, só os primeiros 16 KiB (tamanho igual): todas alertam nas 3 sensibilidades, com as contagens exatas (60 arquivos; 36 de tipo + 24 de texto quando no lugar); ataque pequeno (10 arquivos) só alerta na sensibilidade alta |
+| Falsos positivos (Fase 11) | sem alerta na sensibilidade **alta**: descompactar 150 arquivos; `cargo clean` + build (160 binários somem e voltam com outro nome); primeiro build com tipos binários novos; `git checkout` + `git gc`; renomear 120 fotos; baixar 120 compactados/downloads incompletos; editar 60 planilhas com arquivos de trava `~$`; compactar uma pasta e apagá-la; o mesmo `LICENSE` em 80 pastas novas. Cofre cifrado do próprio usuário **alerta** (esperado) e deixa de alertar com exceção por extensão ou subpasta |
+| Monitor × ataque (Fase 11) | cada ataque do laboratório com o monitor rodando: alerta de atividade com evidências (caminhos relativos), snapshot do ciclo gravado e marcado, pasta pausada (mudança nova vai para a fila, sem backup), exclusões congeladas (`security.frozen`), **restauração do snapshot de antes igual ao original byte a byte**; falso positivo retoma e a fila vira backup sem novo alerta; ataque confirmado mantém o snapshot suspeito e a retomada exige o repositório aberto. **Queda do processo** logo depois do alerta (ponto `AlertRecorded`, processo filho): alerta, pausa e ciclo fechados juntos; reiniciado continua pausado sem novo backup nem novo alerta |
+| Alarme do repositório (Fase 11) | o próprio backup não dispara alarme; um byte alterado num objeto → alerta de repositório (evidência `repository_file`); commit apagado → snapshot com problema entra no **mesmo** alerta (`repository_damage`); coleta legítima com o monitor rodando (commit, manifest e objetos apagados) → nenhum alarme; `check_object_file` nos 3 formatos: íntegro, sumido, byte alterado e **objeto trocado por outro válido** |
+| Decisões (Fase 11) | resolver só com o repositório do alerta aberto (`security.wrong_repository`), uma vez só (`security.alert_not_open`), alerta desconhecido; congelamento manual soma com alertas (descongelar não libera com alerta aberto); retenção: snapshot suspeito mantido, fora da contagem e nunca "o mais recente"; dano novo congela a coleta (teste da Fase 10 atualizado) |
+| CLI segurança (Fase 11) | repositório cifrado, ponta a ponta: `seguranca config` (por caminho, normaliza `.HC` e `Cofre\`), alerta e pausa no console do `monitor run`, `seguranca status` (código de saída 2 com alerta aberto, evidências, último backup antes do alerta + comando de restauração), `monitor status` com a pausa, `repo gc` recusado e `--simular` avisando, `monitor retomar` recusado com alerta aberto, `resolver` com senha errada recusado, `--ataque` com a senha, retomar com senha, pausa manual sem senha, `congelar`/`descongelar` (senha errada recusada), `auditoria listar` com os 7 tipos novos, `auditoria exportar` (cabeçalho, contagem, sem a pasta de dados, recusa sobrescrever); redação de caminhos/endereços (teste de unidade) |
+| Catálogo v11 (Fase 11) | migração v10 → v11 sem alertas; alerta de atividade pausa, congela e marca na mesma transação; confirmado mantém pausa e marca; alerta de repositório junta evidências novas no aberto; congelamento manual, pausa e ajustes ida e volta |
+| Revisão da Fase 11 | decidir com a abertura que acabou de achar dano novo é recusado e o resumo conta tudo o que o alerta juntou (`new_damage_found_while_opening_blocks_the_decision`); objeto preso durante a verificação completa não rebaixa nem alerta (`a_file_locked_by_another_program_is_not_damage`); queda entre o commit atacado e o alerta: os dois snapshots ficam suspeitos e o de antes restaura igual (`a_crash_between_the_commit_and_the_alert_marks_both_snapshots`, processo filho); cabeçalho do repositório apagado com o monitor rodando → alerta "não abre mais"; só a data mudou (planilhas que são HTML) → nada medido; `x.log` → `x.log.gz` sem alerta; sumidos de subpasta excluída não contam; retomar só desfaz a pausa conferida; `monitor remove` de pasta pausada por alerta recusado; `status --json` sai 2; retenção real (prévia) depois de ataque confirmado: o suspeito fica sem contar e o de antes do ataque é o mais recente; congelado recusa `retencao aplicar` e `esquecer` pela CLI; redação de caminhos com espaço, vírgula, `;`, parênteses e `//servidor` |
 
 Testes de mutação feitos na Fase 2 (código restaurado depois): sincronização
 sem marcar `pending` como `failed` → detectado pelo teste de quedas; commit
@@ -555,3 +564,81 @@ ADR-022). Mutações das proteções acrescentadas depois dela:
 | Sem proteção do último íntegro | morta (`the_newest_intact_snapshot_stays_when_the_newest_is_damaged` e outro) |
 | Interrupção dita como "nada foi apagado" | morta (`a_failure_at_any_deletion_leaves_the_remaining_snapshots_whole` e outro) |
 | Motor não registra o que saiu numa interrupção | morta (`an_interrupted_collection_records_at_once_what_left`) |
+
+Testes de mutação da Fase 11 (mesmo método; scripts no rascunho, cada
+mutação roda os testes que deveriam pegá-la numa cópia do projeto, e o
+arquivo é restaurado). 1ª rodada, no código antes da revisão: 27 de 29
+mortas.
+
+| Mutação | Resultado |
+|---|---|
+| Congelamento nunca recusa | morta |
+| Coleta sem conferir congelamento | morta |
+| Aplicar regras sem conferir congelamento | **sobreviveu** na 1ª rodada; testes da CLI agora tentam `retencao aplicar` e `esquecer` congelados: morta na 2ª |
+| Suspeito conta como normal na retenção | **sobreviveu** na 1ª rodada; o teste do monitor agora faz a prévia real depois de ataque confirmado: morta na 2ª |
+| Suspeito pode ser o mais recente | morta |
+| Volume sem o percentual | morta |
+| Volume sem o mínimo de arquivos | morta |
+| Bilhete sozinho abre alerta | morta |
+| Extensão nunca vista conta sem sumiço | morta |
+| Extensão nunca vista nunca conta | morta |
+| Sufixo acrescentado não conta | morta |
+| Tipo ≠ assinatura desligado | morta |
+| Texto aleatório desligado | morta |
+| Exceções ignoradas | morta |
+| Amostra só do começo (sem janelas) | morta |
+| Alerta sem pausar a pasta | morta |
+| Alerta sem fechar o ciclo | morta |
+| Monitor ignora a pausa | morta |
+| Monitor não mede atividade | morta (o filho do teste de queda esperava para sempre: ganhou prazo, agora falha sozinho) |
+| Falso positivo não retoma a pasta | morta |
+| Retomar após alerta sem abrir o repositório | morta |
+| Resolver sem conferir o repositório | morta |
+| Sincronização não abre alerta | morta |
+| Vigia do repositório ignora alteração | morta |
+| Objeto corrompido não é evidência | morta |
+| Objeto sumido é dano (coleta vira alarme) | morta |
+| Exportação sem esconder caminhos | morta |
+| Estado congelado ignora alertas abertos | morta |
+| Conferência do objeto (`check_object_file`) sempre íntegra | morta |
+
+2ª rodada, no código depois da revisão independente (as 2 sobreviventes
+e as proteções novas): **19 de 19 mortas**.
+
+| Mutação | Resultado |
+|---|---|
+| Aplicar regras sem conferir congelamento | morta |
+| Suspeito conta como normal na retenção | morta |
+| Esquecer sem conferir congelamento | morta |
+| Resolver com dano novo achado na mesma abertura | morta |
+| Resumo do alerta de repositório não refeito ao juntar | morta |
+| Retomar apaga qualquer pausa (sem conferir motivo/alerta) | morta |
+| Suspeitos sem o intervalo desde o snapshot-base | morta |
+| Alerta sem o commit do snapshot-base | morta |
+| Vigia ignora o cabeçalho do repositório | morta |
+| Repositório que não abre não alerta | morta |
+| Mede arquivo com o mesmo conteúdo (só a data mudou) | morta |
+| Assinatura válida conta como extensão nova | morta |
+| Sumidos das exceções contam | morta |
+| `io.unreadable_now` rebaixa o snapshot | morta |
+| Erro de leitura vira objeto corrompido | morta |
+| `monitor remove` tira a pausa do alerta | morta |
+| `seguranca status --json` sai 0 com alerta aberto | morta |
+| Exportação corta o caminho na vírgula | morta |
+| Ignora alteração do repositório fora da janela do próprio ciclo | morta |
+
+Medição da Fase 11 (release, HDD do computador de desenvolvimento,
+medianas de 3; backup incremental com todos os arquivos alterados, com
+e sem a medição de atividade):
+
+| Pasta | Sem medição | Com medição | Diferença |
+|---|---|---|---|
+| 2000 arquivos × 64 KiB | 14,723 s | 14,875 s | +1,0% |
+| 200 arquivos × 1 MiB | 2,628 s | 2,862 s | +8,9% |
+
+Alarme do repositório: abertura + sincronização 0,13–0,16 s (2000
+arquivos) e 0,02–0,03 s (200 arquivos); conferir um objeto tocado
+(`check_object_file`) 0,15–0,20 ms (objetos de 64 KiB) e 1,0–1,1 ms
+(objetos de 1 MiB), lendo o objeto inteiro. A diferença de +8,9% nos
+arquivos de 1 MiB não foi investigada nesta fase (fica como linha de base;
+não otimizar sem medir de novo).

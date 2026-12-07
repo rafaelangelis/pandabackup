@@ -116,6 +116,37 @@ repositório, cópia externa/imutabilidade remota quando disponível,
 auditoria e alertas. **Aceite:** falsos positivos tratados; ransomware
 não é declarado detectado sem evidências; repositório remoto com
 retenção validada.
+**Plano aprovado** (2026-12-06, ADR-023, 10 decisões), dividido em:
+**11** (esta) = detecção de atividade suspeita no backup do monitor,
+pausa da pasta, congelamento das exclusões do repositório enquanto
+houver alerta, alarme do repositório, auditoria exportável e alertas no
+console; snapshot suspeito gravado e marcado; resolver com o
+repositório aberto; migração 0011, sem dependências novas.
+**Aprovada** (2026-12-07), com as 8 decisões do relatório final: pausa
+sem lacuna (fila até retomar); bilhete só corrobora; `serde_json`
+dependência normal do motor e `panda-crypto` só nos testes; dano novo
+congela a coleta e resolver exige reabrir depois do dano; sem senha em
+repositório sem criptografia ou com chave lembrada (R79); `monitor
+remove` recusado com pausa de alerta; janela de 2 s das gravações do
+próprio monitor (R81); erro passageiro de leitura não é dano (R82).
+
+## Fase 11b --- Imutabilidade remota
+
+**Entregas:** destino S3 com versionamento/Object Lock e credencial sem
+permissão de apagar, validado num servidor real (não só no MinIO de
+teste); retenção remota conferida. **Aceite:** uma credencial do
+computador atacado não consegue apagar nem sobrescrever o que já foi
+enviado dentro do prazo; restauração a partir do remoto depois de
+"perder" o local.
+
+## Fase "Agente" --- Serviço Windows
+
+**Entregas:** serviço Windows com identidade própria, dono do
+repositório (o usuário comum só lê/restaura pelo serviço), início
+automático, ícone na bandeja, agendas (retenção, coleta, envio),
+alertas do Windows, helper do VSS (ADR-006). **Aceite:** um programa
+com os direitos do usuário não apaga o repositório local nem resolve
+alertas; monitor e alarme sempre ligados.
 
 ## Fase 12 --- Interface premium completa
 
@@ -123,6 +154,15 @@ retenção validada.
 restauração, segurança, relatórios, temas, acessibilidade e animações.
 **Aceite:** toda ação visual chama funcionalidade real; estados refletem
 o motor; movimento reduzido respeitado.
+
+## Fase "USN + R24" --- Journal e metadados NTFS
+
+**Entregas:** leitura do USN Journal pelo agente (retomada sem
+enumeração completa depois de desligado) e preservação de ACLs, streams
+alternativos e hard links (R24; muda o formato do manifest: migração,
+compatibilidade e rollback). **Aceite:** mudanças feitas com o monitor
+parado entram no backup sem varrer a pasta inteira (medição
+antes/depois); restauração devolve ACLs/streams/hard links conferidos.
 
 ## Fase 13 --- Qualidade e lançamento
 
@@ -134,7 +174,8 @@ críticas conhecidas; procedimento de migração e rollback.
 
 ## Ordem recomendada
 
-Fases 0 → 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12 → 13. Algumas
+Fases 0 → 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 11b → Agente →
+12 → USN + R24 → 13 (divisão aprovada em 2026-12-06, ADR-023). Algumas
 atividades de UI podem ocorrer em paralelo como protótipo, mas não devem
 ser apresentadas como recursos concluídos.
 

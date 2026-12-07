@@ -51,7 +51,11 @@ fn monitor_crash_child() {
 #[test]
 fn monitor_crash_at_every_point() {
     let exe = std::env::current_exe().unwrap();
-    for point in CrashPoint::ALL {
+    // A queda depois do alerta tem teste próprio (precisa de um ataque).
+    for point in CrashPoint::ALL
+        .into_iter()
+        .filter(|p| *p != CrashPoint::AlertRecorded)
+    {
         let env = Env::new();
         let src = env.src();
         std::fs::write(src.join("a.txt"), b"a").unwrap();

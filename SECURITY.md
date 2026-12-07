@@ -104,7 +104,91 @@ expostos a provedores. Não usar nome de arquivo como object key.
 Detecção por anomalias é heurística, não antivírus. Permitir pausa,
 alertas e recuperação. Não apagar histórico automaticamente durante
 suspeita. Para imutabilidade real, usar Object Lock/WORM ou retenção
-controlada por credenciais separadas no destino remoto.
+controlada por credenciais separadas no destino remoto (Fase 11b).
+
+### 8.0 Atividade suspeita e alarme do repositório (Fase 11, ADR-023)
+
+**O que é medido.** Só no backup **incremental do monitor** (há um
+snapshot-base), sobre os arquivos que o backup **releu**, com amostras
+tiradas durante a própria leitura (sem E/S extra): os primeiros 1024
+bytes e até três janelas de 4 KiB (início, meio, fim).
+
+| Sinal | Quando conta |
+|---|---|
+| Tipo não confere | Extensão com assinatura conhecida (≈30 tipos: Office, PDF, imagens, áudio/vídeo, compactados, executáveis, SQLite…), arquivo ≥ 1 KiB, início diferente da assinatura. Arquivos de trava do Office (`~$…`) não contam. |
+| Texto aleatório | Extensão de texto (`txt`, `csv`, `json`, fontes…) com alguma janela ≥ 7,5 bits/byte. |
+| Extensão nova | Arquivo **novo**, todas as janelas aleatórias, e: o nome sem a extensão já existia (sufixo acrescentado, `contrato.docx.cifrado`) **ou** a extensão nunca apareceu na pasta. Extensões nunca vistas só contam se sumiram pelo menos metade desse número de arquivos (troca, não criação). Vale o maior grupo. |
+| Mesmo arquivo em várias pastas | Mesmo conteúdo, novo, 1 B–64 KiB, em N pastas (bilhete de resgate). **Só corrobora**: sozinho nunca abre alerta. |
+
+**Limites** (por pasta; padrão média):
+
+| Sensibilidade | Arquivos | % dos lidos | Bilhete: pastas / arquivos |
+|---|---|---|---|
+| Baixa | 50 | 25% | 10 / 10 |
+| Média | 20 | 10% | 5 / 5 |
+| Alta | 10 | 5% | 3 / 3 |
+
+Alerta se (arquivos suspeitos ≥ limite **e** ≥ % dos lidos) **ou**
+(bilhete em ≥ N pastas **e** suspeitos ≥ mínimo do bilhete). Exceções
+por pasta (`seguranca config --excluir-extensao/--excluir-subpasta`)
+continuam com backup; só não contam.
+
+**O que acontece.** O snapshot do ciclo é **gravado** (nada se perde) e
+marcado como suspeito; a pasta é **pausada** (os avisos continuam na
+fila, sem backup); as **exclusões do repositório inteiro congelam**
+(aplicar regras, marcar e coletar são recusados com `security.frozen`;
+a coleta recusa até sobras, porque um commit apagado por ataque deixa
+os dados dele como "sobra"); o envio para cópias continua. O texto
+nunca diz "ransomware detectado": diz "atividade suspeita", com as
+contagens e até 20 exemplos por sinal (caminho **relativo**).
+
+**Decisão.** `seguranca resolver <id> --fui-eu|--ataque` **abre o
+repositório** (senha ou chave lembrada): um programa que só escreve no
+catálogo não resolve alerta. Falso positivo: o snapshot volta ao normal,
+a pasta retoma, a fila vira backup. Ataque confirmado: os snapshots do
+alerta ficam fora da contagem da retenção para sempre e a pasta segue
+pausada até `monitor retomar` (que também abre o repositório). O
+`seguranca status` mostra o último backup antes do alerta e o comando
+de restauração. Se a abertura feita para decidir encontra dano **novo**
+(que entra no mesmo alerta), a decisão é recusada
+(`security.alert_changed`): o usuário vê antes de decidir. `monitor
+remove` recusa uma pasta pausada por alerta. Num repositório **sem
+criptografia** (formatos 1 e 2) ou com a **chave lembrada**, abrir não
+pede nada: a exigência só vale de verdade com senha digitada (R79).
+
+**O que não conta.** Arquivo relido com o mesmo conteúdo do
+snapshot-base (só as datas mudaram); arquivo novo com a assinatura
+válida do próprio tipo (`x.log.gz`, `.zip` baixado) como "extensão
+nova"; arquivos sumidos de exceções. Um snapshot gravado por um ciclo
+que caiu entre o commit e o alerta também fica suspeito (o alerta guarda
+o commit do snapshot-base; os snapshots da pasta entre ele e o do alerta
+entram).
+
+**Alarme do repositório.** (1) Toda abertura sincroniza o catálogo: um
+snapshot que estava íntegro e passa a ter problema (arquivo sumido,
+alterado, commit apagado) abre alerta de repositório — vale para CLI,
+monitor e conferência. (2) Com o monitor rodando, a pasta do
+repositório é vigiada: alteração, renomeação ou sumiço em `objects\`,
+`manifests\`, `commits\` dispara, 2 s depois, a abertura (sincroniza) e
+a conferência de cada objeto tocado (`check_object_file`: lê, confere o
+envelope e o identificador). Objeto que **sumiu** e que nenhum snapshot
+usa é coleta legítima (ignorado); se algum snapshot o usa, a
+sincronização acusa. Novas evidências entram no alerta aberto do mesmo
+repositório. Também vigiados: `keys\`, o cabeçalho e `index.key`; se o
+repositório deixa de abrir (3 tentativas seguidas, sem ser "ocupado"),
+alerta "o repositório não abre mais". Erro de leitura passageiro
+(`io.unreadable_now`) não rebaixa snapshot nem alerta (R82). Avisos de
+"alterado" das gravações do próprio monitor são ignorados por 2 s
+depois de cada ciclo (R81). Sem monitor rodando, só a abertura seguinte percebe
+(decisão 9). Congelamento manual: `seguranca congelar` (sem senha: só
+protege) / `seguranca descongelar` (com senha).
+
+**Limites conhecidos** (RISKS R76–R81): ataque lento (abaixo do limite
+em cada ciclo); cifragem parcial que poupa o início e as janelas
+amostradas; ataque que preserva cabeçalhos; malware com os direitos do
+usuário pode apagar o repositório local, o catálogo, ou ler a senha
+quando digitada — a proteção contra isso é a cópia remota imutável
+(Fase 11b) e o agente com identidade própria (fase do agente).
 
 ## 8.1 Destinos (Fase 9)
 
@@ -200,6 +284,17 @@ controlada por credenciais separadas no destino remoto.
 Registrar alterações de configuração, restaurações, exclusões e falhas.
 Não registrar conteúdo nem segredos. Permitir exportação de diagnóstico
 com redaction.
+
+**Implementado (Fase 11).** `auditoria listar [--limite N]` mostra os
+eventos deste computador (o catálogo é cifrado). `auditoria exportar
+<arquivo>` grava um arquivo **novo** (nunca sobrescreve) com uma linha
+JSON por evento e um cabeçalho (`pathsRedacted`); por padrão caminhos
+de disco (`C:\…`), de rede (`\\servidor\…`) e endereços (`https://`,
+`sftp://`, `s3://`, `usuario@servidor`) viram `<caminho>`/`<endereço>`
+— sobra marcador a mais, nunca caminho a menos. `--com-caminhos` inclui
+tudo (decisão 8). Detalhes de auditoria nunca têm senha, chave nem
+conteúdo; alertas guardam só contagens no resumo e caminhos relativos
+nas evidências.
 
 ## 10. Revisão
 

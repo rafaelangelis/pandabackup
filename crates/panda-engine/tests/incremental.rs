@@ -56,6 +56,7 @@ fn incremental<'a>(
         only_if_changed: true,
         stop: None,
         vss: VssMode::Never,
+        activity: None,
     }
 }
 

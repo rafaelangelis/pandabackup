@@ -1,5 +1,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod lab;
+
 use panda_catalog::{Catalog, CatalogPaths};
 use std::path::{Path, PathBuf};
 

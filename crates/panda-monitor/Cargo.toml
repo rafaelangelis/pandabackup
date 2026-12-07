@@ -22,6 +22,9 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# Laboratório da Fase 11: cifragem real (XChaCha20) nos ataques simulados
+# dos testes; crate do próprio workspace.
+panda-crypto.workspace = true
 # Os testes de integração usam os pontos de queda deste próprio crate.
 panda-monitor = { workspace = true, features = ["fault-injection"] }
 panda-restore.workspace = true

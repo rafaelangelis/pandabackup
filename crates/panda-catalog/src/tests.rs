@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 10;
-const NEXT: u32 = 11;
+const LATEST: u32 = 11;
+const NEXT: u32 = 12;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -512,6 +512,10 @@ fn published_migration_checksums_are_frozen() {
         (
             10,
             "4ed539fa89c17bc32a6b829a2758dec32a450002db6103184a6bba3fe025e02a",
+        ),
+        (
+            11,
+            "288cd71c39890674ebcab3cbca0e44da219ad77e2ccc7fcbde07813fbe8ff979",
         ),
     ];
     for (version, expected) in frozen {
@@ -1311,13 +1315,13 @@ fn v7_catalog_migrates_to_the_latest_keeping_destinations() {
         })
         .unwrap();
     drop(cat);
-    // Um catálogo v7 vai direto para a versão atual (0008 a 0010).
+    // Um catálogo v7 vai direto para a versão atual (0008 a 0011).
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![8, 9, 10]);
+    assert_eq!(rep.migrations_applied, vec![8, 9, 10, 11]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v7-pre-v10-")
+            .starts_with("catalog-v7-pre-v11-")
     );
     assert_eq!(
         cat.destination(&d.id).unwrap().unwrap().location,
@@ -1487,11 +1491,11 @@ fn v8_catalog_migrates_to_the_latest_keeping_sftp_destinations() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![9, 10]);
+    assert_eq!(rep.migrations_applied, vec![9, 10, 11]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v8-pre-v10-")
+            .starts_with("catalog-v8-pre-v11-")
     );
     assert_eq!(cat.sftp_details(&d.id).unwrap().unwrap().auth, "password");
     assert_eq!(cat.s3_details(&d.id).unwrap(), None);
@@ -1709,7 +1713,7 @@ fn finishing_a_removal_takes_the_snapshot_and_its_indexes_out_of_the_catalog() {
 }
 
 #[test]
-fn v9_catalog_migrates_to_v10_keeping_s3_destinations_and_snapshots() {
+fn v9_catalog_migrates_to_the_latest_keeping_s3_destinations_and_snapshots() {
     let (_d, paths) = fresh();
     let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..9]).unwrap();
     cat.upsert_repository(REPO, "x", 3, "t").unwrap();
@@ -1735,15 +1739,242 @@ fn v9_catalog_migrates_to_v10_keeping_s3_destinations_and_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![10]);
+    assert_eq!(rep.migrations_applied, vec![10, 11]);
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v9-pre-v10-")
+            .starts_with("catalog-v9-pre-v11-")
     );
     assert_eq!(cat.s3_details(&d.id).unwrap().unwrap().bucket, "balde");
     assert!(cat.snapshot(S1).unwrap().is_some());
     assert_eq!(cat.retention_policy(REPO).unwrap(), None);
     assert!(cat.removals(REPO).unwrap().is_empty());
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+// ----------------------------------------------------------- segurança (0011)
+
+fn ev(signal: Signal, item: &str) -> Evidence {
+    Evidence {
+        signal,
+        item: item.into(),
+        detail: None,
+    }
+}
+
+fn activity<'a>(folder: &'a str, snapshot: &'a str, evidence: &'a [Evidence]) -> NewAlert<'a> {
+    NewAlert {
+        repository_id: REPO,
+        kind: AlertKind::Activity,
+        folder_id: Some(folder),
+        folder_path: Some(r"C:\Users\Ana\Documentos"),
+        snapshot_id: Some(snapshot),
+        summary: "{}",
+        evidence,
+        pause_folder: true,
+        close_cycle: false,
+        watermark: None,
+    }
+}
+
+#[test]
+fn an_activity_alert_pauses_the_folder_freezes_and_marks_the_snapshot() {
+    let (_d, cat) = retention_scene();
+    let folder = folder_for(&cat, r"C:\Users\Ana\Documentos");
+    cat.put_snapshots(&[committed_at(S1, T0)]).unwrap();
+    // 25 exemplos do mesmo sinal: só 20 ficam.
+    let many: Vec<Evidence> = (0..25)
+        .map(|i| ev(Signal::TypeMismatch, &format!("a{i}.pdf")))
+        .chain([ev(Signal::TextRandom, "notas.txt")])
+        .collect();
+    let a = cat.open_alert(&activity(&folder, S1, &many)).unwrap();
+    assert!(a.new);
+    assert_eq!(cat.alert_evidence(&a.id).unwrap().len(), 21);
+    let p = cat.folder_pause(&folder).unwrap().unwrap();
+    assert_eq!(p.reason, PauseReason::Alert);
+    assert_eq!(p.alert_id.as_deref(), Some(a.id.as_str()));
+    let f = cat.freeze_state(REPO).unwrap();
+    assert!(f.is_frozen() && f.manual_since.is_none());
+    assert_eq!(f.open_alerts, vec![a.id.clone()]);
+    assert!(cat.suspect_snapshots(REPO).unwrap().contains(S1));
+    // Pausa manual por cima de uma pausa por alerta não troca o motivo.
+    assert!(!cat.pause_folder(&folder).unwrap());
+    // Falso positivo: retoma a pasta, descongela e o snapshot volta ao normal.
+    let resumed = cat
+        .resolve_alert(&a.id, AlertStatus::FalsePositive)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed, vec![folder.clone()]);
+    assert!(cat.folder_pause(&folder).unwrap().is_none());
+    assert!(!cat.freeze_state(REPO).unwrap().is_frozen());
+    assert!(cat.suspect_snapshots(REPO).unwrap().is_empty());
+    // Já resolvido: nada muda.
+    assert!(
+        cat.resolve_alert(&a.id, AlertStatus::Confirmed)
+            .unwrap()
+            .is_none()
+    );
+    let got = cat.security_alert(&a.id).unwrap().unwrap();
+    assert_eq!(got.status, AlertStatus::FalsePositive);
+    assert!(got.resolved_at.is_some());
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn a_confirmed_attack_keeps_the_folder_paused_and_the_snapshot_suspect() {
+    let (_d, cat) = retention_scene();
+    let folder = folder_for(&cat, r"C:\Users\Ana\Documentos");
+    cat.put_snapshots(&[committed_at(S1, T0)]).unwrap();
+    let a = cat
+        .open_alert(&activity(
+            &folder,
+            S1,
+            &[ev(Signal::RansomNote, "LEIA.txt")],
+        ))
+        .unwrap();
+    let resumed = cat.resolve_alert(&a.id, AlertStatus::Confirmed).unwrap();
+    assert_eq!(resumed, Some(Vec::new()));
+    assert!(cat.folder_pause(&folder).unwrap().is_some());
+    assert!(!cat.freeze_state(REPO).unwrap().is_frozen());
+    assert!(cat.suspect_snapshots(REPO).unwrap().contains(S1));
+    let old = cat.folder_pause(&folder).unwrap().unwrap();
+    assert_eq!(old.reason, PauseReason::Alert);
+    // Quem leu uma pausa manual não desfaz a pausa por alerta.
+    let manual = MonitorPause {
+        reason: PauseReason::Manual,
+        alert_id: None,
+        ..old.clone()
+    };
+    assert!(!cat.resume_folder(&manual).unwrap());
+    assert!(cat.folder_pause(&folder).unwrap().is_some());
+    assert!(cat.resume_folder(&old).unwrap());
+    assert!(!cat.resume_folder(&old).unwrap());
+    // Falso positivo/ataque são as únicas resoluções.
+    assert!(cat.resolve_alert(&a.id, AlertStatus::Open).is_err());
+}
+
+#[test]
+fn repository_alerts_add_new_evidence_to_the_open_one() {
+    let (_d, cat) = retention_scene();
+    let repo_alert = |items: &[Evidence]| {
+        cat.open_alert(&NewAlert {
+            repository_id: REPO,
+            kind: AlertKind::Repository,
+            folder_id: None,
+            folder_path: None,
+            snapshot_id: None,
+            summary: "{}",
+            evidence: items,
+            pause_folder: false,
+            close_cycle: false,
+            watermark: None,
+        })
+        .unwrap()
+    };
+    let a = repo_alert(&[ev(Signal::RepositoryDamage, S1)]);
+    let b = repo_alert(&[
+        ev(Signal::RepositoryDamage, S1),
+        ev(Signal::RepositoryFile, r"objects\ab\abcd"),
+    ]);
+    assert!(a.new && !b.new);
+    assert_eq!(a.id, b.id);
+    assert_eq!(cat.alert_evidence(&a.id).unwrap().len(), 2);
+    assert_eq!(cat.security_alerts(Some(REPO), true).unwrap().len(), 1);
+    // Um alerta de atividade sem pasta ou snapshot é recusado pelo esquema.
+    assert!(
+        cat.open_alert(&NewAlert {
+            repository_id: REPO,
+            kind: AlertKind::Activity,
+            folder_id: None,
+            folder_path: None,
+            snapshot_id: None,
+            summary: "{}",
+            evidence: &[],
+            pause_folder: false,
+            close_cycle: false,
+            watermark: None,
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn manual_freeze_pause_and_detection_settings() {
+    let (_d, cat) = retention_scene();
+    let folder = folder_for(&cat, r"C:\Users\Ana\Documentos");
+    assert!(cat.set_manual_freeze(REPO, true).unwrap());
+    assert!(!cat.set_manual_freeze(REPO, true).unwrap());
+    assert!(cat.freeze_state(REPO).unwrap().manual_since.is_some());
+    assert!(cat.set_manual_freeze(REPO, false).unwrap());
+    assert!(!cat.freeze_state(REPO).unwrap().is_frozen());
+
+    assert!(cat.pause_folder(&folder).unwrap());
+    assert_eq!(
+        cat.folder_pause(&folder).unwrap().unwrap().reason,
+        PauseReason::Manual
+    );
+    assert_eq!(cat.monitor_pauses().unwrap().len(), 1);
+
+    let s = cat.folder_security(&folder).unwrap();
+    assert_eq!(s.sensitivity, Sensitivity::Medium);
+    cat.set_sensitivity(&folder, Sensitivity::High).unwrap();
+    assert!(
+        cat.set_exclusion(&folder, ExclusionKind::Extension, "hc", true)
+            .unwrap()
+    );
+    // Sem maiúsculas: a mesma exceção.
+    assert!(
+        !cat.set_exclusion(&folder, ExclusionKind::Extension, "HC", true)
+            .unwrap()
+    );
+    assert!(
+        cat.set_exclusion(&folder, ExclusionKind::Subfolder, r"build\saida", true)
+            .unwrap()
+    );
+    let s = cat.folder_security(&folder).unwrap();
+    assert_eq!(s.sensitivity, Sensitivity::High);
+    assert_eq!(s.excluded_extensions, vec!["hc".to_owned()]);
+    assert_eq!(s.excluded_subfolders, vec![r"build\saida".to_owned()]);
+    assert!(
+        cat.set_exclusion(&folder, ExclusionKind::Extension, "hc", false)
+            .unwrap()
+    );
+    // A pasta sai do monitor com a pausa e a configuração.
+    cat.remove_monitored_folder(&folder).unwrap().unwrap();
+    assert!(cat.monitor_pauses().unwrap().is_empty());
+    assert!(cat.verify().unwrap().is_ok());
+    let kinds: Vec<String> = cat
+        .recent_audit_events(50)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    for k in [
+        "security.frozen",
+        "security.unfrozen",
+        "monitor.paused",
+        "security.settings_changed",
+    ] {
+        assert!(kinds.iter().any(|x| x == k), "{k} ausente: {kinds:?}");
+    }
+}
+
+#[test]
+fn v10_catalog_migrates_to_v11_without_alerts() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..10]).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    cat.put_snapshots(&[committed_at(S1, T0)]).unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![11]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v10-pre-v11-")
+    );
+    assert!(cat.snapshot(S1).unwrap().is_some());
+    assert!(cat.security_alerts(None, false).unwrap().is_empty());
+    assert!(!cat.freeze_state(REPO).unwrap().is_frozen());
     assert!(cat.verify().unwrap().is_ok());
 }

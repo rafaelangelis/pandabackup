@@ -195,3 +195,42 @@ que mudou com ele desligado.
   os arquivos, objetos reaproveitados); a limpeza por retenção é da
   Fase 10.
 - Pasta indisponível e reconexão são percebidas em até 30 s.
+
+## 11. Pausa, alertas e vigia do repositório (Fase 11)
+
+Regras e limites da detecção: SECURITY §8.0 e ADR-023.
+
+**Medição no ciclo.** Todo ciclo com snapshot-base (incremental) mede os
+sinais de atividade suspeita nos arquivos relidos, com amostras tiradas
+durante a própria leitura (sem E/S extra; custo medido em TESTING,
+Fase 11). Sensibilidade e exceções por pasta: `seguranca config <pasta>
+[--sensibilidade baixa|media|alta] [--excluir-extensao EXT]
+[--excluir-subpasta SUB] [--remover-extensao EXT] [--remover-subpasta
+SUB]` (a pasta pode ser o identificador ou o caminho).
+
+**Alerta.** Acima dos limites: o snapshot do ciclo fica gravado; numa
+transação só o alerta, as evidências, a pausa da pasta e o fechamento
+do ciclo (fila até a marca d'água) são gravados; o console mostra
+`*** ATIVIDADE SUSPEITA …` e `… está PAUSADA por um alerta`.
+
+**Pausa.** `monitor pausar <pasta>` (manual) ou alerta. O monitor relê
+as pausas a cada 5 s e no início de cada ciclo (a CLI pausa e retoma em
+outro processo). Pausada, a pasta **continua vigiada**: os avisos vão
+para a fila, nada vira snapshot. A pausa não é lacuna (nada deixa de
+ser visto). `monitor retomar <pasta>`: pausa manual retoma direto;
+pausa por alerta exige o alerta resolvido e abre o repositório (senha).
+Na retomada a fila acumulada entra no próximo backup. `monitor status`
+mostra `PAUSADA (manual)` ou `PAUSADA por alerta`.
+
+**Vigia do repositório.** Um vigia por repositório usado pelas pastas
+monitoradas, na pasta do repositório. Considera só alteração, sumiço ou
+renomeação em `objects\`, `manifests\` e `commits\` (arquivos que não
+mudam depois de gravados); criação é ignorada (todo backup cria). Depois
+de 2 s sem avisos novos: abre o repositório (a sincronização acusa
+snapshot que passou a ter problema), confere cada objeto tocado
+(`check_object_file`) e registra/junta evidências num alerta de
+repositório. Repositório ocupado (backup, coleta, CLI) = nova tentativa;
+estouro do buffer = abrir e sincronizar. A coleta legítima não gera
+alarme: o que ela apaga já não é usado (teste
+`a_legitimate_collection_does_not_raise_the_alarm`).
+

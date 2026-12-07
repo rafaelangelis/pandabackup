@@ -3,7 +3,7 @@
 use crate::repo_cmds::open_catalog;
 use crate::{APP_VERSION, CmdResult, cat_err, print_json};
 use clap::Subcommand;
-use panda_catalog::{GapReason, MonitorState, MonitoredFolder};
+use panda_catalog::{AlertKind, GapReason, MonitorState, MonitoredFolder, PauseReason};
 use panda_engine::warning_for;
 use panda_fs_windows::AppDirs;
 use panda_monitor::{FolderSettings, MonitorOptions, Notice, parse_duration};
@@ -44,6 +44,18 @@ pub enum MonitorCmd {
     Remove {
         /// Identificador da pasta (veja `monitor status`).
         id: String,
+    },
+    /// Pausa uma pasta: as mudanças continuam indo para a fila, sem
+    /// backup, até `monitor retomar`.
+    Pausar {
+        /// Identificador ou caminho da pasta.
+        pasta: String,
+    },
+    /// Retoma uma pasta pausada. Depois de um alerta, exige o alerta
+    /// resolvido e abre o repositório (senha).
+    Retomar {
+        /// Identificador ou caminho da pasta.
+        pasta: String,
     },
 }
 
@@ -91,9 +103,20 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &MonitorCmd) -> CmdResult {
             Ok(ExitCode::SUCCESS)
         }
         MonitorCmd::Run => run_monitor(json, dirs),
+        MonitorCmd::Pausar { pasta } => crate::security_cmds::pause(json, dirs, pasta),
+        MonitorCmd::Retomar { pasta } => crate::security_cmds::resume(json, dirs, pasta),
         MonitorCmd::Status => status(json, dirs),
         MonitorCmd::Remove { id } => {
             let cat = open_catalog(dirs)?;
+            // Remover a pasta tiraria a pausa do alerta sem a senha.
+            if let Some(p) = cat.folder_pause(id).map_err(cat_err)?
+                && p.reason == PauseReason::Alert
+            {
+                return Err((
+                    "security.alert_pause",
+                    "a pasta está pausada por um alerta: decida (`seguranca resolver`) e retome (`monitor retomar`) antes de removê-la".into(),
+                ));
+            }
             match cat.remove_monitored_folder(id).map_err(cat_err)? {
                 Some(r) => {
                     if json {
@@ -274,6 +297,19 @@ enum NoticeOut<'a> {
         code: &'a str,
         message: &'a str,
     },
+    Alert {
+        folder: Option<&'a str>,
+        alert_id: &'a str,
+        kind: AlertKind,
+        reasons: &'a [String],
+    },
+    Paused {
+        folder: &'a str,
+        reason: PauseReason,
+    },
+    Resumed {
+        folder: &'a str,
+    },
 }
 
 fn print_notice(json: bool, n: &Notice) {
@@ -333,6 +369,22 @@ fn print_notice(json: bool, n: &Notice) {
                 code,
                 message,
             },
+            Notice::Alert {
+                folder,
+                alert_id,
+                kind,
+                reasons,
+            } => NoticeOut::Alert {
+                folder: folder.as_deref(),
+                alert_id,
+                kind: *kind,
+                reasons,
+            },
+            Notice::Paused { folder, reason } => NoticeOut::Paused {
+                folder,
+                reason: *reason,
+            },
+            Notice::Resumed { folder } => NoticeOut::Resumed { folder },
         };
         if let Ok(s) = serde_json::to_string(&out) {
             println!("{s}");
@@ -410,6 +462,35 @@ fn print_notice(json: bool, n: &Notice) {
             code,
             message,
         } => format!("ERRO em {folder} [{code}]: {message}"),
+        Notice::Alert {
+            folder: Some(folder),
+            alert_id,
+            reasons,
+            ..
+        } => format!(
+            "*** ATIVIDADE SUSPEITA em {folder} (alerta {alert_id}): {}. O backup deste ciclo foi gravado e marcado; a pasta foi PAUSADA e as exclusões do repositório estão CONGELADAS. Isto é uma suspeita, não uma confirmação: confira com `seguranca status` e decida com `seguranca resolver`.",
+            reasons.join("; ")
+        ),
+        Notice::Alert {
+            folder: None,
+            alert_id,
+            reasons,
+            ..
+        } => format!(
+            "*** ARQUIVOS DO REPOSITÓRIO SUMIRAM OU MUDARAM (alerta {alert_id}): {}. As exclusões do repositório estão CONGELADAS. Confira com `seguranca status`.",
+            reasons.join("; ")
+        ),
+        Notice::Paused { folder, reason } => match reason {
+            PauseReason::Manual => format!(
+                "{folder} está PAUSADA (pedido manual): as mudanças ficam na fila, sem backup, até `monitor retomar`."
+            ),
+            PauseReason::Alert => format!(
+                "{folder} está PAUSADA por um alerta: as mudanças ficam na fila, sem backup, até a decisão (`seguranca status`)."
+            ),
+        },
+        Notice::Resumed { folder } => {
+            format!("{folder} retomada: as mudanças da fila entram no próximo backup.")
+        }
     };
     println!("[{at}] {line}");
 }
@@ -431,11 +512,17 @@ fn status(json: bool, dirs: &AppDirs) -> CmdResult {
     struct Out {
         folder: MonitoredFolder,
         gaps: Vec<panda_catalog::Gap>,
+        pause: Option<panda_catalog::MonitorPause>,
     }
     let mut out = Vec::new();
     for f in folders {
         let gaps = cat.monitor_gaps(&f.id, 5).map_err(cat_err)?;
-        out.push(Out { folder: f, gaps });
+        let pause = cat.folder_pause(&f.id).map_err(cat_err)?;
+        out.push(Out {
+            folder: f,
+            gaps,
+            pause,
+        });
     }
     if json {
         print_json(&out);
@@ -453,6 +540,18 @@ fn status(json: bool, dirs: &AppDirs) -> CmdResult {
             st.push_str(&format!(" ({d})"));
         }
         println!("  Estado: {st}");
+        match &o.pause {
+            Some(p) if p.reason == PauseReason::Alert => println!(
+                "  PAUSADA por alerta ({}) desde {}: sem backup até a decisão (`seguranca status`)",
+                p.alert_id.as_deref().unwrap_or("?"),
+                p.since
+            ),
+            Some(p) => println!(
+                "  PAUSADA (manual) desde {}: sem backup até `monitor retomar`",
+                p.since
+            ),
+            None => {}
+        }
         println!("  Alterações na fila: {}", f.pending_events);
         println!(
             "  Último backup: {}",

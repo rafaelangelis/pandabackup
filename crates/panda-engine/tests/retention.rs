@@ -378,6 +378,9 @@ fn the_last_intact_snapshot_is_held_back_when_the_newest_becomes_damaged() {
         std::fs::remove_file(path).unwrap();
     }
     let mut o = open(&sc.env, &cat);
+    // A abertura já viu o dano (Fase 11): alerta de repositório aberto.
+    assert_eq!(o.sync.newly_damaged, vec![new.clone()]);
+    let alert = o.sync.alert_id.clone().unwrap();
     let v = o.repo.verify(VerifyLevel::Quick).unwrap();
     sync_catalog_with(&cat, &o.repo, &v.snapshots, VerifyLevel::Quick).unwrap();
     assert_eq!(
@@ -388,6 +391,17 @@ fn the_last_intact_snapshot_is_held_back_when_the_newest_becomes_damaged() {
     let preview = retention::gc_preview(&cat, &o.repo, later(8)).unwrap();
     assert!(preview.due.is_empty());
     assert_eq!(preview.held.len(), 1);
+    // Com o alerta aberto, nada é coletado.
+    let e = retention::collect_garbage(&cat, &mut o, later(8)).unwrap_err();
+    assert_eq!(e.code(), "security.frozen");
+    // Decidir com a mesma abertura que achou o dano é recusado (o usuário
+    // ainda não viu).
+    let e = security::resolve_alert(&cat, &o, &alert, false).unwrap_err();
+    assert_eq!(e.code(), "security.alert_changed");
+    drop(o);
+    let mut o = open(&sc.env, &cat);
+    // O usuário confere e diz que já sabia: a proteção da Fase 10 continua.
+    security::resolve_alert(&cat, &o, &alert, false).unwrap();
     let r = retention::collect_garbage(&cat, &mut o, later(8)).unwrap();
     assert!(r.run.removed_snapshots.is_empty());
     assert_eq!(r.held[0].snapshot_id, old);
