@@ -73,6 +73,12 @@ pub enum AgenteCmd {
     /// (Interno) Reinicia o monitor do serviço.
     #[command(hide = true)]
     Recarregar,
+    /// (Interno) Uma rodada das tarefas automáticas, dentro do serviço.
+    #[command(hide = true)]
+    Tarefas,
+    /// (Interno) Estado e avisos em JSON, para o ícone da bandeja.
+    #[command(hide = true)]
+    Resumo,
 }
 
 fn svc_err(e: &panda_agent::install::InstallError) -> Err {
@@ -206,6 +212,8 @@ pub(crate) fn run(json: bool, dirs: &AppDirs, cmd: &AgenteCmd) -> CmdResult {
             }
             Ok(ExitCode::SUCCESS)
         }
+        AgenteCmd::Tarefas => crate::agenda_cmds::run_due(dirs),
+        AgenteCmd::Resumo => crate::agenda_cmds::run_summary(dirs),
     }
 }
 
@@ -219,6 +227,12 @@ fn install(json: bool, name: &str) -> CmdResult {
         println!("  Conta:       {} (sem ser administrador)", r.account);
         println!("  Executável:  {}", r.executable.display());
         println!("  Dados:       {}", r.data.display());
+        if let Some(t) = &r.tray {
+            println!("  Bandeja:     {} (abre no login)", t.display());
+        }
+        for w in &r.warnings {
+            println!("ATENÇÃO: {w}");
+        }
         println!(
             "Próximo passo: `pandabackup-cli agente adotar` (terminal de administrador, com o seu usuário)."
         );
@@ -238,14 +252,19 @@ fn uninstall(json: bool, name: &str) -> CmdResult {
             "o serviço ainda guarda repositórios: rode `agente devolver` antes (senão eles ficariam sem dono que grave neles)".into(),
         ));
     }
-    let data = panda_agent::install::uninstall(name).map_err(|e| svc_err(&e))?;
+    let u = panda_agent::install::uninstall(name).map_err(|e| svc_err(&e))?;
     if json {
-        print_json(&serde_json::json!({ "service": name, "dataKept": data }));
+        print_json(
+            &serde_json::json!({ "service": name, "dataKept": u.data, "warnings": u.warnings }),
+        );
     } else {
         println!(
             "Serviço {name} removido. Nada foi apagado; os dados do serviço ficaram em {}.",
-            data.display()
+            u.data.display()
         );
+        for w in &u.warnings {
+            println!("ATENÇÃO: {w}");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -789,4 +808,123 @@ fn give_back(json: bool, dirs: &AppDirs, name: &str) -> CmdResult {
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Pasta de um repositório criado pelo serviço (Agente B, R99).
+#[derive(Debug)]
+pub(crate) struct ServiceRepoDir {
+    pub path: PathBuf,
+    /// A pasta foi criada agora (desfeita se a criação do repositório
+    /// falhar e ela continuar vazia).
+    created: bool,
+}
+
+/// `repo init` dentro do serviço: a pasta é criada **como o administrador**
+/// que pediu e já fica só do serviço (SYSTEM, Administradores e a conta do
+/// serviço; dono Administradores), como um repositório adotado. Pasta de
+/// rede é recusada (o serviço não autentica na rede).
+pub(crate) fn service_repo_prepare(repo: &Path) -> Result<ServiceRepoDir, Err> {
+    let ctx = crate::agent_mode::ctx()
+        .ok_or(("agent.not_allowed", "só dentro do serviço".to_string()))?;
+    if State::load(&ctx.base)
+        .map_err(|m| ("agent.state", m))?
+        .is_none()
+    {
+        return Err((
+            "agent.not_adopted",
+            "o serviço ainda não recebeu repositórios (`agente adotar`); crie este com --local e adote".into(),
+        ));
+    }
+    let path = std::path::absolute(repo).map_err(|e| ("cli.args", e.to_string()))?;
+    if panda_fs_windows::medium::is_network(&path) {
+        return Err((
+            "agent.network_folder",
+            "repositório em pasta de rede não pode ser criado pelo serviço".into(),
+        ));
+    }
+    let sddl = service_repo_sddl(&ctx.service)?;
+    let admins = Sid::administrators().map_err(|e| ("agent.identity", e.to_string()))?;
+    let created = panda_fs_windows::token::as_client_io(|| match std::fs::create_dir(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    })
+    .map_err(|e| ("repo.create_dir", format!("{}: {e}", path.display())))?;
+    if !created {
+        // Já existe: só serve vazia (a criação confere de novo).
+        let empty = panda_fs_windows::token::as_client_io(|| {
+            Ok(std::fs::read_dir(&path)?.next().is_none())
+        })
+        .map_err(|e| ("repo.create_dir", format!("{}: {e}", path.display())))?;
+        if !empty {
+            return Err((
+                "repo.not_empty",
+                format!("{}: a pasta precisa estar vazia", path.display()),
+            ));
+        }
+    }
+    let protect = panda_fs_windows::token::as_client(
+        |source| panda_fs_windows::FsError::Io {
+            op: "agir como o administrador",
+            source,
+        },
+        || panda_fs_windows::svc::reset_tree_security(&path, &sddl, Some(&admins)),
+    );
+    if let Err(e) = protect {
+        if created {
+            let _ = panda_fs_windows::token::as_client_io(|| std::fs::remove_dir(&path));
+        }
+        return Err((
+            "agent.adopt_acl",
+            format!(
+                "{}: permissões não puderam ser aplicadas ({e}); nada foi criado",
+                path.display()
+            ),
+        ));
+    }
+    Ok(ServiceRepoDir { path, created })
+}
+
+/// Depois de `repo init` dentro do serviço: com sucesso, devolve o acesso
+/// dos Administradores (a criação deixa só o serviço e o SYSTEM) e põe o
+/// repositório na lista da adoção (a devolução o entrega ao dono); com
+/// falha, apaga a pasta criada agora se ela continuar vazia.
+pub(crate) fn service_repo_finish(json: bool, d: &ServiceRepoDir, ok: bool) -> Result<(), Err> {
+    let ctx = crate::agent_mode::ctx()
+        .ok_or(("agent.not_allowed", "só dentro do serviço".to_string()))?;
+    if !ok {
+        if d.created {
+            // Só apaga se vazia (remove_dir recusa pasta com conteúdo).
+            let _ = std::fs::remove_dir(&d.path);
+        }
+        return Ok(());
+    }
+    let sddl = service_repo_sddl(&ctx.service)?;
+    if let Err(e) = panda_fs_windows::svc::reset_tree_security(&d.path, &sddl, None) {
+        // O repositório existe e funciona (o serviço tem acesso); só os
+        // Administradores ficaram sem acesso direto.
+        println!(
+            "ATENÇÃO: o acesso dos Administradores à pasta não foi aplicado ({e}); o serviço continua com acesso."
+        );
+    }
+    let mut state = State::load(&ctx.base)
+        .map_err(|m| ("agent.state", m))?
+        .ok_or(("agent.not_adopted", "estado do serviço sumiu".to_string()))?;
+    if !state.repositorios.iter().any(|p| p == &d.path) {
+        state.repositorios.push(d.path.clone());
+        state.save(&ctx.base).map_err(|m| ("agent.state", m))?;
+    }
+    if !json {
+        println!(
+            "Repositório entregue ao serviço (só ele grava; `agente devolver` o entrega a você)."
+        );
+    }
+    Ok(())
+}
+
+fn service_repo_sddl(service: &str) -> Result<String, Err> {
+    let sid =
+        panda_fs_windows::svc::lookup_account(&panda_fs_windows::svc::virtual_account(service))
+            .map_err(|e| ("agent.identity", e.to_string()))?;
+    Ok(panda_fs_windows::svc::service_data_sddl(&sid))
 }

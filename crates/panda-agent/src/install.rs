@@ -8,13 +8,15 @@
 //! 3. dá à conta o direito de backup (ler arquivos para cópia);
 //! 4. cria `%ProgramData%\<serviço>\` com DACL só para SYSTEM,
 //!    Administradores e a conta do serviço;
-//! 5. inicia o serviço.
+//! 5. inicia o serviço;
+//! 6. copia o ícone da bandeja (se veio junto) e o registra para abrir no
+//!    login de todos os usuários (Agente B).
 //!
-//! Desinstalar para o serviço, tira o direito, remove o registro e o
-//! executável copiado. **Nunca** apaga dados (catálogo, chaves,
+//! Desinstalar para o serviço, tira o direito, remove o registro, a bandeja
+//! do login e os executáveis copiados. **Nunca** apaga dados (catálogo, chaves,
 //! repositórios): diz onde eles ficaram.
 
-use crate::{EXE_NAME, install_dir, service_base};
+use crate::{EXE_NAME, TRAY_EXE_NAME, install_dir, service_base, tray_run_value};
 use panda_fs_windows::svc;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -69,6 +71,10 @@ pub struct Installed {
     pub account: String,
     pub executable: PathBuf,
     pub data: PathBuf,
+    /// Ícone da bandeja instalado (abre no login).
+    pub tray: Option<PathBuf>,
+    /// O que não impediu a instalação, mas o usuário precisa saber.
+    pub warnings: Vec<String>,
 }
 
 /// Instala e inicia o serviço com uma cópia de `exe`.
@@ -139,12 +145,46 @@ pub fn install(name: &str, exe: &Path) -> Result<Installed, InstallError> {
         .map_err(|e| failed("iniciar o serviço")(e.to_string()))?;
     wait_state(&service, ServiceState::Running, Duration::from_secs(30))
         .map_err(failed("iniciar o serviço"))?;
+    // 6. Bandeja: o serviço funciona sem ela (falha vira aviso).
+    let mut warnings = Vec::new();
+    let tray = match install_tray(name, exe, &dir) {
+        Ok(t) => t,
+        Err(m) => {
+            warnings.push(m);
+            None
+        }
+    };
+    if tray.is_none() && warnings.is_empty() {
+        warnings.push(format!(
+            "o ícone da bandeja ({TRAY_EXE_NAME}) não estava ao lado da CLI; o serviço funciona sem ele, mas não haverá avisos na área de notificação"
+        ));
+    }
     Ok(Installed {
         service: name.into(),
         account,
         executable: target,
         data: base,
+        tray,
+        warnings,
     })
+}
+
+/// Copia a bandeja (se existe ao lado de `exe`) e registra no login.
+fn install_tray(name: &str, exe: &Path, dir: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(src) = exe.parent().map(|p| p.join(TRAY_EXE_NAME)) else {
+        return Ok(None);
+    };
+    if !src.is_file() {
+        return Ok(None);
+    }
+    let target = dir.join(TRAY_EXE_NAME);
+    if std::fs::canonicalize(&src).ok() != std::fs::canonicalize(&target).ok() {
+        std::fs::copy(&src, &target).map_err(|e| format!("copiar o ícone da bandeja: {e}"))?;
+    }
+    let command = format!("\"{}\" --servico {name}", target.display());
+    svc::set_run_at_login(&tray_run_value(name), &command)
+        .map_err(|e| format!("registrar o ícone da bandeja no login: {e}"))?;
+    Ok(Some(target))
 }
 
 fn wait_state(
@@ -169,8 +209,18 @@ fn wait_state(
     }
 }
 
+/// O que a desinstalação deixou.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Uninstalled {
+    /// Dados do serviço (nunca apagados).
+    pub data: PathBuf,
+    /// O que não saiu (ex.: executável em uso por uma bandeja aberta).
+    pub warnings: Vec<String>,
+}
+
 /// Para e remove o serviço. Os dados ficam; devolve onde.
-pub fn uninstall(name: &str) -> Result<PathBuf, InstallError> {
+pub fn uninstall(name: &str) -> Result<Uninstalled, InstallError> {
     if !valid_name(name) {
         return Err(InstallError::BadName);
     }
@@ -202,13 +252,31 @@ pub fn uninstall(name: &str) -> Result<PathBuf, InstallError> {
         .delete()
         .map_err(|e| failed("remover o serviço")(e.to_string()))?;
     drop(service);
-    // Só o executável que a instalação copiou (os dados ficam).
+    let mut warnings = Vec::new();
+    // A bandeja sai do login (as que estão abertas fecham sozinhas ao ver
+    // o serviço desinstalado).
+    if let Err(e) = svc::remove_run_at_login(&tray_run_value(name)) {
+        warnings.push(format!("o ícone da bandeja continua no login: {e}"));
+    }
+    // Só os executáveis que a instalação copiou (os dados ficam).
     if let Ok(dir) = install_dir(name) {
-        let exe = dir.join(EXE_NAME);
-        let _ = std::fs::remove_file(&exe);
+        for f in [EXE_NAME, TRAY_EXE_NAME] {
+            let p = dir.join(f);
+            match std::fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => warnings.push(format!(
+                    "{} não foi apagado ({e}); apague depois (uma bandeja aberta o mantém em uso)",
+                    p.display()
+                )),
+            }
+        }
         let _ = std::fs::remove_dir(&dir);
     }
-    service_base(name).map_err(|e| failed("pasta de dados")(e.to_string()))
+    Ok(Uninstalled {
+        data: service_base(name).map_err(|e| failed("pasta de dados")(e.to_string()))?,
+        warnings,
+    })
 }
 
 /// Estado do serviço para `agente status`.

@@ -13,6 +13,8 @@
 //! - [`token`], [`pipe`], [`svc`], [`authz`]: serviço do agente (tokens e
 //!   personificação, pipe local, configuração do serviço, leitura permitida
 //!   ao dono da pasta).
+//! - [`power`]: bateria ou tomada (tarefas pesadas do serviço esperam a
+//!   tomada).
 
 #[cfg(not(windows))]
 compile_error!("PANDA BACKUP suporta somente Windows (ver CLAUDE.md, seção 3).");
@@ -28,6 +30,7 @@ pub mod localtime;
 pub mod lock;
 pub mod medium;
 pub mod pipe;
+pub mod power;
 pub mod process;
 pub mod reparse;
 pub mod svc;

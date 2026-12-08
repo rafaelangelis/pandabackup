@@ -1540,3 +1540,130 @@ local não abre o repositório; o monitor do serviço grava snapshot sozinho;
 quadros inválidos não derrubam o serviço; usuário não cria outra
 instância do pipe; desinstalar com adoção recusado; devolução, `catalog
 sync`, verificação e desinstalação com dados preservados.
+
+## ADR-026 --- Tarefas automáticas, bandeja e `repo init` pelo serviço (Fase Agente B1, aceito)
+
+**Contexto.** Depois do ADR-025 o serviço é dono dos repositórios e roda
+o monitor, mas envio às cópias, conferências, verificação e retenção só
+acontecem quando alguém roda um comando; ninguém fica sabendo de uma
+falha se não abrir o terminal; e `repo init` depois da adoção era
+recusado (R99). A fase Agente B foi dividida: **B1** (este ADR: agendas,
+bandeja, avisos, `repo init`) e **B2** (VSS no serviço, R53, pastas de
+rede pelo serviço, R98).
+
+**Opções.** (1) Agendador de Tarefas do Windows chamando a CLI: cada
+tarefa precisaria das credenciais e do catálogo do serviço fora dele, e
+o estado ficaria espalhado. (2) Agendador **dentro do serviço**, com o
+estado no catálogo do serviço. (3) Bandeja como parte do app Tauri:
+pesado para ficar aberto o dia todo e acoplado à interface que ainda não
+existe (Fase 12).
+
+**Escolha** (plano aprovado em 2026-12-08):
+1. **Agendador no serviço.** Uma vez por minuto o serviço abre um filho
+   `agente tarefas` (oculto; o processo de tarefas só roda isso), um de
+   cada vez; a primeira rodada sai 30 s depois do início. O filho roda
+   as tarefas vencidas, uma por vez, e para entre uma tarefa e outra
+   quando o serviço fecha a entrada dele (parada ordenada).
+2. **Tarefas e padrões:**
+
+   | Tarefa | Padrão | Desligar |
+   |---|---|---|
+   | Envio às cópias | depois de cada snapshot novo (no máximo a cada 15 min) e no mínimo 1×/dia | administrador |
+   | Conferência das cópias (sem senha) | semanal | administrador |
+   | Conferência completa (só cópias em pasta, decifra tudo, chave lembrada) | mensal | administrador |
+   | Verificação do repositório (+ `catalog sync`) | semanal | administrador |
+   | Retenção + coleta | diária, **desligada**; só o administrador liga | administrador |
+
+3. **Quando roda:** periódica a partir da última execução bem-sucedida
+   (ou de quando a tarefa passou a existir); rodada perdida (computador
+   desligado, serviço parado) roda **uma** vez ao voltar, sem fila
+   acumulada. Falha: nova tentativa com espera crescente (30 s, dobrando,
+   até 1 h). Tarefa que precisa esperar (sem chave lembrada, dono
+   ausente, repositório congelado) tenta de novo a cada 15 min sem contar
+   como falha. Na bateria, as pesadas (conferência completa e retenção)
+   esperam até 24 h pela tomada.
+4. **Retenção automática:** desligada por padrão; ligar, mudar e rodar na
+   hora exigem administrador (as regras em si já exigem UAC + senha,
+   ADR-025). A **primeira** rodada automática depois de ligar é só
+   prévia (marca nada; auditoria `repository.gc_simulated`; aviso na
+   bandeja). Repositório congelado (manual ou pelo alarme) → a retenção
+   espera (`security.frozen`). Sem regras → espera. A coleta continua
+   respeitando o período de segurança das marcas.
+5. **Quem muda a agenda:** `agenda mostrar` (usuário); `agenda definir`
+   (usuário só pode deixar **mais frequente** que o padrão; retenção:
+   administrador); `agenda desligar` (administrador); `agenda
+   executar-agora` (usuário; retenção: administrador). Auditoria
+   `schedule.set`, `schedule.disabled` e `task.<tarefa>` em cada
+   execução (sem caminhos).
+6. **Gravar como o dono.** Envio e conferência de cópia em pasta (e SFTP
+   com chave SSH, que é lida do lado do usuário) precisam agir como o
+   dono, nunca como o serviço. Cada pedido do dono pelo pipe (a bandeja
+   pede o resumo a cada minuto) deixa no serviço uma cópia do token dele
+   (só personificação), válida por **10 min**; o filho de tarefas recebe
+   esse token se estiver fresco. Sem ele, essas tarefas esperam
+   (`agent.user_absent`). Tarefas no próprio repositório, SFTP com senha
+   e S3 não precisam dele.
+7. **Bandeja** (`pandabackup-bandeja.exe`, crate `apps/panda-bandeja`):
+   executável pequeno, só `windows-sys` (nenhuma dependência nova), sem
+   console. Instalado ao lado da CLI em `%ProgramFiles%\<serviço>\` e
+   aberto no login de todos os usuários (`HKLM\…\Run`, só administradores
+   gravam). Uma por sessão (mutex). A cada 60 s pede `agente resumo` pelo
+   pipe com o **mesmo cliente** da CLI (confere o processo do serviço);
+   quem não é o dono recebe `agent.not_owner` e a bandeja fecha. Ícone
+   em 3 estados (tudo certo / atenção / alerta), menu só com **Status** e
+   **Sair** (nenhuma ação que reduz proteção). Avisos por notificação do
+   Windows, **sem caminhos**, cada situação uma vez: os ids já mostrados
+   ficam em `%LOCALAPPDATA%\PandaBackup\bandeja.json` (até 1000), então
+   um aviso que aconteceu com o usuário fora aparece no próximo login e
+   não se repete. Serviço parado e pipe de impostor também avisam.
+8. **Avisos do resumo:** tarefa com 3 falhas seguidas, conferência que
+   achou problema, tarefa esperando a chave, prévia da retenção feita,
+   cópia sem envio bem-sucedido há mais de 3 dias, trava de cópia
+   imutável vencendo em menos de 7 dias, pasta monitorada indisponível,
+   alerta de atividade suspeita aberto.
+9. **`repo init` pelo serviço** (resolve R99 em parte): exige
+   administrador. A pasta é criada **como o administrador** (vazia ou
+   inexistente; pasta de rede recusada) e recebe na hora a DACL protegida
+   do serviço; o serviço cria o repositório nela e o acrescenta aos
+   repositórios adotados (`estado.json`). Se falhar, a pasta criada é
+   removida.
+10. **Catálogo:** migração 0013 (`schedules`, `task_state`), ver
+    DATABASE.md §8.18.
+11. **Instalação:** copia a bandeja (se veio ao lado da CLI; sem ela, o
+    serviço funciona e a instalação avisa) e registra o login;
+    desinstalar remove as duas coisas e avisa se o executável estava em
+    uso.
+
+**Desvios do plano.** Não houve versão 2 do protocolo do pipe: a bandeja
+manda um `Pedido` comum (`--json agente resumo`), e o comando de resumo
+é só leitura (classificado como de usuário). O token do dono não viaja
+por mensagem nova: o serviço guarda o do último pedido do dono.
+
+**Não feito (B2).** VSS no serviço; R53; destinos em pasta de rede pelo
+serviço (R98); segundo usuário no mesmo serviço.
+
+**Consequências.** As cópias ficam em dia sem ninguém abrir o terminal,
+e o usuário vê na bandeja quando algo para. O serviço guarda o token do
+dono por até 10 min (R101). Retenção automática remove histórico sem
+alguém olhar cada vez, mas só depois que um administrador liga e de uma
+prévia (R102). Sem login recente do dono, envios para pasta esperam
+(R103). Riscos R101–R104.
+
+**Testes.** Unidade e integração: agenda (padrões, valores fora da faixa
+recusados pelo esquema, falhas contadas, última execução lembrada,
+retenção religada recomeça pela prévia, remover destino apaga o estado
+dele, snapshots pendentes ou falhos não contam), decisão de quando rodar
+(periódica, envio depois de snapshot com intervalo mínimo, espera
+crescente, bateria), `executar-agora` envia, confere e acha cópia
+corrompida, retenção espera sem regras e congelada, `agente tarefas` só
+dentro do serviço, classificação (o processo de tarefas só roda tarefas;
+`repo init` exige administrador), bandeja (resumo lido, avisos uma vez
+mesmo depois de novo login, limite da lista, erros que fecham a bandeja).
+Aceitação na CI: envio automático depois de snapshot do monitor;
+conferência e verificação agendadas na auditoria; usuário não desliga,
+não deixa menos frequente nem liga/roda a retenção (`agent.needs_admin`);
+retenção: primeira rodada prévia, segunda aplica; congelado espera;
+rodada perdida roda depois de reiniciar o serviço; resumo sem caminhos;
+bandeja instalada, no login, aberta para o dono, uma por sessão;
+`repo init` pelo serviço recusado sem elevação e funcionando com ela;
+desinstalação remove bandeja e registro.

@@ -4,7 +4,9 @@
 //! dono dos repositórios adotados (o usuário comum não grava nem apaga
 //! neles) e faz duas coisas:
 //!
-//! - mantém o **monitor** rodando ([`service`]), como processo filho;
+//! - mantém o **monitor** rodando ([`service`]), como processo filho, e
+//!   roda as **tarefas automáticas** (envio, conferências, retenção) num
+//!   filho de tempos em tempos;
 //! - atende pedidos da CLI pelo **pipe** ([`server`]): cada pedido vira um
 //!   processo filho da própria CLI, com a conta do serviço, os dados do
 //!   serviço e o token do usuário que pediu (gravações no lado do usuário
@@ -27,6 +29,13 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_SERVICE: &str = "PandaBackup";
 /// Executável instalado em `%ProgramFiles%\<serviço>\`.
 pub const EXE_NAME: &str = "pandabackup-cli.exe";
+/// Ícone da bandeja (Agente B), instalado ao lado da CLI.
+pub const TRAY_EXE_NAME: &str = "pandabackup-bandeja.exe";
+
+/// Nome do valor em `HKLM\...\Run` que abre a bandeja no login.
+pub fn tray_run_value(service: &str) -> String {
+    format!("PandaBackup-bandeja-{service}")
+}
 
 /// Variáveis de ambiente que o serviço passa ao processo filho. O cliente
 /// do pipe não tem como defini-las: quem cria o filho é o serviço.
@@ -47,6 +56,8 @@ pub mod env {
     pub const NONCE: &str = "PANDA_AGENTE_MARCA";
     /// "1": o filho é o monitor permanente.
     pub const MONITOR: &str = "PANDA_AGENTE_MONITOR";
+    /// "1": o filho roda as tarefas automáticas que venceram (Agente B).
+    pub const TASKS: &str = "PANDA_AGENTE_TAREFAS";
     /// Pasta atual de quem pediu (caminhos relativos dos argumentos).
     pub const DIR: &str = "PANDA_AGENTE_PASTA";
 }

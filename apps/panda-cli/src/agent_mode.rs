@@ -10,6 +10,7 @@
 //! - entra na pasta atual de quem pediu, como ele;
 //! - decide, por comando, o que é permitido: o padrão é recusar.
 
+use crate::agenda_cmds::{AgendaCmd, Tarefa};
 use crate::{CatalogCmd, Command};
 use crate::{dest_cmds::DestCmd, monitor_cmds::MonitorCmd, repo_cmds::RepoCmd};
 use crate::{retention_cmds::RetencaoCmd, security_cmds::SegurancaCmd};
@@ -71,6 +72,13 @@ pub(crate) fn policy(ctx: &ChildContext, cmd: &Command) -> Result<Policy, Err> {
             _ => Err(refused("o processo do monitor só roda o monitor")),
         };
     }
+    // O processo das tarefas automáticas só roda a rodada de tarefas.
+    if ctx.tasks {
+        return match cmd {
+            Command::Agente(crate::agente_cmds::AgenteCmd::Tarefas) => Ok(USER),
+            _ => Err(refused("o processo das tarefas só roda as tarefas")),
+        };
+    }
     Ok(match cmd {
         Command::Paths | Command::History(_) | Command::Auditoria(_) => USER,
         Command::Snapshot(_) | Command::Restore(_) => USER,
@@ -80,11 +88,8 @@ pub(crate) fn policy(ctx: &ChildContext, cmd: &Command) -> Result<Policy, Err> {
             CatalogCmd::Init => return Err(refused("o catálogo do serviço é criado na adoção")),
         },
         Command::Repo(r) => match r {
-            RepoCmd::Init { .. } => {
-                return Err(refused(
-                    "criar repositório pelo serviço ainda não é possível (crie com --local antes da adoção)",
-                ));
-            }
+            // A pasta é criada como o administrador, já só do serviço.
+            RepoCmd::Init { .. } => ADMIN,
             RepoCmd::Verify { .. } | RepoCmd::List => USER,
             RepoCmd::Gc { .. } => ADMIN,
             RepoCmd::Esquecer { desfazer, .. } => {
@@ -134,9 +139,25 @@ pub(crate) fn policy(ctx: &ChildContext, cmd: &Command) -> Result<Policy, Err> {
             | SegurancaCmd::Descongelar { .. }
             | SegurancaCmd::Config { .. } => ADMIN_MON,
         },
+        Command::Agenda(a) => match a {
+            AgendaCmd::Mostrar { .. } => USER,
+            // Desligar reduz a proteção; retenção reduz o histórico.
+            AgendaCmd::Desligar { .. } => ADMIN,
+            AgendaCmd::Definir { tarefa, .. } | AgendaCmd::ExecutarAgora { tarefa, .. } => {
+                if *tarefa == Tarefa::Retencao {
+                    ADMIN
+                } else {
+                    USER
+                }
+            }
+        },
         Command::Agente(a) => match a {
             crate::agente_cmds::AgenteCmd::ReceberAdocao { .. } => ADMIN,
             crate::agente_cmds::AgenteCmd::Recarregar => ADMIN_MON,
+            crate::agente_cmds::AgenteCmd::Resumo => USER,
+            crate::agente_cmds::AgenteCmd::Tarefas => {
+                return Err(refused("as tarefas automáticas são do próprio serviço"));
+            }
             _ => return Err(refused("rode `agente` direto, não pelo serviço")),
         },
     })
@@ -206,7 +227,7 @@ pub(crate) fn enter(ctx: ChildContext, cmd: &Command, p: Policy) -> Result<(), E
         let tok = unsafe { panda_fs_windows::token::Token::from_raw(raw) }
             .map_err(e("agent.identity"))?;
         panda_fs_windows::token::set_client(tok).map_err(e("agent.identity"))?;
-    } else if !ctx.monitor {
+    } else if !ctx.unattended() {
         return Err((
             "agent.identity",
             "pedido sem a identidade de quem pediu".into(),
@@ -241,6 +262,7 @@ mod tests {
             token: None,
             nonce: "n".into(),
             monitor,
+            tasks: false,
             dir: None,
         }
     }
@@ -268,6 +290,11 @@ mod tests {
             &["destino", "remover", "D"],
             &["destino", "senha", "D"],
             &["catalog", "sync", "R"],
+            &["repo", "init", "R"],
+            &["agenda", "desligar", "R", "envio"],
+            &["agenda", "desligar", "R", "conferencia"],
+            &["agenda", "definir", "R", "retencao", "--a-cada", "1d"],
+            &["agenda", "executar-agora", "R", "retencao"],
         ] {
             assert!(pol(a).unwrap().admin, "{a:?}");
         }
@@ -287,6 +314,11 @@ mod tests {
             &["seguranca", "status"],
             &["seguranca", "congelar", "R"],
             &["auditoria", "listar"],
+            &["agenda", "mostrar"],
+            &["agenda", "definir", "R", "envio", "--a-cada", "1h"],
+            &["agenda", "executar-agora", "R", "envio"],
+            &["agenda", "executar-agora", "R", "verificacao"],
+            &["agente", "resumo"],
         ] {
             assert!(!pol(a).unwrap().admin, "{a:?}");
         }
@@ -296,13 +328,25 @@ mod tests {
     #[test]
     fn some_commands_never_run_through_the_service() {
         for a in [
-            &["repo", "init", "R"][..],
-            &["catalog", "init"],
+            &["catalog", "init"][..],
+            &["agente", "tarefas"],
             &["monitor", "run"],
             &["agente", "instalar"],
             &["agente", "adotar"],
         ] {
             assert_eq!(pol(a).unwrap_err().0, "agent.not_allowed", "{a:?}");
+        }
+    }
+
+    #[test]
+    fn the_tasks_process_only_runs_the_tasks() {
+        let mut c = ctx(false);
+        c.tasks = true;
+        let run = crate::Cli::try_parse_from(["x", "agente", "tarefas"]).unwrap();
+        assert_eq!(policy(&c, &run.command).unwrap(), USER);
+        for other in [&["x", "repo", "gc", "R"][..], &["x", "monitor", "run"]] {
+            let o = crate::Cli::try_parse_from(other).unwrap();
+            assert!(policy(&c, &o.command).is_err(), "{other:?}");
         }
     }
 

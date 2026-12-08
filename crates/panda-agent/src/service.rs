@@ -5,6 +5,10 @@
 //! Ele para quando a entrada padrão dele fecha (o serviço fecha ao parar ou
 //! para reiniciar): nada de matar no meio de um backup. Se ele cair, volta
 //! depois de uma espera crescente (5 s até 5 min).
+//!
+//! As tarefas automáticas (Agente B, ADR-026) rodam num filho de uma rodada
+//! (`agente tarefas`) a cada minuto: ele confere o que venceu, roda e sai.
+//! Uma rodada por vez.
 
 use crate::server::{self, ServerConfig};
 use crate::{State, env};
@@ -133,6 +137,7 @@ fn start(name: &str, stop: &Receiver<()>, running: impl FnOnce()) -> Result<(), 
         exe: exe.clone(),
         monitor_restart: Mutex::new(restart_tx),
         log: Arc::clone(&log),
+        owner_token: Mutex::new(None),
     });
     {
         let cfg = Arc::clone(&cfg);
@@ -149,13 +154,14 @@ fn start(name: &str, stop: &Receiver<()>, running: impl FnOnce()) -> Result<(), 
     Ok(())
 }
 
-/// Monitor em execução.
-struct Monitor {
+/// Filho permanente (monitor) ou de uma rodada (tarefas).
+struct Worker {
     child: Child,
     since: Instant,
+    tag: &'static str,
 }
 
-impl Monitor {
+impl Worker {
     /// Fecha a entrada (pedido de parada ordenada) e espera até 60 s.
     fn stop(mut self, log: &Log) {
         drop(self.child.stdin.take());
@@ -163,14 +169,17 @@ impl Monitor {
         loop {
             match self.child.try_wait() {
                 Ok(Some(s)) => {
-                    log.line(&format!("monitor parou ({s})"));
+                    log.line(&format!("{} parou ({s})", self.tag));
                     return;
                 }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(200));
                 }
                 _ => {
-                    log.line("monitor não parou em 60 s; encerrado à força");
+                    log.line(&format!(
+                        "{} não parou em 60 s; encerrado à força",
+                        self.tag
+                    ));
                     let _ = self.child.kill();
                     let _ = self.child.wait();
                     return;
@@ -180,7 +189,14 @@ impl Monitor {
     }
 }
 
-fn start_monitor(cfg: &ServerConfig) -> Option<Monitor> {
+/// O que o supervisor inicia.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Monitor,
+    Tasks,
+}
+
+fn start_worker(cfg: &ServerConfig, kind: Kind) -> Option<Worker> {
     let state = match State::load(&cfg.base) {
         Ok(Some(s)) => s,
         Ok(None) => return None,
@@ -189,33 +205,48 @@ fn start_monitor(cfg: &ServerConfig) -> Option<Monitor> {
             return None;
         }
     };
+    let (flag, tag, args) = match kind {
+        Kind::Monitor => (env::MONITOR, "monitor", ["monitor", "run"]),
+        Kind::Tasks => (env::TASKS, "tarefas", ["agente", "tarefas"]),
+    };
     let envs = [
         (env::CHILD, "1".to_string()),
-        (env::MONITOR, "1".to_string()),
+        (flag, "1".to_string()),
         (env::SERVICE, cfg.service.clone()),
         (env::DATA, cfg.base.display().to_string()),
         (env::CLIENT_SID, state.dono),
         (env::CLIENT_ADMIN, "0".to_string()),
         (env::NONCE, uuid::Uuid::new_v4().simple().to_string()),
     ];
-    let args = ["--json".to_string(), "monitor".into(), "run".into()];
-    match server::spawn(&cfg.exe, &args, &envs, None) {
+    let mut argv = vec!["--json".to_string()];
+    argv.extend(args.iter().map(|a| (*a).to_string()));
+    // As tarefas levam o token do dono, se ele usou o serviço há pouco
+    // (bandeja): sem ele, o que grava no lado do usuário fica esperando.
+    let token = match kind {
+        Kind::Tasks => cfg.fresh_owner_token(),
+        Kind::Monitor => None,
+    };
+    match server::spawn(&cfg.exe, &argv, &envs, token.as_ref()) {
         Ok(mut child) => {
-            // Saídas do monitor vão para o log do serviço.
-            for (stream, tag) in [
+            // Saídas vão para o log do serviço.
+            let err_tag: &'static str = match kind {
+                Kind::Monitor => "monitor(erro)",
+                Kind::Tasks => "tarefas(erro)",
+            };
+            for (stream, t) in [
                 (
                     child
                         .stdout
                         .take()
                         .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
-                    "monitor",
+                    tag,
                 ),
                 (
                     child
                         .stderr
                         .take()
                         .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
-                    "monitor(erro)",
+                    err_tag,
                 ),
             ] {
                 if let Some(s) = stream {
@@ -224,39 +255,68 @@ fn start_monitor(cfg: &ServerConfig) -> Option<Monitor> {
                         use std::io::BufRead;
                         for line in std::io::BufReader::new(s).lines() {
                             match line {
-                                Ok(l) => log.line(&format!("{tag}: {l}")),
+                                Ok(l) => log.line(&format!("{t}: {l}")),
                                 Err(_) => break,
                             }
                         }
                     });
                 }
             }
-            cfg.log.line("monitor iniciado");
-            Some(Monitor {
+            if kind == Kind::Monitor {
+                cfg.log.line("monitor iniciado");
+            }
+            Some(Worker {
                 child,
                 since: Instant::now(),
+                tag,
             })
         }
         Err(e) => {
-            cfg.log.line(&format!("monitor não iniciou: {e}"));
+            cfg.log.line(&format!("{tag} não iniciou: {e}"));
             None
         }
     }
 }
 
+/// Intervalo entre rodadas das tarefas automáticas (cada rodada confere o
+/// que venceu e roda; a próxima só começa depois que a anterior acaba).
+pub const TASKS_EVERY: Duration = Duration::from_secs(60);
+
 fn supervise(cfg: &ServerConfig, stop: &Receiver<()>, restart: &Receiver<()>) {
-    let mut monitor = start_monitor(cfg);
+    let mut monitor = start_worker(cfg, Kind::Monitor);
     let mut backoff = Duration::from_secs(5);
     let mut next_try = Instant::now() + backoff;
+    let mut tasks: Option<Worker> = None;
+    // A primeira rodada espera o monitor começar.
+    let mut next_tasks = Instant::now() + Duration::from_secs(30);
     loop {
         match stop.recv_timeout(Duration::from_secs(1)) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                if let Some(t) = tasks.take() {
+                    t.stop(&cfg.log);
+                }
                 if let Some(m) = monitor.take() {
                     m.stop(&cfg.log);
                 }
                 return;
             }
             Err(RecvTimeoutError::Timeout) => {}
+        }
+        if let Some(t) = tasks.as_mut()
+            && let Ok(Some(status)) = t.child.try_wait()
+        {
+            if !status.success() {
+                cfg.log.line(&format!(
+                    "tarefas saiu ({status}) depois de {} s",
+                    t.since.elapsed().as_secs()
+                ));
+            }
+            tasks = None;
+            next_tasks = Instant::now() + TASKS_EVERY;
+        }
+        if tasks.is_none() && Instant::now() >= next_tasks {
+            tasks = start_worker(cfg, Kind::Tasks);
+            next_tasks = Instant::now() + TASKS_EVERY;
         }
         // Pastas mudaram (ou adoção): reinicia já.
         let mut wanted = false;
@@ -268,7 +328,7 @@ fn supervise(cfg: &ServerConfig, stop: &Receiver<()>, restart: &Receiver<()>) {
                 m.stop(&cfg.log);
             }
             backoff = Duration::from_secs(5);
-            monitor = start_monitor(cfg);
+            monitor = start_worker(cfg, Kind::Monitor);
             next_try = Instant::now() + backoff;
             continue;
         }
@@ -289,7 +349,7 @@ fn supervise(cfg: &ServerConfig, stop: &Receiver<()>, restart: &Receiver<()>) {
             next_try = Instant::now() + backoff;
         }
         if monitor.is_none() && Instant::now() >= next_try {
-            monitor = start_monitor(cfg);
+            monitor = start_worker(cfg, Kind::Monitor);
             next_try = Instant::now() + backoff;
         }
     }

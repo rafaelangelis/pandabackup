@@ -42,7 +42,7 @@ fn init_status_verify_roundtrip() {
     assert!(o.status.success(), "{}", stderr(&o));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["report"]["created"], true);
-    assert_eq!(v["report"]["schemaVersion"], 12);
+    assert_eq!(v["report"]["schemaVersion"], 13);
     let id = v["info"]["catalogId"].as_str().unwrap().to_owned();
 
     let o = cli(base.path(), &["--json", "catalog", "init"]);
@@ -54,7 +54,7 @@ fn init_status_verify_roundtrip() {
     let o = cli(base.path(), &["--json", "catalog", "status"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["state"], "upToDate");
-    assert_eq!(v["schemaVersion"], 12);
+    assert_eq!(v["schemaVersion"], 13);
 
     let o = cli(base.path(), &["catalog", "verify"]);
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));

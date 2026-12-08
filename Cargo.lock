@@ -2919,6 +2919,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "panda-bandeja"
+version = "0.1.0"
+dependencies = [
+ "panda-agent",
+ "panda-fs-windows",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "panda-catalog"
 version = "0.1.0"
 dependencies = [

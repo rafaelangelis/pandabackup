@@ -402,12 +402,14 @@ impl Catalog {
             .transpose()
     }
 
-    /// Remove só o cadastro (a cópia no destino não é tocada).
+    /// Remove só o cadastro (a cópia no destino não é tocada). O estado das
+    /// tarefas automáticas do destino sai junto.
     pub fn remove_destination(&self, id: &str) -> Result<bool, CatalogError> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM destinations WHERE id = ?1", [id])?
-            == 1)
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM task_state WHERE target = ?1", [id])?;
+        let n = tx.execute("DELETE FROM destinations WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(n == 1)
     }
 
     /// Grava o resultado de um envio. `snapshots_on_copy` só em envio

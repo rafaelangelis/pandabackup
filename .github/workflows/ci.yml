@@ -111,9 +111,10 @@ jobs:
         run: pnpm tauri build --no-bundle
 
   agente:
-    # Fase Agente A (ADR-025): instala o serviço de verdade numa conta
-    # virtual, adota um repositório e confere, com um token sem elevação,
-    # o que o usuário comum consegue e o que não consegue fazer. Job
+    # Fases Agente A e B (ADR-025/026): instala o serviço de verdade numa
+    # conta virtual, adota um repositório e confere, com um token sem
+    # elevação, o que o usuário comum consegue e o que não consegue fazer,
+    # as tarefas automáticas e a bandeja. Job
     # separado: mexe no Gerenciador de Serviços e em permissões de pastas.
     name: Agente (serviço do Windows, aceitação)
     runs-on: windows-latest
@@ -128,8 +129,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Build da CLI
-        run: cargo build -p panda-cli --locked
+      - name: Build da CLI e da bandeja
+        run: cargo build -p panda-cli -p panda-bandeja --locked
 
       - name: Aceitação do serviço
         shell: pwsh

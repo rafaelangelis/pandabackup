@@ -24,6 +24,8 @@ pub struct ChildContext {
     pub token: Option<usize>,
     pub nonce: String,
     pub monitor: bool,
+    /// Filho das tarefas automáticas (sem ninguém para responder).
+    pub tasks: bool,
     /// Pasta atual de quem pediu.
     pub dir: Option<String>,
 }
@@ -54,8 +56,14 @@ impl ChildContext {
             token,
             nonce: get(env::NONCE)?,
             monitor: std::env::var(env::MONITOR).ok().as_deref() == Some("1"),
+            tasks: std::env::var(env::TASKS).ok().as_deref() == Some("1"),
             dir: std::env::var(env::DIR).ok(),
         })
+    }
+
+    /// Ninguém responde perguntas (monitor e tarefas automáticas).
+    pub fn unattended(&self) -> bool {
+        self.monitor || self.tasks
     }
 
     fn control(&self, body: &str) -> String {

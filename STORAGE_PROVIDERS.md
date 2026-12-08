@@ -242,3 +242,19 @@ leitura, falta de espaço e remoção durante job.
   liberação) e mais 1 a cada 30 s de reserva; troca de senha deixa a
   fatia antiga; a extensão custa 1 `PUT ?retention` por versão a cada
   N/2 dias (mais a listagem das versões).
+
+## 13. Envio e conferência automáticos (Fase Agente B1, ADR-026)
+
+- Com o serviço, cada destino recebe o envio depois de cada snapshot
+  novo (no máximo a cada 15 min) e no mínimo uma vez por dia; falha tenta
+  de novo com espera crescente (30 s até 1 h). Envio parcial conta como
+  falha.
+- Conferência sem senha semanal (todos os destinos) e completa mensal
+  (só cópias em pasta: decifra tudo com a chave lembrada).
+- Cópia em pasta e SFTP com chave SSH: gravadas/lidas **como o dono**,
+  que precisa ter falado com o serviço nos últimos 10 min (a bandeja faz
+  isso a cada minuto). Sem isso, a tarefa espera (`agent.user_absent`).
+  SFTP com senha e S3 não dependem disso.
+- O resumo (bandeja) avisa cópia sem envio bem-sucedido há mais de 3
+  dias, tarefa com 3 falhas seguidas, conferência com problema e trava de
+  cópia imutável vencendo em menos de 7 dias.

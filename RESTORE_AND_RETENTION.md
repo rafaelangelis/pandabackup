@@ -167,3 +167,19 @@ snapshot marcado continua íntegro e restaurável.
   `retention.forgotten`, `retention.unforgotten`, `repository.gc`
   (contagens, sem caminhos), `repository.gc_simulated`,
   `repository.gc_finished_on_open`.
+
+## 10. Retenção automática pelo serviço (Fase Agente B1, ADR-026)
+
+- Só com o serviço (`agente adotar`). Nasce **desligada**; um
+  administrador liga com `agenda definir <repo> retencao --a-cada 1d`
+  (precisa de regras: `repo retencao definir`).
+- A primeira rodada automática depois de ligar é **só prévia**: mostra o
+  que seria marcado e o que a coleta removeria (auditoria
+  `repository.gc_simulated`, aviso na bandeja). As seguintes aplicam as
+  regras e coletam (respeitando o período de segurança das marcas).
+- Repositório congelado (manual ou pelo alarme): espera, sem contar como
+  falha. Na bateria, espera até 24 h pela tomada.
+- `agenda executar-agora <repo> retencao` roda na hora (administrador);
+  `agenda desligar <repo> retencao` desliga.
+- Verificação do repositório também pode rodar sozinha (semanal por
+  padrão), seguida de `catalog sync`.

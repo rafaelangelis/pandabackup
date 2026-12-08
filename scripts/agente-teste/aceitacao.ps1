@@ -1,8 +1,9 @@
-# Teste de aceitação do serviço (fase Agente A, ADR-025).
+# Teste de aceitação do serviço (fases Agente A e B, ADR-025/026).
 #
 # Instala o serviço de verdade, adota um repositório, confere o que um
-# usuário SEM elevação consegue (e o que não consegue) fazer, devolve e
-# desinstala. Exige administrador e mexe no Gerenciador de Serviços e nas
+# usuário SEM elevação consegue (e o que não consegue) fazer, as tarefas
+# automáticas (envio, conferência, verificação, retenção), a bandeja e o
+# `repo init` pelo serviço, devolve e desinstala. Exige administrador e mexe no Gerenciador de Serviços e nas
 # permissões de pastas: roda na CI (runner descartável). Localmente só com
 # -Forcar, e o usuário precisa ter aceitado (CLAUDE.md: UAC uma vez).
 #
@@ -158,8 +159,9 @@ foreach ($c in @(
     $r = Invoke-Panda $c -Restrito
     Confere ($r.Codigo -ne 0 -and $r.Erro -match 'agent.needs_admin') "recusado sem elevação: $($c[0..1] -join ' ')"
 }
-$r = Invoke-Panda @('repo', 'init', (Join-Path $Pasta 'outro')) -Restrito
-Confere ($r.Codigo -ne 0 -and $r.Erro -match 'not_allowed') 'repo init pelo serviço é recusado'
+$outro = Join-Path $Pasta 'outro'
+$r = Invoke-Panda @('--senha-stdin', 'repo', 'init', '--kdf-minimo', $outro) "$senha`n$senha`n" -Restrito
+Confere ($r.Codigo -ne 0 -and $r.Erro -match 'agent.needs_admin' -and -not (Test-Path $outro)) 'repo init pelo serviço sem elevação é recusado (e nada é criado)'
 
 Write-Host '== Usuário sem elevação, direto no repositório'
 $arquivoRepo = (Get-ChildItem $repo -Recurse -File | Select-Object -First 1).FullName
@@ -186,6 +188,95 @@ Confere (-not (Select-String -Path $logServico -Pattern 'ADMINISTRADOR' -SimpleM
 # ficaria livre enquanto ele atende e qualquer um criaria um pipe novo.
 Confere (-not (Select-String -Path $logServico -Pattern 'pipe: ' -SimpleMatch -CaseSensitive -Quiet)) 'serviço não teve erro ao abrir instâncias do pipe'
 
+Write-Host '== Tarefas automáticas (Agente B)'
+# Uma rodada de tarefas por minuto no serviço: as esperas vão até 4 min.
+function Estado([string]$tarefa, [string]$r = $repo) {
+    $j = (Invoke-Panda @('--json', 'agenda', 'mostrar', '--repo', $r) -Restrito).Saida | ConvertFrom-Json
+    @($j.estados | Where-Object { $_.task -eq $tarefa })[0]
+}
+function Espera([scriptblock]$cond, [int]$segundos = 240) {
+    $fim = (Get-Date).AddSeconds($segundos)
+    while ((Get-Date) -lt $fim) {
+        if (& $cond) { return $true }
+        Start-Sleep -Seconds 5
+    }
+    return [bool](& $cond)
+}
+$copia = Join-Path $Pasta 'copia'
+$r = Invoke-Panda @('destino', 'adicionar', $repo, '--pasta', $copia) -Restrito
+Exige ($r.Codigo -eq 0) "destino em pasta cadastrado pelo serviço $($r.Tudo)"
+foreach ($t in @('envio', 'conferencia', 'verificacao')) {
+    $r = Invoke-Panda @('agenda', 'definir', $repo, $t, '--a-cada', '1m') -Restrito
+    Confere ($r.Codigo -eq 0) "usuário deixa '$t' mais frequente $($r.Erro)"
+}
+foreach ($c in @(
+        @('agenda', 'desligar', $repo, 'envio'),
+        @('agenda', 'definir', $repo, 'verificacao', '--a-cada', '30d'),
+        @('agenda', 'definir', $repo, 'retencao', '--a-cada', '1m'),
+        @('agenda', 'executar-agora', $repo, 'retencao'))) {
+    $r = Invoke-Panda $c -Restrito
+    Confere ($r.Codigo -ne 0 -and $r.Erro -match 'agent.needs_admin') "recusado sem elevação: $($c[0..1] + $c[3] -join ' ')"
+}
+Confere (Espera { $e = Estado 'send'; $e -and $e.lastOutcome -eq 'ok' }) "envio automático depois do snapshot do monitor ($((Estado 'send') | ConvertTo-Json -Compress))"
+Confere ((Test-Path $copia) -and @(Get-ChildItem $copia -Recurse -File).Count -gt 0) 'a cópia em pasta recebeu os arquivos'
+Confere (Espera { $e = Estado 'copyCheck'; $e -and $e.lastOutcome -eq 'ok' }) "conferência agendada da cópia ($((Estado 'copyCheck') | ConvertTo-Json -Compress))"
+Confere (Espera { $e = Estado 'repoCheck'; $e -and $e.lastOutcome -eq 'ok' }) "verificação agendada do repositório ($((Estado 'repoCheck') | ConvertTo-Json -Compress))"
+$aud = (Invoke-Panda @('--json', 'auditoria', 'listar', '--limite', '1000') -Restrito).Saida
+Confere ($aud -match 'task\.send' -and $aud -match 'task\.copy_check' -and $aud -match 'task\.repo_check') 'tarefas automáticas na auditoria'
+Confere ($aud -match 'schedule\.set') 'mudança de agenda na auditoria'
+
+# Retenção: só o administrador liga; a primeira rodada é só prévia.
+$r = Invoke-Panda @('--senha-stdin', 'repo', 'retencao', 'definir', $repo, '--manter-ultimos', '1', '--periodo-seguranca', '1') "$senha`n"
+Confere ($r.Codigo -eq 0) "regras de retenção (administrador) $($r.Tudo)"
+$r = Invoke-Panda @('agenda', 'definir', $repo, 'retencao', '--a-cada', '1m')
+Confere ($r.Codigo -eq 0) "administrador liga a retenção $($r.Tudo)"
+Confere (Espera { $e = Estado 'retention'; $e -and $e.lastOutcome -eq 'preview' }) "primeira retenção automática é só prévia ($((Estado 'retention') | ConvertTo-Json -Compress))"
+Confere ((Invoke-Panda @('--json', 'auditoria', 'listar', '--limite', '1000') -Restrito).Saida -match 'repository\.gc_simulated') 'prévia da retenção na auditoria'
+Confere (Espera { $e = Estado 'retention'; $e -and $e.lastOutcome -eq 'ok' }) "segunda retenção automática aplica ($((Estado 'retention') | ConvertTo-Json -Compress))"
+$r = Invoke-Panda @('seguranca', 'congelar', $repo) -Restrito
+Confere ($r.Codigo -eq 0) "usuário congela as exclusões $($r.Erro)"
+$r = Invoke-Panda @('--json', 'agenda', 'executar-agora', $repo, 'retencao')
+Confere ($r.Tudo -match 'security\.frozen') "congelado: a retenção espera $($r.Tudo)"
+
+# Rodada perdida: com o serviço parado além do intervalo, ela roda ao voltar.
+$antes = (Estado 'repoCheck').lastDoneAt
+Stop-Service $Servico
+Start-Sleep -Seconds 90
+Start-Service $Servico
+Confere (Espera { $e = Estado 'repoCheck'; $e -and $e.lastDoneAt -ne $antes } 180) "verificação perdida roda depois que o serviço volta ($antes -> $((Estado 'repoCheck').lastDoneAt))"
+
+Write-Host '== Bandeja e resumo'
+$r = Invoke-Panda @('--json', 'agente', 'resumo') -Restrito
+$resumo = $null
+try { $resumo = $r.Saida | ConvertFrom-Json } catch { }
+Confere ($r.Codigo -eq 0 -and $resumo -and $resumo.nivel) "resumo do serviço para o dono $($r.Erro)"
+Confere (-not ($r.Saida -match [regex]::Escape($Pasta))) 'o resumo não traz caminhos'
+$bandeja = Join-Path $env:ProgramFiles "$Servico\pandabackup-bandeja.exe"
+Confere (Test-Path $bandeja) 'bandeja instalada ao lado do executável do serviço'
+$run = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue)."PandaBackup-bandeja-$Servico"
+Confere ($run -and $run -match [regex]::Escape($bandeja)) "bandeja abre no login ($run)"
+if (Test-Path $bandeja) {
+    $vistos = Join-Path $env:LOCALAPPDATA 'PandaBackup\bandeja.json'
+    Remove-Item $vistos -ErrorAction SilentlyContinue
+    $b1 = Start-Process $bandeja -ArgumentList @('--servico', $Servico) -PassThru
+    Start-Sleep -Seconds 10
+    Confere (-not $b1.HasExited) 'bandeja do dono continua aberta'
+    Confere (Test-Path $vistos) 'bandeja consultou o serviço e guardou os avisos vistos'
+    $b2 = Start-Process $bandeja -ArgumentList @('--servico', $Servico) -PassThru
+    Confere ($b2.WaitForExit(10000)) 'segunda bandeja na mesma sessão fecha sozinha'
+    if (-not $b1.HasExited) { Stop-Process -Id $b1.Id -Force }
+}
+
+Write-Host '== repo init pelo serviço (administrador)'
+$novo = Join-Path $Pasta 'novo'
+$r = Invoke-Panda @('--senha-stdin', 'repo', 'init', '--kdf-minimo', $novo) "$senha`n$senha`n"
+Confere ($r.Codigo -eq 0) "administrador cria repositório pelo serviço $($r.Erro)"
+Confere ((Invoke-Panda @('repo', 'list') -Restrito).Saida -match [regex]::Escape($novo)) 'repositório novo é do serviço'
+Confere ([Restrito]::Tentar('gravar', (Join-Path $novo 'intruso.txt')) -ne 'ok') 'usuário sem elevação não grava no repositório novo'
+# Sem --lembrar no init: o snapshot pede a senha (repassada pelo pipe).
+$r = Invoke-Panda @('--senha-stdin', 'snapshot', 'create', $novo, '--dir', $origem) "$senha`n" -Restrito
+Confere ($r.Codigo -eq 0) "snapshot no repositório novo pelo serviço $($r.Erro)"
+
 Write-Host '== Pipe: impostor e lixo'
 foreach ($lixo in @([byte[]](0xff, 0xff, 0xff, 0x7f), [byte[]](5, 0, 0, 0, 0x7b, 0x6c, 0x69, 0x78, 0x6f))) {
     $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', $Servico, [System.IO.Pipes.PipeDirection]::InOut)
@@ -206,6 +297,9 @@ Confere ($r.Codigo -eq 0) "repositório íntegro depois de tudo $($r.Tudo)"
 $r = Invoke-Panda @('agente', 'desinstalar', '--nome', $Servico)
 Confere ($r.Codigo -eq 0) "desinstalação $($r.Tudo)"
 Confere (-not (Get-Service $Servico -ErrorAction SilentlyContinue)) 'serviço removido'
+Confere (-not (Test-Path (Join-Path $env:ProgramFiles "$Servico\pandabackup-bandeja.exe"))) 'bandeja removida'
+$run = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue)."PandaBackup-bandeja-$Servico"
+Confere (-not $run) 'bandeja não abre mais no login'
 Confere (Test-Path (Join-Path $env:ProgramData $Servico)) 'dados do serviço preservados'
 
 if ($falhas.Count -gt 0) {

@@ -592,3 +592,32 @@ a partir dos manifests do repositório (o teste
   com quantas chaves e segredos vieram).
 - Rollback: `agente devolver` (permissões dos repositórios voltam para
   o usuário). O catálogo do serviço fica guardado (nada é apagado).
+
+### 8.18 Fase Agente B1 (ADR-026): migração 0013 (agendas)
+
+- `schedules(repository_id, task, enabled, every_minutes, updated_at)`,
+  chave (repositório, tarefa). `task` ∈ `send`, `copy_check`,
+  `copy_check_full`, `repo_check`, `retention`; `every_minutes` de 1 a
+  527 040 (366 dias). Sem linha = padrão da tarefa (envio e retenção
+  diários, conferência e verificação semanais, conferência completa
+  mensal; só a retenção nasce desligada).
+- `task_state(repository_id, task, target, since, last_attempt_at,
+  last_outcome, last_code, last_done_at, failures)`, chave (repositório,
+  tarefa, alvo). `target` vazio = o repositório; senão, o id do destino
+  (até 64 caracteres). `last_outcome` ∈ `ok`, `problems`, `failed`,
+  `skipped`, `preview`; `failures` conta falhas seguidas (espera não
+  conta). `STRICT`, `CHECK` em tudo o que tem faixa.
+- Ligar a retenção apaga o estado dela (a próxima rodada automática é
+  prévia). Remover um destino apaga o estado das tarefas dele, na mesma
+  transação.
+- Eventos de auditoria novos: `schedule.set`, `schedule.disabled`,
+  `task.send`, `task.copy_check`, `task.copy_check_full`,
+  `task.repo_check`, `task.retention` (resultado e código, sem caminhos).
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v12-pre-v13-….db`); tabelas novas vazias (valem os padrões).
+  Teste `v12_catalog_migrates_to_v13_with_default_schedules`; checksum
+  congelado.
+- Rollback: o binário da Agente A recusa o catálogo v13. Voltando pela
+  cópia `catalog-v12-pre-v13-….db`, perdem-se só as agendas mudadas e o
+  histórico das tarefas (o binário antigo não roda tarefas). Repositório,
+  cópias e snapshots não mudam.

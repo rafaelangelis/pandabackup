@@ -775,3 +775,20 @@ Não coberto por teste automático: dois usuários no mesmo computador
 (`agent.not_owner`; a criação de um usuário de teste na CI ficou de fora
 desta fase) e reinício do Windows com o serviço adotado (o spike provou o
 DPAPI da conta virtual depois de reiniciar o serviço).
+
+## 12. Fase Agente B1 (ADR-026)
+
+| Área | O que é testado |
+|---|---|
+| Catálogo (migração 0013) | v12 migra para v13 com os padrões; agendas gravadas e valores fora da faixa recusados pelo esquema; falhas seguidas contadas, espera não conta, última execução lembrada; ligar a retenção recomeça pela prévia; remover destino apaga o estado das tarefas dele; snapshots pendentes/falhos não contam como "último snapshot"; checksum congelado |
+| Quando roda | periódica a partir da última execução; envio depois de snapshot novo com intervalo mínimo; espera crescente depois de falha; espera de 15 min sem contar falha; pesadas esperam a tomada até 24 h; intervalo lido e escrito (`1m` a `366d`) |
+| Comandos `agenda` | padrões marcados, definir e desligar; `executar-agora` envia, confere e acha cópia corrompida (código 2); retenção espera sem regras e com o repositório congelado; `agente tarefas` recusado fora do serviço |
+| Classificação | o processo de tarefas só roda tarefas; `repo init` exige administrador; desligar e retenção exigem administrador; usuário só deixa mais frequente |
+| Bandeja | resumo da CLI lido; avisos mostrados uma vez, o mais grave primeiro, mesmo depois de novo login; lista de vistos com limite; sem pasta de dados = só memória; erros que fecham a bandeja (não instalado, não é o dono) e que avisam (parado, impostor); campos fixos cortados e terminados; ícone embutido é PNG |
+| Windows | estado da bateria lido; token mantido duplicado |
+| Aceitação (CI, administrador) | `scripts/agente-teste/aceitacao.ps1` estendido: envio automático para cópia em pasta depois do snapshot do monitor; conferência e verificação agendadas e na auditoria; usuário sem elevação não desliga, não deixa menos frequente, não liga nem roda a retenção (`agent.needs_admin`); administrador liga a retenção: primeira rodada prévia (auditoria `repository.gc_simulated`), segunda aplica; congelado → `security.frozen`; rodada perdida roda depois de parar o serviço além do intervalo; resumo do dono sem caminhos; bandeja instalada, no `Run`, aberta para o dono, segunda instância fecha; `repo init` pelo serviço recusado sem elevação (nada criado) e funcionando com ela (usuário não grava na pasta nova; snapshot pelo serviço); desinstalação remove bandeja e registro |
+
+Não coberto automaticamente: a notificação aparecendo na tela (a CI não
+tem área de notificação visível; a lógica de quais avisos mostrar é
+testada) e "outro usuário abre a bandeja" (precisa de uma segunda conta
+logada; a recusa `agent.not_owner` é a mesma da Agente A).

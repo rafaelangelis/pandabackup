@@ -5,8 +5,8 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 12;
-const NEXT: u32 = 13;
+const LATEST: u32 = 13;
+const NEXT: u32 = LATEST + 1;
 
 const M2_OK: Migration = Migration {
     version: NEXT,
@@ -520,6 +520,10 @@ fn published_migration_checksums_are_frozen() {
         (
             12,
             "2f7c1e26c5053a2495f50aadebc0951a2de08835886c689f5963581e1c247f4e",
+        ),
+        (
+            13,
+            "fdeea301521c0828c58f0c3228a3bb61ad73d1693ef6f074eb5696bf17949053",
         ),
     ];
     for (version, expected) in frozen {
@@ -1319,13 +1323,13 @@ fn v7_catalog_migrates_to_the_latest_keeping_destinations() {
         })
         .unwrap();
     drop(cat);
-    // Um catálogo v7 vai direto para a versão atual (0008 a 0012).
+    // Um catálogo v7 vai direto para a versão atual (0008 em diante).
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![8, 9, 10, 11, 12]);
+    assert_eq!(rep.migrations_applied, (8..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v7-pre-v12-")
+            .starts_with(&format!("catalog-v7-pre-v{LATEST}-"))
     );
     assert_eq!(
         cat.destination(&d.id).unwrap().unwrap().location,
@@ -1495,11 +1499,11 @@ fn v8_catalog_migrates_to_the_latest_keeping_sftp_destinations() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![9, 10, 11, 12]);
+    assert_eq!(rep.migrations_applied, (9..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v8-pre-v12-")
+            .starts_with(&format!("catalog-v8-pre-v{LATEST}-"))
     );
     assert_eq!(cat.sftp_details(&d.id).unwrap().unwrap().auth, "password");
     assert_eq!(cat.s3_details(&d.id).unwrap(), None);
@@ -1743,11 +1747,11 @@ fn v9_catalog_migrates_to_the_latest_keeping_s3_destinations_and_snapshots() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![10, 11, 12]);
+    assert_eq!(rep.migrations_applied, (10..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v9-pre-v12-")
+            .starts_with(&format!("catalog-v9-pre-v{LATEST}-"))
     );
     assert_eq!(cat.s3_details(&d.id).unwrap().unwrap().bucket, "balde");
     assert!(cat.snapshot(S1).unwrap().is_some());
@@ -1971,11 +1975,11 @@ fn v10_catalog_migrates_to_v11_without_alerts() {
     cat.put_snapshots(&[committed_at(S1, T0)]).unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![11, 12]);
+    assert_eq!(rep.migrations_applied, (11..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v10-pre-v12-")
+            .starts_with(&format!("catalog-v10-pre-v{LATEST}-"))
     );
     assert!(cat.snapshot(S1).unwrap().is_some());
     assert!(cat.security_alerts(None, false).unwrap().is_empty());
@@ -2010,11 +2014,11 @@ fn v11_catalog_migrates_to_v12_and_s3_destinations_become_lockable() {
         .unwrap();
     drop(cat);
     let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
-    assert_eq!(rep.migrations_applied, vec![12]);
+    assert_eq!(rep.migrations_applied, (12..=LATEST).collect::<Vec<_>>());
     assert!(
         rep.pre_migration_backup
             .unwrap()
-            .starts_with("catalog-v11-pre-v12-")
+            .starts_with(&format!("catalog-v11-pre-v{LATEST}-"))
     );
     // Destino comum continua comum.
     assert_eq!(cat.destination_lock(&d.id).unwrap(), None);
@@ -2117,4 +2121,193 @@ fn copy_with_wrong_source_key_creates_nothing() {
     let k2 = panda_keystore::CatalogKey::generate().unwrap();
     assert!(copy_rekeyed(&paths.db, &wrong, &staged, &k2).is_err());
     assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+}
+
+// ------------------------------------------------------------ agendas (0013)
+
+#[test]
+fn v12_catalog_migrates_to_v13_with_default_schedules() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..12]).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    let d = cat
+        .add_destination(&NewDestination {
+            repository_id: REPO,
+            kind: "folder",
+            location: r"E:\Copia",
+            medium: "removable",
+        })
+        .unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![13]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v12-pre-v13-")
+    );
+    assert_eq!(cat.destination(&d.id).unwrap().unwrap().id, d.id);
+    // Sem configuração: padrões, e retenção automática desligada.
+    let all = cat.schedules(None).unwrap();
+    assert_eq!(all.len(), TaskKind::ALL.len());
+    for s in &all {
+        assert_eq!(s.updated_at, None);
+        assert_eq!(s.enabled, s.task != TaskKind::Retention, "{:?}", s.task);
+        assert_eq!(s.every_minutes, s.task.default_every_minutes());
+    }
+    assert!(cat.task_states(None).unwrap().is_empty());
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn schedules_are_saved_and_the_schema_refuses_bad_values() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    cat.set_schedule(REPO, TaskKind::Send, true, 60).unwrap();
+    let s = cat.schedule(REPO, TaskKind::Send).unwrap();
+    assert!(s.enabled && s.every_minutes == 60 && s.updated_at.is_some());
+    cat.set_schedule(REPO, TaskKind::Send, false, 60).unwrap();
+    assert!(!cat.schedule(REPO, TaskKind::Send).unwrap().enabled);
+    // Fora dos limites: erro e nada muda.
+    assert!(cat.set_schedule(REPO, TaskKind::Send, true, 0).is_err());
+    assert!(
+        cat.set_schedule(REPO, TaskKind::Send, true, 527_041)
+            .is_err()
+    );
+    assert!(!cat.schedule(REPO, TaskKind::Send).unwrap().enabled);
+    // Repositório desconhecido: chave estrangeira.
+    assert!(
+        cat.set_schedule(
+            "00000000-0000-0000-0000-000000000000",
+            TaskKind::Send,
+            true,
+            60
+        )
+        .is_err()
+    );
+    assert_eq!(
+        cat.schedules(Some(REPO)).unwrap().len(),
+        TaskKind::ALL.len()
+    );
+    assert!(cat.schedules(Some("outro")).unwrap().is_empty());
+}
+
+#[test]
+fn task_runs_count_failures_and_remember_the_last_done() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    let t = TaskKind::RepoCheck;
+    // Registrar sem estado criado é erro (nunca some em silêncio).
+    assert!(
+        cat.record_task_run(REPO, t, "", TaskOutcome::Ok, None, T0)
+            .is_err()
+    );
+    let s = cat.task_state(REPO, t, "", T0).unwrap();
+    assert_eq!(
+        (s.since.as_str(), s.failures, s.last_outcome),
+        (T0, 0, None)
+    );
+    // Criar de novo não muda o "desde quando".
+    assert_eq!(cat.task_state(REPO, t, "", T7).unwrap().since, T0);
+    cat.record_task_run(REPO, t, "", TaskOutcome::Failed, Some("repo.not_found"), T0)
+        .unwrap();
+    cat.record_task_run(REPO, t, "", TaskOutcome::Failed, Some("repo.not_found"), T0)
+        .unwrap();
+    cat.record_task_run(REPO, t, "", TaskOutcome::Skipped, Some("on_battery"), T0)
+        .unwrap();
+    let s = cat.task_state(REPO, t, "", T7).unwrap();
+    assert_eq!(s.failures, 2);
+    assert_eq!(s.last_outcome, Some(TaskOutcome::Skipped));
+    assert_eq!(s.last_done_at, None);
+    cat.record_task_run(REPO, t, "", TaskOutcome::Problems, Some("repo.check"), T7)
+        .unwrap();
+    let s = cat.task_state(REPO, t, "", T7).unwrap();
+    assert_eq!(s.failures, 0);
+    assert_eq!(s.last_done_at.as_deref(), Some(T7));
+    assert_eq!(s.last_code.as_deref(), Some("repo.check"));
+    // Código grande demais: o esquema recusa.
+    assert!(
+        cat.record_task_run(REPO, t, "", TaskOutcome::Failed, Some(&"x".repeat(101)), T7)
+            .is_err()
+    );
+}
+
+#[test]
+fn enabling_retention_resets_its_state_and_removing_a_destination_drops_its_tasks() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    cat.task_state(REPO, TaskKind::Retention, "", T0).unwrap();
+    cat.record_task_run(
+        REPO,
+        TaskKind::Retention,
+        "",
+        TaskOutcome::Preview,
+        None,
+        T0,
+    )
+    .unwrap();
+    cat.task_state(REPO, TaskKind::RepoCheck, "", T0).unwrap();
+    // Mudar outra tarefa não mexe na retenção; desligar também não.
+    cat.set_schedule(REPO, TaskKind::Send, true, 30).unwrap();
+    cat.set_schedule(REPO, TaskKind::Retention, false, DAY_MINUTES)
+        .unwrap();
+    assert_eq!(cat.task_states(Some(REPO)).unwrap().len(), 2);
+    // Ligar apaga o estado: a próxima automática é só prévia.
+    cat.set_schedule(REPO, TaskKind::Retention, true, DAY_MINUTES)
+        .unwrap();
+    let left = cat.task_states(Some(REPO)).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].task, TaskKind::RepoCheck);
+    let d = cat
+        .add_destination(&NewDestination {
+            repository_id: REPO,
+            kind: "folder",
+            location: r"E:\Copia",
+            medium: "removable",
+        })
+        .unwrap();
+    cat.task_state(REPO, TaskKind::Send, &d.id, T0).unwrap();
+    cat.task_state(REPO, TaskKind::CopyCheck, &d.id, T0)
+        .unwrap();
+    assert_eq!(cat.task_states(Some(REPO)).unwrap().len(), 3);
+    assert!(cat.remove_destination(&d.id).unwrap());
+    assert_eq!(cat.task_states(Some(REPO)).unwrap().len(), 1);
+    assert!(cat.verify().unwrap().is_ok());
+}
+
+#[test]
+fn the_latest_commit_ignores_pending_and_failed_snapshots() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    assert_eq!(cat.latest_commit_at(REPO).unwrap(), None);
+    let mut a = snap(
+        "00000000-0000-0000-0000-00000000000a",
+        SnapshotStatus::Committed,
+    );
+    a.committed_at = Some("2026-12-04T10:00:01.000000Z".into());
+    let mut b = snap(
+        "00000000-0000-0000-0000-00000000000b",
+        SnapshotStatus::Degraded,
+    );
+    b.committed_at = Some("2026-12-05T10:00:01.000000Z".into());
+    let c = snap(
+        "00000000-0000-0000-0000-00000000000c",
+        SnapshotStatus::Failed,
+    );
+    cat.put_snapshots(&[a, b, c]).unwrap();
+    cat.insert_pending_snapshot(
+        "00000000-0000-0000-0000-00000000000d",
+        REPO,
+        "2026-12-09T00:00:00.000000Z",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        cat.latest_commit_at(REPO).unwrap().as_deref(),
+        Some("2026-12-05T10:00:01.000000Z")
+    );
 }

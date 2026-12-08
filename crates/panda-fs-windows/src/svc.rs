@@ -385,6 +385,90 @@ pub fn service_data_sddl(service_sid: &Sid) -> String {
     )
 }
 
+/// Chave do Windows com os programas abertos no login de **todos** os
+/// usuários (só administradores gravam).
+const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+
+/// Abre `command` no login de todos os usuários (valor `value` em
+/// `HKLM\...\Run`; exige administrador). Usado pelo ícone da bandeja
+/// (Agente B).
+pub fn set_run_at_login(value: &str, command: &str) -> Result<(), FsError> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_SZ, RegSetKeyValueW};
+    let key = w(RUN_KEY)?;
+    let name = w(value)?;
+    let data = w(command)?;
+    let bytes = u32::try_from(data.len() * 2).map_err(|_| FsError::InvalidPath("comando longo"))?;
+    // SAFETY: textos terminados em NUL, vivos durante a chamada; o tamanho
+    // inclui o NUL final, como REG_SZ pede.
+    let rc = unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_SZ,
+            data.as_ptr().cast(),
+            bytes,
+        )
+    };
+    if rc != 0 {
+        return Err(FsError::Win32 {
+            op: "RegSetKeyValueW",
+            code: rc,
+        });
+    }
+    Ok(())
+}
+
+/// Tira `value` dos programas abertos no login. `Ok(false)` se não havia.
+pub fn remove_run_at_login(value: &str) -> Result<bool, FsError> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RegDeleteKeyValueW};
+    let key = w(RUN_KEY)?;
+    let name = w(value)?;
+    // SAFETY: textos terminados em NUL, vivos durante a chamada.
+    let rc = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr()) };
+    match rc {
+        0 => Ok(true),
+        2 => Ok(false),
+        code => Err(FsError::Win32 {
+            op: "RegDeleteKeyValueW",
+            code,
+        }),
+    }
+}
+
+/// O comando registrado em `value` para abrir no login (`None` se não há).
+pub fn run_at_login(value: &str) -> Result<Option<String>, FsError> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let key = w(RUN_KEY)?;
+    let name = w(value)?;
+    let mut buf = vec![0u16; 2048];
+    let mut len = u32::try_from(buf.len() * 2).unwrap_or(u32::MAX);
+    // SAFETY: buffer de `len` bytes; textos terminados em NUL.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    match rc {
+        0 => {
+            let n = (len as usize / 2).min(buf.len());
+            let text = String::from_utf16_lossy(&buf[..n]);
+            Ok(Some(text.trim_end_matches(char::from(0)).to_owned()))
+        }
+        2 => Ok(None),
+        code => Err(FsError::Win32 {
+            op: "RegGetValueW",
+            code,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

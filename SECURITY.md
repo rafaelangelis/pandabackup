@@ -134,6 +134,29 @@ expostos a provedores. Não usar nome de arquivo como object key.
     o log do serviço (só comando, SID, pid e códigos).
 -   Riscos: R94–R100.
 
+### 7.2 Tarefas automáticas e bandeja (Fase Agente B1, ADR-026)
+
+-   Agendador dentro do serviço (não o Agendador de Tarefas do Windows):
+    um filho `agente tarefas` por minuto, que só roda isso; nunca pede
+    senha (sem chave lembrada, a tarefa espera).
+-   O que reduz proteção continua exigindo administrador: desligar
+    qualquer tarefa, deixar uma tarefa menos frequente que o padrão,
+    ligar/mudar/rodar a retenção. A retenção automática nasce
+    desligada, começa por uma prévia e espera com o repositório
+    congelado.
+-   Gravações nas cópias em pasta: como o **dono**, com a cópia do token
+    dele guardada por até 10 min depois de um pedido dele (R101); sem
+    ela, a tarefa espera. Nunca como o serviço.
+-   Bandeja: executável em `%ProgramFiles%` (só administradores gravam),
+    aberto pelo `HKLM\…\Run`; fala com o serviço pelo mesmo cliente da
+    CLI (confere o processo do serviço) e só com o comando de resumo
+    (leitura); quem não é o dono recebe `agent.not_owner` e ela fecha.
+    Menu sem nenhuma ação que reduz proteção. Avisos e resumo **sem
+    caminhos** (o texto pode aparecer na tela bloqueada).
+-   `repo init` pelo serviço: só administrador; pasta criada como ele e
+    protegida na hora; pasta de rede recusada.
+-   Riscos: R101–R104.
+
 ## 8. Ransomware e imutabilidade
 
 Detecção por anomalias é heurística, não antivírus. Permitir pausa,

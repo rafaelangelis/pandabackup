@@ -21,6 +21,7 @@ pub mod migrations;
 mod monitor;
 mod records;
 mod retention;
+mod schedules;
 mod security;
 
 pub use chunks::{ChunkPending, ChunkRow, ChunkSummary, SnapshotMetrics};
@@ -36,6 +37,7 @@ pub use records::{RepositoryRecord, SnapshotRecord, SnapshotStatus};
 pub use retention::{
     DEFAULT_SAFETY_DAYS, NewRemoval, RemovalReason, RetentionPolicy, SnapshotRemoval,
 };
+pub use schedules::{DAY_MINUTES, Schedule, TaskKind, TaskOutcome, TaskState};
 pub use security::{
     AlertKind, AlertStatus, Evidence, ExclusionKind, FolderSecurity, FreezeState,
     MAX_EVIDENCE_PER_SIGNAL, MonitorPause, NewAlert, OpenedAlert, PauseReason, SecurityAlert,

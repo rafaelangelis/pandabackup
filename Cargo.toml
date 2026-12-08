@@ -14,6 +14,7 @@ members = [
     "crates/panda-storage",
     "crates/panda-agent",
     "apps/panda-cli",
+    "apps/panda-bandeja",
     "apps/desktop/src-tauri",
     "tools/cdc-poc",
 ]

@@ -164,9 +164,22 @@ elevação, o usuário não grava, não apaga nem lê o repositório adotado e
 não resolve alertas, não pausa, não roda coleta; restauração na própria
 pasta funciona; o monitor do serviço grava sozinho.
 
-**Agente B:** agendas (retenção, coleta, envio), ícone na bandeja,
-alertas do Windows, VSS no serviço, R53, `repo init` e destinos de rede
-pelo serviço.
+**Agente B:** dividida em B1 e B2 (plano aprovado em 2026-12-08,
+ADR-026).
+
+**Agente B1 (aprovada em 2026-12-08):** agendador dentro do
+serviço (envio às cópias depois de cada snapshot e no mínimo diário,
+conferências, verificação, retenção + coleta só com administrador e
+prévia antes), comandos `agenda`, ícone na bandeja com avisos do
+Windows sem caminhos, `repo init` pelo serviço (administrador).
+**Aceite:** teste de aceitação na CI: envio automático depois do
+snapshot do monitor, conferência e verificação agendadas, usuário sem
+elevação não desliga tarefas nem mexe na retenção, retenção começa por
+prévia e respeita o congelamento, rodada perdida roda depois de
+reiniciar, bandeja instalada e só para o dono, `repo init` pelo serviço.
+
+**Agente B2:** VSS no serviço, R53, destinos em pasta de rede pelo
+serviço (R98).
 
 ## Fase 12 --- Interface premium completa
 

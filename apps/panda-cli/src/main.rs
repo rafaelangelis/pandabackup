@@ -9,6 +9,7 @@
 //! apagados.
 #![allow(clippy::print_stdout)]
 
+mod agenda_cmds;
 mod agent_mode;
 mod agente_cmds;
 mod dest_cmds;
@@ -119,6 +120,10 @@ enum Command {
     /// usuário e repositórios que só o serviço grava.
     #[command(subcommand)]
     Agente(agente_cmds::AgenteCmd),
+    /// Tarefas automáticas do serviço: envio às cópias, conferências,
+    /// verificação e retenção (quando rodam e como foi a última vez).
+    #[command(subcommand)]
+    Agenda(agenda_cmds::AgendaCmd),
 }
 
 #[derive(Subcommand, Debug)]
@@ -309,6 +314,7 @@ fn run(cli: &Cli, dirs: &AppDirs) -> CmdResult {
         Command::Seguranca(cmd) => security_cmds::run_seguranca(cli.json, dirs, cmd),
         Command::Auditoria(cmd) => security_cmds::run_auditoria(cli.json, dirs, cmd),
         Command::Agente(cmd) => agente_cmds::run(cli.json, dirs, cmd),
+        Command::Agenda(cmd) => agenda_cmds::run(cli.json, dirs, cmd),
         Command::Catalog(CatalogCmd::Sync { repo }) => repo_cmds::run_sync(cli.json, dirs, repo),
         Command::Paths => {
             #[derive(Serialize)]

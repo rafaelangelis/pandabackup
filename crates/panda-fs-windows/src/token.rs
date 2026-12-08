@@ -255,6 +255,12 @@ impl Token {
         self.duplicate(true, TOKEN_IMPERSONATE | TOKEN_QUERY)
     }
 
+    /// Cópia não herdável que pode ser duplicada de novo (o serviço guarda
+    /// a do dono por alguns minutos para as tarefas automáticas, ADR-026).
+    pub fn duplicate_kept(&self) -> Result<Self, FsError> {
+        self.duplicate(false, TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_DUPLICATE)
+    }
+
     fn duplicate(&self, inheritable: bool, access: u32) -> Result<Self, FsError> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,

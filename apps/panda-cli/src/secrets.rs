@@ -52,10 +52,10 @@ pub(crate) fn uses_recovery() -> bool {
 pub(crate) fn read_secret(prompt: &str) -> Result<Zeroizing<String>, Err> {
     // Pelo serviço: a pergunta vai para a CLI de quem pediu.
     if let Some(ctx) = crate::agent_mode::ctx() {
-        if ctx.monitor {
+        if ctx.unattended() {
             return Err((
                 "agent.no_remembered_key",
-                "o monitor do serviço não tem como pedir senha: lembre a chave do repositório (`repo senha lembrar`)".into(),
+                "o monitor e as tarefas automáticas do serviço não têm como pedir senha: lembre a chave do repositório (`repo senha lembrar`)".into(),
             ));
         }
         return ctx

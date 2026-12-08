@@ -41,6 +41,31 @@ pub struct ServerConfig {
     /// Avisos para o supervisor reiniciar o monitor.
     pub monitor_restart: Mutex<Sender<()>>,
     pub log: Arc<crate::service::Log>,
+    /// Último token do dono (de qualquer pedido dele, como o da bandeja) e
+    /// quando chegou. As tarefas automáticas gravam no lado do usuário
+    /// (cópia em pasta) só com ele, e só enquanto é recente (ADR-026).
+    pub owner_token: Mutex<Option<(Token, std::time::Instant)>>,
+}
+
+/// Por quanto tempo o token do dono vale para as tarefas automáticas depois
+/// do último pedido dele (a bandeja pede o estado a cada minuto enquanto
+/// ele está conectado).
+pub const OWNER_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+impl ServerConfig {
+    /// Cópia do token do dono, se recente.
+    pub fn fresh_owner_token(&self) -> Option<Token> {
+        let mut g = self.owner_token.lock().ok()?;
+        match g.as_ref() {
+            Some((t, at)) if at.elapsed() < OWNER_TOKEN_TTL => t.duplicate_kept().ok(),
+            Some(_) => {
+                // Venceu: o serviço não guarda mais.
+                *g = None;
+                None
+            }
+            None => None,
+        }
+    }
 }
 
 /// Uma criação de processo filho por vez: o token herdável de um pedido
@@ -172,6 +197,12 @@ fn handle(cfg: &ServerConfig, conn: &mut PipeConn) {
             },
         );
     }
+    if owner
+        && let Ok(kept) = token.duplicate_kept()
+        && let Ok(mut g) = cfg.owner_token.lock()
+    {
+        *g = Some((kept, std::time::Instant::now()));
+    }
     let pid = conn.client_pid().unwrap_or(0);
     // Só o comando (primeiro argumento que não é opção) vai para o log:
     // caminhos podem ser pessoais.
@@ -271,6 +302,7 @@ pub(crate) fn spawn(
         env::TOKEN,
         env::NONCE,
         env::MONITOR,
+        env::TASKS,
         env::DIR,
         "PANDA_RESTRINGIR_TOKEN",
     ] {

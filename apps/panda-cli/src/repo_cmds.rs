@@ -425,92 +425,15 @@ pub fn run_repo(json: bool, dirs: &AppDirs, cmd: &RepoCmd) -> CmdResult {
             kdf_minimo,
             formato,
         } => {
-            if formato.is_some() {
-                let out =
-                    panda_engine::init_repository(&cat, repo, APP_VERSION).map_err(eng_err)?;
-                if json {
-                    print_json(&out);
-                } else {
-                    println!("{}", warning_for(out.header.format_version));
-                    println!("Repositório criado: {}", out.header.repository_id);
-                    println!("Pasta: {}", repo.display());
-                    print_format(&out.header);
-                    print_acl(out.acl_not_applied.as_deref());
-                }
-                return Ok(ExitCode::SUCCESS);
+            // Pelo serviço (Agente B): pasta criada como o administrador,
+            // só do serviço; o repositório entra na lista da adoção.
+            if crate::agent_mode::ctx().is_some() {
+                let prepared = crate::agente_cmds::service_repo_prepare(repo)?;
+                let r = init_repo(json, &cat, &prepared.path, *lembrar, *kdf_minimo, *formato);
+                crate::agente_cmds::service_repo_finish(json, &prepared, r.is_ok())?;
+                return r;
             }
-            let password = crate::secrets::new_password()?;
-            let (kdf, took) = kdf_params(*kdf_minimo)?;
-            let made = panda_engine::init_repository_encrypted(
-                &cat,
-                repo,
-                APP_VERSION,
-                password.as_bytes(),
-                kdf,
-            )
-            .map_err(eng_err)?;
-            let (out, rk) = (&made.outcome, &made.recovery_key);
-            // A partir daqui o repositório existe: nada pode impedir que a
-            // chave de recuperação seja mostrada. Falhas viram avisos.
-            let mut warnings: Vec<String> = Vec::new();
-            if let Some(e) = &made.catalog_error {
-                warnings.push(format!(
-                    "o repositório foi criado, mas não foi registrado no catálogo ({}); ele será registrado ao abrir",
-                    e
-                ));
-            }
-            if !json {
-                println!("{}", warning_for(out.header.format_version));
-                println!("Repositório criado: {}", out.header.repository_id);
-                println!("Pasta: {}", repo.display());
-                print_format(&out.header);
-                print_acl(out.acl_not_applied.as_deref());
-                print_kdf(&kdf, took);
-                show_recovery_key(rk, !crate::secrets::uses_stdin());
-            }
-            let remembered = if *lembrar {
-                let creds =
-                    Credentials::Password(zeroize::Zeroizing::new(password.as_bytes().to_vec()));
-                match open_with_hint(&cat, repo, &creds).and_then(|o| remember(&o.repo)) {
-                    Ok(_) => true,
-                    Err((code, msg)) => {
-                        warnings.push(format!(
-                            "a chave não foi lembrada neste computador ({code}: {msg}); use depois: repo senha lembrar"
-                        ));
-                        false
-                    }
-                }
-            } else {
-                false
-            };
-            if json {
-                #[derive(Serialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Out<'a> {
-                    #[serde(flatten)]
-                    init: &'a panda_repository::InitOutcome,
-                    recovery_key: &'a str,
-                    remembered: bool,
-                    warnings: &'a [String],
-                }
-                let text = rk.display();
-                print_json(&Out {
-                    init: out,
-                    recovery_key: text.as_str(),
-                    remembered,
-                    warnings: &warnings,
-                });
-            } else {
-                if remembered {
-                    println!(
-                        "Chave lembrada neste computador (protegida pelo Windows para este usuário). Para esquecer: repo senha esquecer."
-                    );
-                }
-                for w in &warnings {
-                    println!("ATENÇÃO: {w}");
-                }
-            }
-            Ok(ExitCode::SUCCESS)
+            init_repo(json, &cat, repo, *lembrar, *kdf_minimo, *formato)
         }
         RepoCmd::Senha(cmd) => run_senha(json, &cat, cmd),
         RepoCmd::Verify { repo, full } => {
@@ -1293,4 +1216,94 @@ fn print_restore(r: &RestoreReport) {
     for w in &r.metadata_warnings {
         println!("Aviso: {w}");
     }
+}
+
+/// `repo init` (aqui ou dentro do serviço).
+fn init_repo(
+    json: bool,
+    cat: &Catalog,
+    repo: &Path,
+    lembrar: bool,
+    kdf_minimo: bool,
+    formato: Option<u16>,
+) -> CmdResult {
+    if formato.is_some() {
+        let out = panda_engine::init_repository(cat, repo, APP_VERSION).map_err(eng_err)?;
+        if json {
+            print_json(&out);
+        } else {
+            println!("{}", warning_for(out.header.format_version));
+            println!("Repositório criado: {}", out.header.repository_id);
+            println!("Pasta: {}", repo.display());
+            print_format(&out.header);
+            print_acl(out.acl_not_applied.as_deref());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let password = crate::secrets::new_password()?;
+    let (kdf, took) = kdf_params(kdf_minimo)?;
+    let made =
+        panda_engine::init_repository_encrypted(cat, repo, APP_VERSION, password.as_bytes(), kdf)
+            .map_err(eng_err)?;
+    let (out, rk) = (&made.outcome, &made.recovery_key);
+    // A partir daqui o repositório existe: nada pode impedir que a
+    // chave de recuperação seja mostrada. Falhas viram avisos.
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(e) = &made.catalog_error {
+        warnings.push(format!(
+            "o repositório foi criado, mas não foi registrado no catálogo ({}); ele será registrado ao abrir",
+            e
+        ));
+    }
+    if !json {
+        println!("{}", warning_for(out.header.format_version));
+        println!("Repositório criado: {}", out.header.repository_id);
+        println!("Pasta: {}", repo.display());
+        print_format(&out.header);
+        print_acl(out.acl_not_applied.as_deref());
+        print_kdf(&kdf, took);
+        show_recovery_key(rk, !crate::secrets::uses_stdin());
+    }
+    let remembered = if lembrar {
+        let creds = Credentials::Password(zeroize::Zeroizing::new(password.as_bytes().to_vec()));
+        match open_with_hint(cat, repo, &creds).and_then(|o| remember(&o.repo)) {
+            Ok(_) => true,
+            Err((code, msg)) => {
+                warnings.push(format!(
+                    "a chave não foi lembrada neste computador ({code}: {msg}); use depois: repo senha lembrar"
+                ));
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if json {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Out<'a> {
+            #[serde(flatten)]
+            init: &'a panda_repository::InitOutcome,
+            recovery_key: &'a str,
+            remembered: bool,
+            warnings: &'a [String],
+        }
+        let text = rk.display();
+        print_json(&Out {
+            init: out,
+            recovery_key: text.as_str(),
+            remembered,
+            warnings: &warnings,
+        });
+    } else {
+        if remembered {
+            println!(
+                "Chave lembrada neste computador (protegida pelo Windows para este usuário). Para esquecer: repo senha esquecer."
+            );
+        }
+        for w in &warnings {
+            println!("ATENÇÃO: {w}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
