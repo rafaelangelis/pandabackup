@@ -741,8 +741,15 @@ elevado pegaram o que os testes locais não pegavam):
     linhas de pedido).
 -   O roteiro agora para se instalar ou adotar falhar, para não conferir
     o resto sem o serviço.
+-   CI do `main` depois do merge: corrida no `accept`. Um cliente que
+    conecta e fecha antes de o servidor começar a esperar faz
+    `ConnectNamedPipe` devolver `ERROR_NO_DATA` (232), e isso virava erro
+    (no serviço: instância fechada e linha `pipe:` no log). Agora a
+    instância é desconectada e volta a esperar, sem ser fechada; teste
+    determinístico reproduz a corrida, e o teste do impostor não depende
+    mais da ordem das threads.
 
-Testes de mutação (16, todas mortas; uma só depois de teste novo):
+Testes de mutação (17, todas mortas; uma só depois de teste novo):
 
 | Mutação | Resultado |
 |---|---|
@@ -762,6 +769,7 @@ Testes de mutação (16, todas mortas; uma só depois de teste novo):
 | Cliente do pipe pede `GENERIC_WRITE` | morta |
 | DACL do pipe volta a dar `GW` aos usuários | morta |
 | DACL do pipe sem a ACE do servidor | morta localmente (erro 5 na segunda instância); na CI o runner é administrador e a ACE de Administradores mascara, por isso o roteiro também confere o log do serviço |
+| `ERROR_NO_DATA` no `accept` volta a ser erro | morta (232, igual à CI) |
 
 Não coberto por teste automático: dois usuários no mesmo computador
 (`agent.not_owner`; a criação de um usuário de teste na CI ficou de fora

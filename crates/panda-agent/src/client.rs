@@ -127,12 +127,17 @@ mod tests {
                 tried.push(format!("{name}: pipe já existe"));
                 continue;
             };
-            let server = std::thread::spawn(move || {
-                let mut c = listener.accept().unwrap();
-                // Nada pode chegar: o cliente desiste antes de escrever.
+            // O impostor conta quantos bytes recebeu. Se o cliente desistir
+            // antes de o impostor começar a esperar, o impostor fica
+            // esperando outro cliente: por isso canal com prazo, sem join.
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let Ok(mut c) = listener.accept() else {
+                    return;
+                };
                 let mut buf = [0u8; 1];
                 let n = std::io::Read::read(&mut c, &mut buf).unwrap_or(0);
-                assert_eq!(n, 0, "o cliente mandou dados a um impostor");
+                let _ = tx.send(n);
             });
             match connect(name) {
                 Err(ClientError::Untrusted(s, pid)) => {
@@ -141,7 +146,10 @@ mod tests {
                 }
                 other => panic!("esperado Untrusted, veio {other:?}"),
             }
-            server.join().unwrap();
+            // Nada pode chegar: o cliente desiste antes de escrever.
+            if let Ok(n) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                assert_eq!(n, 0, "o cliente mandou dados a um impostor");
+            }
             return;
         }
         panic!("nenhum serviço do Windows disponível para o teste: {tried:?}");

@@ -18,8 +18,9 @@ use std::io::{Read, Write};
 use std::ptr;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    GENERIC_READ, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, GENERIC_READ, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -108,6 +109,12 @@ impl PipeListener {
     /// Cria uma instância e espera um cliente. A primeira instância falha
     /// se o nome já existir (outro processo chegou antes).
     pub fn accept(&mut self) -> Result<PipeConn, FsError> {
+        let conn = self.create_instance()?;
+        conn.wait_for_client()?;
+        Ok(conn)
+    }
+
+    fn create_instance(&mut self) -> Result<PipeConn, FsError> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.sd.0,
@@ -134,18 +141,35 @@ impl PipeListener {
             return Err(FsError::last_win32("CreateNamedPipeW"));
         }
         self.first = false;
-        let conn = PipeConn(h);
-        // SAFETY: instância recém-criada; espera bloqueante.
-        if unsafe { ConnectNamedPipe(h, ptr::null_mut()) } == 0 {
-            let e = last();
-            if e != ERROR_PIPE_CONNECTED {
-                return Err(FsError::Win32 {
-                    op: "ConnectNamedPipe",
-                    code: e,
-                });
+        Ok(PipeConn(h))
+    }
+}
+
+impl PipeConn {
+    /// Lado do servidor: espera um cliente nesta instância. Um cliente que
+    /// conectou e já fechou antes desta chamada (`ERROR_NO_DATA`) não é
+    /// erro: a instância é desconectada e volta a esperar, sem ser fechada
+    /// (fechar deixaria o nome do pipe livre por um instante).
+    fn wait_for_client(&self) -> Result<(), FsError> {
+        loop {
+            // SAFETY: instância nossa, em modo bloqueante.
+            if unsafe { ConnectNamedPipe(self.0, ptr::null_mut()) } != 0 {
+                return Ok(());
+            }
+            match last() {
+                ERROR_PIPE_CONNECTED => return Ok(()),
+                ERROR_NO_DATA => {
+                    // SAFETY: instância nossa.
+                    unsafe { DisconnectNamedPipe(self.0) };
+                }
+                e => {
+                    return Err(FsError::Win32 {
+                        op: "ConnectNamedPipe",
+                        code: e,
+                    });
+                }
             }
         }
-        Ok(conn)
     }
 }
 
@@ -445,6 +469,30 @@ mod tests {
         c.write_all(b"x").unwrap();
         server.join().unwrap();
         assert!(!attempt, "usuário restrito criou outra instância do pipe");
+    }
+
+    /// Um cliente conecta e fecha antes de o servidor começar a esperar
+    /// (a corrida que a CI pegou com o teste do impostor): o servidor não
+    /// falha nem fecha a instância; atende o cliente seguinte nela.
+    #[test]
+    fn a_client_that_left_before_the_wait_does_not_break_the_instance() {
+        let name = unique();
+        let mut l = PipeListener::new(&name, &only_me_and_system()).unwrap();
+        let s = l.create_instance().unwrap();
+        drop(PipeConn::connect(&name, Duration::from_secs(5)).unwrap());
+        let n2 = name.clone();
+        let next = std::thread::spawn(move || -> Result<(), FsError> {
+            // Espera o servidor desconectar o cliente que já foi.
+            let mut c = PipeConn::connect(&n2, Duration::from_secs(10))?;
+            c.write_all(b"ok").map_err(|e| FsError::io("gravar", e))
+        });
+        s.wait_for_client()
+            .expect("cliente que já foi virou erro do servidor");
+        let mut s = s;
+        let mut b = [0u8; 2];
+        s.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"ok");
+        next.join().unwrap().unwrap();
     }
 
     #[test]
