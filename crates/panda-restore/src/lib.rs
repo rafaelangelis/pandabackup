@@ -17,6 +17,7 @@
 //! é criado com `create_new`.
 
 use panda_fs_windows::FsError;
+use panda_fs_windows::token::{as_client, as_client_io};
 use panda_repository::format::{self, display_path, path_key};
 use panda_repository::{Entry, Id, Name, RepoError, Repository, SkipReason, Times, VerifyLevel};
 use serde::Serialize;
@@ -247,7 +248,7 @@ pub fn partial_folders_near(destination: &Path) -> Vec<PathBuf> {
     };
     let mut prefix = name.to_string_lossy().into_owned();
     prefix.push_str(PARTIAL_SUFFIX);
-    let Ok(rd) = std::fs::read_dir(parent) else {
+    let Ok(rd) = as_client_io(|| std::fs::read_dir(parent)) else {
         return Vec::new();
     };
     let mut out: Vec<PathBuf> = rd
@@ -357,7 +358,13 @@ fn run(
 
     // 6. Publicação.
     job.faults.hit(RestorePoint::BeforePublish).map_err(fail)?;
-    match panda_fs_windows::atomic::rename_no_replace(&partial, req.destination) {
+    match as_client(
+        |e| FsError::Io {
+            op: "agir como o usuário",
+            source: e,
+        },
+        || panda_fs_windows::atomic::rename_no_replace(&partial, req.destination),
+    ) {
         Ok(()) => {}
         Err(FsError::AlreadyExists) => return Err(fail(RestoreError::DestinationExists)),
         Err(e) => return Err(fail(e.into())),
@@ -405,8 +412,13 @@ fn select<'m>(
 }
 
 /// Valida o destino e cria a pasta parcial ao lado dele.
+///
+/// No serviço do agente, tudo do lado do destino é feito como o usuário
+/// que pediu ([`as_client_io`]): ele não restaura onde não poderia gravar.
 fn prepare_destination(repo: &Repository, dest: &Path) -> Result<PathBuf, RestoreError> {
-    match std::fs::symlink_metadata(dest) {
+    let repo_real = std::fs::canonicalize(&repo.paths().root)
+        .map_err(|e| RestoreError::io("resolver repositório", e))?;
+    match as_client_io(|| std::fs::symlink_metadata(dest)) {
         Ok(_) => return Err(RestoreError::DestinationExists),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(RestoreError::io("verificar destino", e)),
@@ -419,13 +431,11 @@ fn prepare_destination(repo: &Repository, dest: &Path) -> Result<PathBuf, Restor
         Some(p) => p,
         None => return Err(RestoreError::DestinationParentMissing),
     };
-    if !parent.is_dir() {
+    if !as_client_io(|| Ok(parent.is_dir())).unwrap_or(false) {
         return Err(RestoreError::DestinationParentMissing);
     }
-    let parent_real =
-        std::fs::canonicalize(parent).map_err(|e| RestoreError::io("resolver destino", e))?;
-    let repo_real = std::fs::canonicalize(&repo.paths().root)
-        .map_err(|e| RestoreError::io("resolver repositório", e))?;
+    let parent_real = as_client_io(|| std::fs::canonicalize(parent))
+        .map_err(|e| RestoreError::io("resolver destino", e))?;
     if parent_real.join(name).starts_with(&repo_real) {
         return Err(RestoreError::DestinationInsideRepository);
     }
@@ -433,13 +443,14 @@ fn prepare_destination(repo: &Repository, dest: &Path) -> Result<PathBuf, Restor
     partial_name.push(PARTIAL_SUFFIX);
     partial_name.push(&uuid::Uuid::new_v4().simple().to_string()[..8]);
     let partial = parent.join(partial_name);
-    std::fs::create_dir(&partial).map_err(|e| RestoreError::io("criar pasta parcial", e))?;
+    as_client_io(|| std::fs::create_dir(&partial))
+        .map_err(|e| RestoreError::io("criar pasta parcial", e))?;
     refuse_reparse(&partial)?;
     Ok(partial)
 }
 
 fn refuse_reparse(path: &Path) -> Result<(), RestoreError> {
-    if panda_fs_windows::reparse::is_reparse_point(path)
+    if as_client_io(|| panda_fs_windows::reparse::is_reparse_point(path))
         .map_err(|e| RestoreError::io("verificar reparse point", e))?
     {
         return Err(FsError::ReparsePoint.into());
@@ -481,7 +492,8 @@ impl Job<'_> {
     }
 
     fn create_dir(&mut self, path: &Path, rel: &[Name]) -> Result<(), RestoreError> {
-        std::fs::create_dir(path).map_err(|e| RestoreError::io("criar pasta", e))?;
+        as_client_io(|| std::fs::create_dir(path))
+            .map_err(|e| RestoreError::io("criar pasta", e))?;
         refuse_reparse(path)?;
         self.created_dirs.insert(path_key(rel));
         self.report.directories += 1;
@@ -492,11 +504,13 @@ impl Job<'_> {
         let display = entry.display_path();
         let expected = entry.content_hash.as_deref().unwrap_or_default();
         {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(|e| RestoreError::io("criar arquivo", e))?;
+            let mut f = as_client_io(|| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+            })
+            .map_err(|e| RestoreError::io("criar arquivo", e))?;
             let mut hasher = blake3::Hasher::new();
             let mut size: u64 = 0;
             for seg in &entry.segments {
@@ -516,7 +530,8 @@ impl Job<'_> {
         }
         // Releitura do disco (pode vir do cache do Windows): confere o que de
         // fato ficou no arquivo, não o que o programa achou que gravou.
-        let mut f = std::fs::File::open(path).map_err(|e| RestoreError::io("reler arquivo", e))?;
+        let mut f = as_client_io(|| std::fs::File::open(path))
+            .map_err(|e| RestoreError::io("reler arquivo", e))?;
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; REREAD_BUF];
         let mut size: u64 = 0;
@@ -544,7 +559,7 @@ impl Job<'_> {
     /// conferido): vira aviso no relatório, nunca é ignorada em silêncio.
     fn apply_metadata(&mut self, path: &Path, entry: &Entry) {
         if let Some(t) = entry.times
-            && let Err(e) = apply_times(path, t)
+            && let Err(e) = as_client_io(|| apply_times(path, t))
         {
             self.report.metadata_warnings.push(format!(
                 "{}: datas não aplicadas ({e})",
@@ -552,7 +567,13 @@ impl Job<'_> {
             ));
         }
         if let Some(a) = entry.attributes
-            && let Err(e) = panda_fs_windows::attributes::set_basic(path, a)
+            && let Err(e) = as_client(
+                |e| FsError::Io {
+                    op: "agir como o usuário",
+                    source: e,
+                },
+                || panda_fs_windows::attributes::set_basic(path, a),
+            )
         {
             self.report.metadata_warnings.push(format!(
                 "{}: atributos não aplicados ({e})",

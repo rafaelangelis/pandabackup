@@ -9,6 +9,8 @@
 //! apagados.
 #![allow(clippy::print_stdout)]
 
+mod agent_mode;
+mod agente_cmds;
 mod dest_cmds;
 mod history_cmds;
 mod monitor_cmds;
@@ -55,6 +57,10 @@ struct Cli {
     /// nunca: não usa.
     #[arg(long, global = true, value_enum, default_value_t = VssArg::Auto)]
     vss: VssArg,
+    /// Não usa o serviço (`agente`) mesmo depois da adoção: trabalha com o
+    /// catálogo local, como antes.
+    #[arg(long, global = true)]
+    local: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -109,6 +115,10 @@ enum Command {
     /// Registro de auditoria deste computador.
     #[command(subcommand)]
     Auditoria(security_cmds::AuditoriaCmd),
+    /// Serviço do Windows: backup contínuo sem depender da sessão do
+    /// usuário e repositórios que só o serviço grava.
+    #[command(subcommand)]
+    Agente(agente_cmds::AgenteCmd),
 }
 
 #[derive(Subcommand, Debug)]
@@ -138,28 +148,120 @@ struct ErrorOut<'a> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let dirs = match &cli.data_dir {
-        Some(base) => AppDirs::under(base),
-        None => match AppDirs::for_current_user() {
-            Ok(d) => d,
-            Err(e) => return fail(cli.json, "fs.app_dirs", &e.to_string()),
+    // O Windows inicia o serviço: nada das pastas de usuário.
+    if let Command::Agente(agente_cmds::AgenteCmd::Servico { nome }) = &cli.command {
+        return match panda_agent::service::run(nome) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(m) => fail(cli.json, "agent.service", &m),
+        };
+    }
+    // Ajuda de teste: roda com uma cópia restrita do próprio token
+    // (Administradores só para negar, sem privilégios). Só reduz direitos.
+    let _restricted = match restrict_for_tests() {
+        Ok(g) => g,
+        Err(e) => return fail(cli.json, "cli.restricted_token", &e),
+    };
+    let child = match panda_agent::child::ChildContext::from_env() {
+        None => None,
+        Some(Ok(c)) => Some(c),
+        Some(Err(m)) => return fail(cli.json, "agent.child_env", &m),
+    };
+    let policy = match &child {
+        None => None,
+        Some(c) => match agent_mode::policy(c, &cli.command) {
+            Ok(p) => Some(p),
+            Err((code, m)) => return fail(cli.json, code, &m),
+        },
+    };
+    let dirs = match &child {
+        Some(c) => {
+            if cli.data_dir.is_some() || cli.local {
+                return fail(
+                    cli.json,
+                    "agent.bad_request",
+                    "--data-dir e --local não valem dentro do serviço",
+                );
+            }
+            let d = AppDirs::under(&c.base);
+            if let Err(e) = d.ensure() {
+                return fail(cli.json, "fs.ensure_dirs", &e.to_string());
+            }
+            d
+        }
+        None => match &cli.data_dir {
+            Some(base) => AppDirs::under(base),
+            None => match AppDirs::for_current_user() {
+                Ok(d) => d,
+                Err(e) => return fail(cli.json, "fs.app_dirs", &e.to_string()),
+            },
         },
     };
     let _log = init_logging(&dirs);
-    let _ = VSS_MODE.set(match cli.vss {
-        VssArg::Auto => panda_engine::VssMode::Auto,
-        VssArg::Sempre => panda_engine::VssMode::Always,
-        VssArg::Nunca => panda_engine::VssMode::Never,
-    });
+    let vss = match (cli.vss, child.is_some()) {
+        // Sem cópia de sombra no serviço nesta fase (Agente B).
+        (VssArg::Sempre, true) => {
+            return fail(
+                cli.json,
+                "agent.vss",
+                "cópia de sombra ainda não é usada pelo serviço; use --local --vss sempre num terminal de administrador",
+            );
+        }
+        (_, true) | (VssArg::Nunca, false) => panda_engine::VssMode::Never,
+        (VssArg::Auto, false) => panda_engine::VssMode::Auto,
+        (VssArg::Sempre, false) => panda_engine::VssMode::Always,
+    };
+    let _ = VSS_MODE.set(vss);
     secrets::configure(secrets::SecretOpts {
         stdin: cli.senha_stdin,
         recovery: cli.chave_recuperacao,
         keys_dir: dirs.keys.clone(),
+        ignore_remembered: policy.is_some_and(|p| p.admin),
     });
+    if let (Some(c), Some(p)) = (child, policy) {
+        if let Err((code, m)) = agent_mode::enter(c, &cli.command, p) {
+            return fail(cli.json, code, &m);
+        }
+    } else if let Some(service) = forward_to(&cli, &dirs) {
+        return match agente_cmds::forward(&service) {
+            Ok(code) => code,
+            Err((code, msg)) => fail(cli.json, code, &msg),
+        };
+    }
     match run(&cli, &dirs) {
-        Ok(code) => code,
+        Ok(code) => {
+            if code == ExitCode::SUCCESS
+                && policy.is_some_and(|p| p.monitor)
+                && let Some(c) = agent_mode::ctx()
+            {
+                c.monitor_changed();
+            }
+            code
+        }
         Err((code, msg)) => fail(cli.json, code, &msg),
     }
+}
+
+/// Serviço para onde este comando vai: só depois da adoção, sem `--local`
+/// nem `--data-dir`, e nunca os comandos `agente` (rodam aqui).
+fn forward_to(cli: &Cli, dirs: &AppDirs) -> Option<String> {
+    if cli.local || cli.data_dir.is_some() || matches!(cli.command, Command::Agente(_)) {
+        return None;
+    }
+    panda_agent::UserMarker::load(&dirs.root).map(|m| m.servico)
+}
+
+type Restricted = Option<(
+    panda_fs_windows::token::Token,
+    panda_fs_windows::token::Impersonation,
+)>;
+
+fn restrict_for_tests() -> Result<Restricted, String> {
+    if std::env::var("PANDA_RESTRINGIR_TOKEN").ok().as_deref() != Some("1") {
+        return Ok(None);
+    }
+    let tok = panda_fs_windows::token::restricted_process_token().map_err(|e| e.to_string())?;
+    let guard = tok.impersonate().map_err(|e| e.to_string())?;
+    Ok(Some((tok, guard)))
 }
 
 /// Logs só existem se a pasta já existir (comandos de leitura não criam
@@ -206,6 +308,7 @@ fn run(cli: &Cli, dirs: &AppDirs) -> CmdResult {
         Command::Destino(cmd) => dest_cmds::run(cli.json, dirs, cmd),
         Command::Seguranca(cmd) => security_cmds::run_seguranca(cli.json, dirs, cmd),
         Command::Auditoria(cmd) => security_cmds::run_auditoria(cli.json, dirs, cmd),
+        Command::Agente(cmd) => agente_cmds::run(cli.json, dirs, cmd),
         Command::Catalog(CatalogCmd::Sync { repo }) => repo_cmds::run_sync(cli.json, dirs, repo),
         Command::Paths => {
             #[derive(Serialize)]

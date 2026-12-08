@@ -14,6 +14,7 @@ que as evidências dos ADRs possam ser reproduzidas.
 | `s3-ureq/` | Fase 9c: `ureq` 3 + SigV4 própria (vetores oficiais) + rustls/`ring` com os certificados do Windows, contra SeaweedFS e Garage: `If-None-Match: *`, `If-Match`, checksum SHA-256, listagem, servidor desligado, certificado vencido recusado; 42 crates | ADR-021 |
 | `s3-objectstore/` | Fase 9c: os mesmos critérios com `object_store` (assíncrono, 128 crates, `aws-lc-sys` em C) | ADR-021 |
 | `s3-awssdk/` | Fase 9c: os mesmos critérios com `aws-sdk-s3` (assíncrono, 140 crates) | ADR-021 |
+| `agent-service/` | Fase Agente: conta virtual de serviço (leitura só com BACKUP_SEMANTICS + SeBackupPrivilege, gravação negada), DPAPI da conta virtual após reinício, personificação do cliente do pipe (exige SeImpersonatePrivilege), filho do serviço gravando como o cliente, pid do servidor do pipe, `AuthzAccessCheck` × acesso real | ADR-025 |
 
 Como reproduzir: ver `docs/ENVIRONMENT.md`, seção 5.
 

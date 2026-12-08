@@ -92,6 +92,22 @@ impl CatalogKey {
     fn from_bytes(b: [u8; KEY_LEN]) -> Self {
         Self(b)
     }
+
+    /// Chave de transporte (fase Agente, ADR-025): a adoção entrega o
+    /// catálogo ao serviço cifrado com uma chave aleatória de uso único,
+    /// que só passa pelo pipe local. Nunca use para gravar em disco.
+    pub fn from_secret_bytes(b: &[u8]) -> Option<Self> {
+        let arr: [u8; KEY_LEN] = b.try_into().ok()?;
+        if arr.iter().all(|x| *x == 0) {
+            return None;
+        }
+        Some(Self(arr))
+    }
+
+    /// Bytes da chave (só para a chave de transporte da adoção).
+    pub fn expose_secret(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
 }
 
 impl fmt::Debug for CatalogKey {

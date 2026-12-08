@@ -61,6 +61,9 @@ const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 const FILE_SHARE_READ: u32 = 0x1;
 const FILE_SHARE_DELETE: u32 = 0x4;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// Com o direito de backup ligado (serviço do agente), lê arquivos que a
+/// conta do serviço não tem na DACL; sem ele, não muda nada.
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 /// Detalhe gravado quando a versão anterior de um item é mantida.
 pub const KEPT_PREVIOUS: &str = "versão anterior mantida";
 
@@ -670,6 +673,10 @@ struct Child {
 /// Lista uma pasta, ordenada por nome. Erro em qualquer item = erro da
 /// listagem inteira (nunca uma lista parcial em silêncio).
 fn list_dir(dir: &Path) -> std::io::Result<Vec<Child>> {
+    // No serviço do agente: só o que o dono da pasta pode listar.
+    if !panda_fs_windows::authz::owner_may_read(dir)? {
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir)? {
         let e = e?;
@@ -1167,15 +1174,30 @@ pub(crate) fn capture(
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
-    if !listed_reparse {
+    if listed_reparse {
+        opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    } else {
         // Arquivo comum: se virou link depois da listagem, abre o próprio
         // link (e o recusa abaixo) em vez de segui-lo.
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
     }
     let mut file = match opts.open(path) {
         Ok(f) => f,
         Err(e) => return Ok(Err((reason_for(&e), Some(e.to_string())))),
     };
+    // No serviço do agente: só o que o dono da pasta pode ler (o direito
+    // de backup do serviço ignoraria as permissões). Conferido no arquivo
+    // aberto, o mesmo que será lido.
+    match panda_fs_windows::authz::owner_may_read_file(&file) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(Err((
+                SkipReason::AccessDenied,
+                Some("o dono da pasta não tem permissão de leitura".into()),
+            )));
+        }
+        Err(e) => return Ok(Err((reason_for(&e), Some(e.to_string())))),
+    }
     let before = match file.metadata() {
         Ok(m) => m,
         Err(e) => return Ok(Err((reason_for(&e), Some(e.to_string())))),

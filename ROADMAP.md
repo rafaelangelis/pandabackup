@@ -151,12 +151,22 @@ real (AWS) pendente de conta do usuário.
 
 ## Fase "Agente" --- Serviço Windows
 
-**Entregas:** serviço Windows com identidade própria, dono do
-repositório (o usuário comum só lê/restaura pelo serviço), início
-automático, ícone na bandeja, agendas (retenção, coleta, envio),
-alertas do Windows, helper do VSS (ADR-006). **Aceite:** um programa
-com os direitos do usuário não apaga o repositório local nem resolve
-alertas; monitor e alarme sempre ligados.
+Dividida em A e B (plano aprovado em 2026-12-07, ADR-025).
+
+**Agente A (aprovada em 2026-12-08):** serviço em conta
+virtual própria (`NT SERVICE\PandaBackup`, sem ser administrador),
+início automático, monitor dentro do serviço, pipe local para a CLI
+(cliente confere o processo do serviço), adoção dos repositórios (o
+usuário comum só usa pelo serviço; UAC + senha para o que reduz
+proteção), devolução, gravações no lado do usuário feitas como ele.
+**Aceite:** teste de aceitação na CI (`scripts/agente-teste`): sem
+elevação, o usuário não grava, não apaga nem lê o repositório adotado e
+não resolve alertas, não pausa, não roda coleta; restauração na própria
+pasta funciona; o monitor do serviço grava sozinho.
+
+**Agente B:** agendas (retenção, coleta, envio), ícone na bandeja,
+alertas do Windows, VSS no serviço, R53, `repo init` e destinos de rede
+pelo serviço.
 
 ## Fase 12 --- Interface premium completa
 

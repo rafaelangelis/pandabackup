@@ -2072,3 +2072,49 @@ fn audit_events_of_one_kind_come_oldest_first() {
     assert_eq!(got, [Some("a: 1".into()), Some("c: 2".into())]);
     assert!(cat.audit_events_of_kind("nada").unwrap().is_empty());
 }
+
+#[test]
+fn copy_with_another_key_keeps_everything_and_old_key_no_longer_opens() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    let original = cat.info().catalog_id.clone();
+    cat.record_audit("teste.marca", true, Some("x")).unwrap();
+    drop(cat);
+    let transfer = panda_keystore::CatalogKey::generate().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let staged = out.path().join("staged.db");
+    export_rekeyed(&paths, &staged, &transfer).unwrap();
+    // Não sobrescreve.
+    assert!(export_rekeyed(&paths, &staged, &transfer).is_err());
+    // A chave original não abre a cópia.
+    let old = panda_keystore::load(&paths.key).unwrap();
+    assert!(open_keyed(&staged, &old, false).is_err());
+    // Importa noutra pasta, com chave nova.
+    let svc = tempfile::tempdir().unwrap();
+    let svc_paths = CatalogPaths::in_dir(svc.path());
+    import_rekeyed(&staged, &transfer, &svc_paths).unwrap();
+    assert!(import_rekeyed(&staged, &transfer, &svc_paths).is_err());
+    let (copy, rep) = Catalog::open_or_create(&svc_paths, APP).unwrap();
+    assert!(!rep.created && !rep.key_created && rep.migrations_applied.is_empty());
+    assert_eq!(copy.info().catalog_id, original);
+    assert_eq!(copy.audit_events_of_kind("teste.marca").unwrap().len(), 1);
+    assert!(copy.verify().unwrap().is_ok());
+    // Sem temporários.
+    assert_eq!(
+        std::fs::read_dir(out.path()).unwrap().count(),
+        1,
+        "só a cópia"
+    );
+}
+
+#[test]
+fn copy_with_wrong_source_key_creates_nothing() {
+    let (_d, paths) = fresh();
+    drop(Catalog::open_or_create(&paths, APP).unwrap());
+    let out = tempfile::tempdir().unwrap();
+    let staged = out.path().join("staged.db");
+    let wrong = panda_keystore::CatalogKey::generate().unwrap();
+    let k2 = panda_keystore::CatalogKey::generate().unwrap();
+    assert!(copy_rekeyed(&paths.db, &wrong, &staged, &k2).is_err());
+    assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+}

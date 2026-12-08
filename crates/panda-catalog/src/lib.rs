@@ -723,5 +723,94 @@ fn backup_before_migration(
     Ok(dest)
 }
 
+/// Copia o catálogo `src_db` (chave `src_key`) para o arquivo **novo**
+/// `dest_db`, cifrado com `dest_key`, e confere a cópia. Usado pela adoção
+/// (fase Agente, ADR-025): o catálogo do usuário vai para o serviço sem que
+/// a chave DPAPI de um saia da proteção do outro. Nunca sobrescreve.
+pub fn copy_rekeyed(
+    src_db: &Path,
+    src_key: &CatalogKey,
+    dest_db: &Path,
+    dest_key: &CatalogKey,
+) -> Result<(), CatalogError> {
+    let fail = |m: String| CatalogError::BackupFailed(m);
+    if dest_db.exists() {
+        return Err(fail(format!("{} já existe", dest_db.display())));
+    }
+    let src = open_keyed(src_db, src_key, false)?;
+    src.busy_timeout(BUSY_TIMEOUT)?;
+    quick_check(&src)?;
+    let from: u32 = src.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let name = dest_db
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dest_db.with_file_name(format!(".{name}.partial"));
+    let result = (|| -> Result<(), CatalogError> {
+        if tmp.exists() {
+            return Err(fail(format!("{} já existe", tmp.display())));
+        }
+        let mut out = open_keyed(&tmp, dest_key, true)?;
+        out.pragma_update(None, "synchronous", "FULL")?;
+        {
+            let backup = rusqlite::backup::Backup::new(&src, &mut out)?;
+            backup.run_to_completion(256, Duration::ZERO, None)?;
+        }
+        quick_check(&out)?;
+        let v: u32 = out.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if v != from {
+            return Err(fail(format!(
+                "versão da cópia {v} difere da original {from}"
+            )));
+        }
+        out.close().map_err(|(_, e)| CatalogError::from(e))?;
+        // Relê com a chave nova: a cópia só vale se abre.
+        let check = open_keyed(&tmp, dest_key, false)?;
+        quick_check(&check)?;
+        drop(check);
+        Ok(())
+    })();
+    drop(src);
+    if let Err(e) = result {
+        // Só o temporário que esta função criou.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    panda_fs_windows::atomic::rename_no_replace(&tmp, dest_db).map_err(|e| fail(e.to_string()))
+}
+
+/// Exporta o catálogo de `paths` (sob a trava do catálogo) para `dest_db`
+/// cifrado com `dest_key`.
+pub fn export_rekeyed(
+    paths: &CatalogPaths,
+    dest_db: &Path,
+    dest_key: &CatalogKey,
+) -> Result<(), CatalogError> {
+    let _lock = panda_fs_windows::lock::acquire(&paths.lock, LOCK_TIMEOUT)?;
+    if !paths.db.exists() {
+        return Err(CatalogError::NotInitialized);
+    }
+    let key = panda_keystore::load(&paths.key)?;
+    copy_rekeyed(&paths.db, &key, dest_db, dest_key)
+}
+
+/// Cria o catálogo de `paths` a partir de `src_db` (chave `src_key`), com
+/// uma chave nova protegida para a conta atual. Recusa se já houver
+/// catálogo ou chave em `paths`.
+pub fn import_rekeyed(
+    src_db: &Path,
+    src_key: &CatalogKey,
+    paths: &CatalogPaths,
+) -> Result<(), CatalogError> {
+    let _lock = panda_fs_windows::lock::acquire(&paths.lock, LOCK_TIMEOUT)?;
+    if paths.db.exists() || paths.key.exists() {
+        return Err(CatalogError::BackupFailed(
+            "já existe um catálogo no destino; nada foi alterado".into(),
+        ));
+    }
+    let key = panda_keystore::create_new(&paths.key)?;
+    copy_rekeyed(src_db, src_key, &paths.db, &key)
+}
+
 #[cfg(test)]
 mod tests;

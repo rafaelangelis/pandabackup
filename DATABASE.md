@@ -570,3 +570,25 @@ a partir dos manifests do repositório (o teste
   comum: os envios deixam de conferir a trava e de estendê-la (a trava
   que já está no bucket continua valendo até vencer). Repositório e
   cópias não mudam.
+
+### 8.17 Fase Agente A (ADR-025): sem migração
+
+- Esquema continua v12. O plano previa a migração 0013 (dono por pasta
+  monitorada) "se necessário": não foi, porque cada serviço tem **um**
+  dono (quem adotou) e as leituras de origem são conferidas contra o SID
+  dele.
+- O serviço tem o **próprio** catálogo em
+  `%ProgramData%\<serviço>\PandaBackup\catalog`, com chave DPAPI da conta
+  do serviço. Ele nasce na adoção por `copy_rekeyed`: a API de backup do
+  SQLite copia página por página de um banco SQLCipher para outro com
+  **outra** chave (testado: tudo preservado, a chave antiga não abre a
+  cópia, nada é sobrescrito, chave errada não cria nada). Do usuário para
+  o serviço o catálogo viaja cifrado com uma chave de transporte de uso
+  único (derivada de uma chave aleatória que só passa pelo pipe).
+- O catálogo do usuário **não muda** na adoção. Depois da devolução, os
+  snapshots feitos pelo serviço estão no repositório e `catalog sync`
+  os traz.
+- Evento de auditoria novo: `agent.adopted` (no catálogo do serviço,
+  com quantas chaves e segredos vieram).
+- Rollback: `agente devolver` (permissões dos repositórios voltam para
+  o usuário). O catálogo do serviço fica guardado (nada é apagado).

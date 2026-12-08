@@ -110,6 +110,31 @@ jobs:
         working-directory: apps/desktop
         run: pnpm tauri build --no-bundle
 
+  agente:
+    # Fase Agente A (ADR-025): instala o serviço de verdade numa conta
+    # virtual, adota um repositório e confere, com um token sem elevação,
+    # o que o usuário comum consegue e o que não consegue fazer. Job
+    # separado: mexe no Gerenciador de Serviços e em permissões de pastas.
+    name: Agente (serviço do Windows, aceitação)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build da CLI
+        run: cargo build -p panda-cli --locked
+
+      - name: Aceitação do serviço
+        shell: pwsh
+        run: scripts/agente-teste/aceitacao.ps1 -Exe target/debug/pandabackup-cli.exe
+
   cargo-deny:
     name: cargo-deny (licenças, vulnerabilidades, origens)
     runs-on: ubuntu-latest

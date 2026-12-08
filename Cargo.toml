@@ -12,6 +12,7 @@ members = [
     "crates/panda-engine",
     "crates/panda-monitor",
     "crates/panda-storage",
+    "crates/panda-agent",
     "apps/panda-cli",
     "apps/desktop/src-tauri",
     "tools/cdc-poc",
@@ -38,6 +39,7 @@ panda-engine = { path = "crates/panda-engine" }
 panda-monitor = { path = "crates/panda-monitor" }
 panda-crypto = { path = "crates/panda-crypto" }
 panda-storage = { path = "crates/panda-storage" }
+panda-agent = { path = "crates/panda-agent" }
 
 # Externas (justificativas em DECISIONS.md, ADR-008 e ADR-011)
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
@@ -76,6 +78,10 @@ tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter", "fm
 ts-rs = "12.0.1"
 uuid = { version = "1.29.3", features = ["v4"] }
 windows-sys = "0.61.2"
+# Fase Agente (ADR-025): ponte com o Gerenciador de Serviços do Windows
+# (despacho, registro, estados). Mullvad, MIT OR Apache-2.0; depende só de
+# windows-sys (mesma versão), bitflags e widestring.
+windows-service = "=0.8.1"
 zstd = { version = "=0.14.5", default-features = false }
 zeroize = { version = "1.9.2", features = ["zeroize_derive"] }
 

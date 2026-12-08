@@ -697,3 +697,73 @@ teste novo).
 Gotcha do método: as cópias do projeto guardavam as datas dos arquivos
 e dividiam a pasta de compilação; o cargo reaproveitou um crate antigo
 (11 mutações "não compilavam"). Refeitas depois de atualizar as datas.
+
+## 11. Fase Agente A (ADR-025)
+
+| Área | O que é testado |
+|---|---|
+| Token e pipe | token do cliente: usuário, administrador, cópia herdável; personificação aninhada reaproveitada e desfeita mesmo com pânico; falha de personificação **não** roda a operação; pipe: ida e volta, segunda "primeira instância" recusada, pipe inexistente expira, cliente restrito visto como não administrador, cliente com só ler + gravar dados conversa mas **não** cria outra instância (controle: com acesso total cria); usuário restrito não cria instância num pipe com a DACL do serviço; o servidor abre a segunda instância com a primeira ocupada; conta procurada pelo nome dá o SID do token; SID achado no começo de um buffer maior |
+| Authz | leitura conferida contra o SID: arquivo do próprio usuário lido; DACL só de metadados → não lê; arquivo só de SYSTEM → não lê (falha fechada) |
+| Protocolo | ida e volta dos quadros; tamanho absurdo recusado sem alocar; lixo e truncamento são erro; `--data-dir`/`--local`, NUL, argumentos demais recusados; pasta atual absoluta; linhas de controle só com a marca do pedido |
+| Cliente | pipe criado por outro processo com o nome de um serviço que está rodando → `Untrusted`, nenhum byte enviado |
+| Classificação | o que reduz proteção/histórico exige administrador; comandos do dia a dia como usuário; `repo init`, `catalog init`, `monitor run`, `agente …` nunca pelo serviço; o processo do monitor só roda o monitor |
+| Catálogo | cópia com outra chave (preserva id, auditoria, verificação; chave antiga não abre; não sobrescreve; chave errada não cria nada) |
+| Aceitação (CI, administrador) | `scripts/agente-teste/aceitacao.ps1`: instala o serviço numa conta virtual, adota, e com token **sem elevação**: comandos pelo serviço; snapshot pula arquivo que o usuário não lê; restauração na própria pasta (dono = usuário) e negada em `C:\Windows`; gc/resolver/pausar/remover destino recusados (`agent.needs_admin`); `repo init` recusado; gravar/apagar/ler o repositório direto negados; modo local não abre o repositório; o monitor do serviço grava sozinho; quadros inválidos não derrubam o serviço; usuário não cria outra instância do pipe; desinstalar com adoção recusado; devolução + `catalog sync` + verificação; desinstalação preserva os dados |
+
+Achados da CI (o roteiro de aceitação e o runner com administrador
+elevado pegaram o que os testes locais não pegavam):
+
+-   Instalação falhava com "SID inválido": `LookupAccountNameW` não
+    informa o tamanho usado quando dá certo e o buffer inteiro era
+    tratado como SID. Corrigido (tamanho pelo cabeçalho) e coberto por
+    teste que procura o usuário atual pelo nome.
+-   A DACL do pipe dava `GW` aos usuários, e `GW` inclui
+    `FILE_CREATE_PIPE_INSTANCE`: um usuário sem elevação criava outra
+    instância do pipe do serviço (o cliente ainda recusava o impostor
+    pelo PID). Agora `0x12008b` (ler + gravar dados) e o cliente abre só
+    com isso.
+-   Essa primeira correção quebrou outra coisa (achada pela CI seguinte):
+    a conta do serviço só entrava como usuário autenticado e também
+    perdeu o direito de criar instâncias. O serviço passou a ter uma
+    instância por vez (`pipe: CreateNamedPipeW … 5` no log) e, enquanto
+    atendia, o nome ficava livre para qualquer um criar um pipe novo.
+    Agora a DACL dá tudo ao SID do próprio servidor
+    (`pipe_sddl(server_sid)`); teste novo abre a segunda instância com a
+    primeira ocupada, e o roteiro confere que o log não tem erro de pipe.
+-   Teste de pipe usava `OW` na DACL: com administrador elevado o dono do
+    objeto é Administradores, o cliente restrito era barrado e o servidor
+    ficava preso em `accept` até estourar o tempo do job. Agora SID
+    explícito, e um cliente que falha nunca prende o servidor.
+-   O monitor dentro do serviço se dizia "ADMINISTRADOR" (o token de
+    serviço é elevado, mas não é de administrador); o aviso só vale fora
+    do serviço, e o roteiro confere o log (com maiúsculas contando: a
+    primeira versão da conferência achava "administrador: true" das
+    linhas de pedido).
+-   O roteiro agora para se instalar ou adotar falhar, para não conferir
+    o resto sem o serviço.
+
+Testes de mutação (16, todas mortas; uma só depois de teste novo):
+
+| Mutação | Resultado |
+|---|---|
+| Cliente não confere o processo do pipe | morta |
+| `--local` aceito do cliente | morta |
+| NUL aceito na pasta atual | morta |
+| Marca das linhas de controle ignorada | morta |
+| Quadro acima de 1 MiB aceito | morta |
+| `repo gc` sem administrador | morta |
+| `repo esquecer` sem administrador | morta |
+| `monitor run` pelo serviço | morta |
+| Processo do monitor roda qualquer comando | morta |
+| Personificação que falha roda a operação como o serviço | sobreviveu → teste novo (`failed_impersonation_never_runs_the_operation`), morta |
+| Authz: acesso negado vira permitido | morta |
+| Cópia do catálogo não relida com a chave nova | morta |
+| SID da conta lido com o tamanho do buffer (código antigo) | morta |
+| Cliente do pipe pede `GENERIC_WRITE` | morta |
+| DACL do pipe volta a dar `GW` aos usuários | morta |
+| DACL do pipe sem a ACE do servidor | morta localmente (erro 5 na segunda instância); na CI o runner é administrador e a ACE de Administradores mascara, por isso o roteiro também confere o log do serviço |
+
+Não coberto por teste automático: dois usuários no mesmo computador
+(`agent.not_owner`; a criação de um usuário de teste na CI ficou de fora
+desta fase) e reinício do Windows com o serviço adotado (o spike provou o
+DPAPI da conta virtual depois de reiniciar o serviço).

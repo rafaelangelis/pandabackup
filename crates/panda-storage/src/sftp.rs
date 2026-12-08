@@ -375,13 +375,20 @@ async fn authenticate(
                 .await
         }
         SftpAuth::Key { path, passphrase } => {
-            let key =
-                load_secret_key(path, passphrase.as_ref().map(|p| p.as_str())).map_err(|e| {
-                    StorageError::AuthFailed(format!(
-                        "chave SSH {} ilegível, de tipo não suportado (use ed25519) ou frase incorreta ({e})",
-                        path.display()
-                    ))
-                })?;
+            // Pelo serviço (fase Agente), o arquivo da chave é do usuário:
+            // lido como ele, sem nenhum await no meio (a personificação é
+            // da thread).
+            let key = panda_fs_windows::token::as_client(
+                |e| StorageError::AuthFailed(format!("agir como o usuário: {e}")),
+                || {
+                    load_secret_key(path, passphrase.as_ref().map(|p| p.as_str())).map_err(|e| {
+                        StorageError::AuthFailed(format!(
+                            "chave SSH {} ilegível, de tipo não suportado (use ed25519) ou frase incorreta ({e})",
+                            path.display()
+                        ))
+                    })
+                },
+            )?;
             let hash = handle
                 .best_supported_rsa_hash()
                 .await
@@ -445,7 +452,11 @@ async fn check_extensions(
 /// A chave SSH do arquivo `path` é protegida por frase? (Para o aplicativo
 /// pedir a frase no cadastro.) Arquivo ilegível ou que não é chave: erro.
 pub fn key_needs_passphrase(path: &Path) -> Result<bool, StorageError> {
-    match load_secret_key(path, None) {
+    let loaded = panda_fs_windows::token::as_client(
+        |e| StorageError::AuthFailed(format!("agir como o usuário: {e}")),
+        || Ok::<_, StorageError>(load_secret_key(path, None)),
+    )?;
+    match loaded {
         Ok(_) => Ok(false),
         Err(russh::keys::Error::KeyIsEncrypted) => Ok(true),
         Err(e) => Err(StorageError::AuthFailed(format!(

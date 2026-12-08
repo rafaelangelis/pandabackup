@@ -1,0 +1,22 @@
+[package]
+name = "panda-agent"
+description = "Serviço do Windows do PANDA BACKUP: monitor permanente, pipe da CLI, instalação"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+panda-fs-windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+windows-service.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

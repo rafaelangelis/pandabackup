@@ -10,6 +10,9 @@
 //! - [`watch`]: vigia de pasta (`ReadDirectoryChangesW`).
 //! - [`console`]: Ctrl+C vira pedido de parada ordenada.
 //! - [`vss`]: cópia de sombra do volume (arquivos em uso; exige administrador).
+//! - [`token`], [`pipe`], [`svc`], [`authz`]: serviço do agente (tokens e
+//!   personificação, pipe local, configuração do serviço, leitura permitida
+//!   ao dono da pasta).
 
 #[cfg(not(windows))]
 compile_error!("PANDA BACKUP suporta somente Windows (ver CLAUDE.md, seção 3).");
@@ -17,14 +20,18 @@ compile_error!("PANDA BACKUP suporta somente Windows (ver CLAUDE.md, seção 3).
 pub mod acl;
 pub mod atomic;
 pub mod attributes;
+pub mod authz;
 pub mod console;
 pub mod dirs;
 pub mod identity;
 pub mod localtime;
 pub mod lock;
 pub mod medium;
+pub mod pipe;
 pub mod process;
 pub mod reparse;
+pub mod svc;
+pub mod token;
 pub mod vss;
 pub mod watch;
 mod wide;

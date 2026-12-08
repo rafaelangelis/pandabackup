@@ -577,11 +577,15 @@ fn export(json: bool, cat: &Catalog, path: &Path, limit: u32, with_paths: bool) 
     let events = cat.recent_audit_events(limit).map_err(cat_err)?;
     let io = |e: std::io::Error| ("audit.export", format!("{}: {e}", path.display()));
     // Arquivo novo: nunca sobrescreve.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(io)?;
+    // Pelo serviço, o arquivo é criado como o usuário (nunca com os
+    // direitos do serviço numa pasta escolhida pelo cliente).
+    let file = panda_fs_windows::token::as_client_io(|| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    })
+    .map_err(io)?;
     let mut w = std::io::BufWriter::new(file);
     let header = serde_json::json!({
         "export": "pandabackup-auditoria",

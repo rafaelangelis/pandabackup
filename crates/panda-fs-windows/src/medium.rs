@@ -78,7 +78,7 @@ fn is_unc(units: &[u16]) -> bool {
 /// Tipo de mídia da pasta `path` (não precisa existir: vale o volume).
 ///
 /// A parte que existe é resolvida antes (links simbólicos e junções acima
-/// da pasta): `C:talho\copia`, com `C:talho` apontando para um
+/// da pasta): `C:\atalho\copia`, com `C:\atalho` apontando para um
 /// compartilhamento, é rede.
 pub fn medium_of(path: &Path) -> Medium {
     let resolved = resolved(path);

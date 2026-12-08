@@ -25,6 +25,9 @@ pub(crate) struct SecretOpts {
     pub recovery: bool,
     /// Pasta das chaves lembradas neste computador.
     pub keys_dir: PathBuf,
+    /// Pelo serviço, comandos que reduzem proteção ou histórico pedem a
+    /// senha mesmo com a chave lembrada (fase Agente, ADR-025).
+    pub ignore_remembered: bool,
 }
 
 static OPTS: OnceLock<SecretOpts> = OnceLock::new();
@@ -47,6 +50,18 @@ pub(crate) fn uses_recovery() -> bool {
 
 /// Lê um segredo: console sem eco ou próxima linha da entrada padrão.
 pub(crate) fn read_secret(prompt: &str) -> Result<Zeroizing<String>, Err> {
+    // Pelo serviço: a pergunta vai para a CLI de quem pediu.
+    if let Some(ctx) = crate::agent_mode::ctx() {
+        if ctx.monitor {
+            return Err((
+                "agent.no_remembered_key",
+                "o monitor do serviço não tem como pedir senha: lembre a chave do repositório (`repo senha lembrar`)".into(),
+            ));
+        }
+        return ctx
+            .ask(prompt, true)
+            .map_err(|e| ("agent.answer", e.to_string()));
+    }
     if opts().stdin {
         let mut line = Zeroizing::new(String::with_capacity(1024));
         let n = std::io::stdin()
@@ -136,7 +151,7 @@ pub(crate) fn credentials_for_encrypted(
         return read_recovery_key().map(Credentials::Recovery);
     }
     let remembered = remembered_path(repository_id);
-    if remembered.exists() {
+    if remembered.exists() && !opts().ignore_remembered {
         match panda_keystore::load_repo_key(&remembered, repository_id) {
             Ok(k) => {
                 if let Some(key) = SecretKey::from_bytes(k.as_slice()) {
@@ -237,6 +252,11 @@ pub(crate) fn confirm_host_key(hk: &HostKey, given: Option<&str>, intro: &str) -
     eprintln!(
         "Confira com o administrador do servidor (no servidor: ssh-keygen -lf <arquivo da chave do servidor>)."
     );
+    if let Some(ctx) = crate::agent_mode::ctx() {
+        return ctx
+            .ask("Digite sim para confiar nesta chave: ", false)
+            .is_ok_and(|a| a.trim().eq_ignore_ascii_case("sim"));
+    }
     eprint!("Digite sim para confiar nesta chave: ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();

@@ -13,6 +13,7 @@
 
 use crate::{Entry, Key, Medium, PutOutcome, StorageError, StorageLock, StorageProvider};
 use panda_fs_windows::FsError;
+use panda_fs_windows::token::{as_client, as_client_io};
 use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -145,7 +146,7 @@ impl FolderProvider {
     }
 
     fn write_through(&self) -> bool {
-        self.medium() == Medium::Network
+        Local::medium(self) == Medium::Network
     }
 
     /// Grava `data` num temporário novo, com flush, e confere relendo.
@@ -264,12 +265,12 @@ struct TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::fs::remove_file(&self.path);
+            let _ = as_client_io(|| std::fs::remove_file(&self.path));
         }
     }
 }
 
-impl StorageProvider for FolderProvider {
+impl Local for FolderProvider {
     fn location(&self) -> String {
         self.root.display().to_string()
     }
@@ -280,11 +281,11 @@ impl StorageProvider for FolderProvider {
 
     fn check(&self) -> Result<(), StorageError> {
         match std::fs::symlink_metadata(&self.root) {
-            Ok(m) if is_reparse(&m) => Err(StorageError::ReparsePoint(self.location())),
+            Ok(m) if is_reparse(&m) => Err(StorageError::ReparsePoint(Local::location(self))),
             Ok(m) if m.is_dir() => Ok(()),
             Ok(_) => Err(StorageError::RootMissing),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if self.medium() == Medium::Unavailable {
+                if Local::medium(self) == Medium::Unavailable {
                     Err(StorageError::Unavailable("unidade não encontrada".into()))
                 } else {
                     Err(StorageError::RootMissing)
@@ -295,7 +296,7 @@ impl StorageProvider for FolderProvider {
     }
 
     fn create_root(&self) -> Result<(), StorageError> {
-        match self.check() {
+        match Local::check(self) {
             Err(StorageError::RootMissing) => {}
             other => return other,
         }
@@ -401,7 +402,7 @@ impl StorageProvider for FolderProvider {
                 .and_then(|f| f.set_len(0));
         }
         // O nome final aponta para o conteúdo conferido?
-        match self.head(key)? {
+        match Local::head(self, key)? {
             Some(n) if n == data.len() as u64 => {}
             _ => return Err(StorageError::VerifyFailed(key.to_string())),
         }
@@ -520,4 +521,84 @@ fn list_impl(
     }
     out.sort();
     Ok(out)
+}
+
+/// As operações de verdade na pasta. A pasta de destino é do usuário: no
+/// serviço do agente, tudo nela é feito **como o usuário que pediu**
+/// ([`as_client`]) — o serviço não grava onde ele não poderia, e lê a
+/// cópia com os direitos dele.
+trait Local {
+    fn location(&self) -> String;
+    fn medium(&self) -> Medium;
+    fn check(&self) -> Result<(), StorageError>;
+    fn create_root(&self) -> Result<(), StorageError>;
+    fn lock(&self, key: &Key) -> Result<StorageLock, StorageError>;
+    fn list(&self, dir: &Key) -> Result<Vec<Entry>, StorageError>;
+    fn list_root(&self) -> Result<(Vec<Entry>, Vec<String>), StorageError>;
+    fn ensure_dir(&self, dir: &Key) -> Result<(), StorageError>;
+    fn list_dirs(&self, dir: &Key) -> Result<Vec<String>, StorageError>;
+    fn head(&self, key: &Key) -> Result<Option<u64>, StorageError>;
+    fn get(&self, key: &Key, limit: u64) -> Result<Vec<u8>, StorageError>;
+    fn put_new(&self, key: &Key, data: &[u8]) -> Result<PutOutcome, StorageError>;
+    fn put_replace(&self, key: &Key, data: &[u8]) -> Result<(), StorageError>;
+    fn clean_temp(&self) -> Result<u32, StorageError>;
+    fn marker_seen(&self, name: &str, ancestors: bool) -> Result<Option<usize>, StorageError>;
+    #[cfg(feature = "fault-injection")]
+    fn set_fault(&self, fault: Option<PutFault>);
+}
+
+fn as_user<T>(f: impl FnOnce() -> Result<T, StorageError>) -> Result<T, StorageError> {
+    as_client(|e| io_err("agir como o usuário", &e), f)
+}
+
+impl StorageProvider for FolderProvider {
+    fn location(&self) -> String {
+        Local::location(self)
+    }
+    fn medium(&self) -> Medium {
+        as_client_io(|| Ok(Local::medium(self))).unwrap_or(Medium::Other)
+    }
+    fn check(&self) -> Result<(), StorageError> {
+        as_user(|| Local::check(self))
+    }
+    fn create_root(&self) -> Result<(), StorageError> {
+        as_user(|| Local::create_root(self))
+    }
+    fn lock(&self, key: &Key) -> Result<StorageLock, StorageError> {
+        as_user(|| Local::lock(self, key))
+    }
+    fn list(&self, dir: &Key) -> Result<Vec<Entry>, StorageError> {
+        as_user(|| Local::list(self, dir))
+    }
+    fn list_root(&self) -> Result<(Vec<Entry>, Vec<String>), StorageError> {
+        as_user(|| Local::list_root(self))
+    }
+    fn ensure_dir(&self, dir: &Key) -> Result<(), StorageError> {
+        as_user(|| Local::ensure_dir(self, dir))
+    }
+    fn list_dirs(&self, dir: &Key) -> Result<Vec<String>, StorageError> {
+        as_user(|| Local::list_dirs(self, dir))
+    }
+    fn head(&self, key: &Key) -> Result<Option<u64>, StorageError> {
+        as_user(|| Local::head(self, key))
+    }
+    fn get(&self, key: &Key, limit: u64) -> Result<Vec<u8>, StorageError> {
+        as_user(|| Local::get(self, key, limit))
+    }
+    fn put_new(&self, key: &Key, data: &[u8]) -> Result<PutOutcome, StorageError> {
+        as_user(|| Local::put_new(self, key, data))
+    }
+    fn put_replace(&self, key: &Key, data: &[u8]) -> Result<(), StorageError> {
+        as_user(|| Local::put_replace(self, key, data))
+    }
+    fn clean_temp(&self) -> Result<u32, StorageError> {
+        as_user(|| Local::clean_temp(self))
+    }
+    fn marker_seen(&self, name: &str, ancestors: bool) -> Result<Option<usize>, StorageError> {
+        as_user(|| Local::marker_seen(self, name, ancestors))
+    }
+    #[cfg(feature = "fault-injection")]
+    fn set_fault(&self, fault: Option<PutFault>) {
+        Local::set_fault(self, fault)
+    }
 }

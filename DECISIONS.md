@@ -67,7 +67,10 @@ global GNU da máquina não muda. Atualizar o toolchain é decisão explícita
 **Testes.** Spikes compilam com `--locked`; `cargo fmt --check` e
 `cargo clippy --all-targets -- -D warnings` limpos. Ver `docs/ENVIRONMENT.md`.
 
-## ADR-006 --- Modelo de processos: agente por usuário + auxiliar privilegiado mínimo (Fase 0, aceito)
+## ADR-006 --- Modelo de processos: agente por usuário + auxiliar privilegiado mínimo (Fase 0, substituído pelo ADR-025)
+
+> **Substituído pelo ADR-025** (fase Agente A): serviço em conta virtual
+> própria, dono dos repositórios adotados.
 
 **Contexto.** ARCHITECTURE.md pede que o motor sobreviva ao fechamento da
 janela, com menor privilégio. Medido nesta máquina, em sessão sem
@@ -1381,3 +1384,159 @@ exclusão, versões que se acumulam (reserva e chaves), custo da
 extensão, proteção que vence sem envios, troca de senha que não revoga
 a fatia antiga dentro do prazo, GOVERNANCE, falta de teste em serviço
 real.
+
+## ADR-025 --- Serviço do Windows dono dos repositórios (Fase Agente A, aceito; substitui o ADR-006)
+
+**Contexto.** Até a Fase 11b tudo roda com os direitos do usuário: um
+programa malicioso rodando como ele apaga ou cifra o repositório local,
+resolve alertas e desliga o monitor (R79). O ADR-006 previa um agente por
+usuário e um auxiliar privilegiado mínimo; isso não resolve R79, porque o
+repositório continuaria gravável pelo usuário. A fase Agente pede que um
+programa com os direitos do usuário **não** apague o repositório nem
+resolva alertas, e que o monitor rode sem depender da janela.
+
+**Spike** (`spikes/agent-service`, CI 47950715438, 47951325804,
+47951927081, conta virtual de verdade):
+- A conta virtual (`NT SERVICE\<nome>`) só lê arquivos do usuário com
+  `FILE_FLAG_BACKUP_SEMANTICS` **e** `SeBackupPrivilege` ligado; gravar é
+  negado; `read_dir`, metadados e `ReadDirectoryChangesW` funcionam.
+- DPAPI no escopo do usuário funciona na conta virtual e sobrevive a
+  reinício (perfil em `C:\Windows\ServiceProfiles\<nome>`).
+- Personificar o cliente do pipe exige `SeImpersonatePrivilege` na lista
+  de privilégios do serviço (sem ele: erro 1346). Um processo filho herda
+  o token duplicado e grava **como o cliente** (dono = SID do cliente).
+- `GetNamedPipeServerProcessId` permite ao cliente conferir que o pipe é
+  do processo do serviço.
+- `%ProgramData%` herdado deixa Users criar arquivos: a pasta do serviço
+  precisa de DACL protegida.
+- `AuthzAccessCheck` a partir do SID do usuário bate com o acesso real,
+  respeitando ACEs de negação, se INTERACTIVE/LOCAL/CONSOLE LOGON forem
+  acrescentados; exceção: grupos de Administradores (o Authz diz que lê; o
+  token não elevado não lê) — aceito, R95.
+
+**Opções.** (1) Agente por usuário + auxiliar (ADR-006): não protege o
+repositório. (2) Serviço em LocalSystem: superfície enorme. (3) Serviço em
+conta virtual própria, sem ser administrador, com `SeBackupPrivilege`
+(ler origens), `SeImpersonatePrivilege` (gravar como o usuário) e
+`SeChangeNotifyPrivilege`, dono dos repositórios adotados.
+
+**Escolha** (plano aprovado em 2026-12-07 com as 11 recomendações):
+1. Fase dividida: **A** (núcleo: serviço, pipe, adoção, monitor no
+   serviço) e **B** (agendas, bandeja, alertas do Windows, VSS no serviço,
+   R53).
+2. Conta virtual `NT SERVICE\PandaBackup`, SID irrestrito, privilégios
+   obrigatórios fechados (os três acima), reinício após falha (5 s/30 s/
+   60 s). Nunca LocalSystem.
+3. O usuário comum **não** tem acesso direto ao repositório adotado
+   (DACL protegida: SYSTEM, Administradores, serviço; dono:
+   Administradores). Administradores mantêm acesso para recuperação.
+4. Operações que reduzem proteção ou histórico exigem **UAC + senha**
+   (a chave lembrada é ignorada): `repo gc`, `repo esquecer` (não
+   `--desfazer`), `repo retencao definir/aplicar`, `repo senha
+   trocar/redefinir/nova-recuperacao/esquecer`, `seguranca
+   resolver/descongelar/config`, `monitor remove/pausar/retomar`,
+   `destino remover/confiar/senha`, `catalog sync`. Classificação
+   fechada (`match` sem curinga em `apps/panda-cli/src/agent_mode.rs`);
+   o padrão de um comando novo é não compilar até ser classificado.
+5. Repositório cifrado monitorado precisa de chave lembrada pelo serviço:
+   a adoção recusa sem ela; o monitor do serviço nunca pede senha.
+6. A CLI continua local para quem não adotou; `--local` força o modo
+   local depois da adoção.
+7. A adoção **copia** catálogo e segredos; o original fica intacto.
+8. Dependência nova: `windows-service =0.8.1` (Mullvad, MIT/Apache;
+   depende só de `windows-sys` 0.61, `bitflags` e `widestring`).
+9. VSS desligado no serviço nesta fase (`--vss sempre` é recusado).
+10. Testes que instalam o serviço rodam na CI (`agente` em ci.yml); aqui
+    só com o aceite do UAC.
+11. Branch `agente-a-wip`; este ADR substitui o ADR-006.
+
+**Desenho.**
+- **Um só executável.** A CLI hospeda o serviço (`agente servico`,
+  oculto); a lógica fica no crate `panda-agent`. Na instalação, o
+  executável é **copiado** para `%ProgramFiles%\<nome>\` (só
+  administradores gravam): um executável numa pasta do usuário deixaria
+  qualquer programa dele trocar o código do serviço. Desvio do plano
+  (`apps/panda-agent` separado): o mesmo código roda nos dois papéis e
+  evita duas cópias da CLI.
+- **Dados do serviço:** `%ProgramData%\<nome>` (DACL protegida: SYSTEM,
+  Administradores, serviço) com `estado.json` (dono, data, repositórios),
+  `agente.log` e `PandaBackup\` (catálogo, chaves, logs; raiz só do
+  serviço e SYSTEM).
+- **Pipe** `\\.\pipe\<nome>`: DACL `AU: ler + gravar dados` (`0x12008b`,
+  sem o direito de criar instância), a conta do serviço, SYSTEM e
+  Administradores tudo; `PIPE_REJECT_REMOTE_CLIENTS`; primeira instância
+  exclusiva; o serviço mantém sempre uma instância esperando. Quadros: 4 bytes (tamanho) + JSON, máximo 1 MiB, meio-
+  duplex. Cliente: `Pedido{versao, args, pasta}`, `Resposta{texto}`.
+  Serviço: `Saida`, `Pergunta{texto, segredo}`, `Fim{codigo}`,
+  `Recusado{codigo, mensagem}`. `--data-dir` e `--local` não passam.
+- **Cliente** confere, antes de mandar qualquer coisa, que o processo
+  dono do pipe é o processo do serviço registrado (`agent.untrusted_server`).
+- **Quem usa:** o **dono** (quem adotou) e administradores elevados;
+  outros usuários recebem `agent.not_owner`. Um dono por serviço — por
+  isso a migração 0013 (dono por pasta) não foi necessária (desvio).
+- **Cada pedido** vira um processo filho da CLI, com a conta do serviço,
+  os dados do serviço e o token do cliente herdado (uma criação por vez,
+  sob trava, para o token herdável de um pedido não vazar para outro). O
+  filho liga `SeBackupPrivilege`, restringe as leituras de origem ao que o
+  cliente pode ler (Authz no **handle aberto**, sem janela entre checar e
+  abrir), entra na pasta atual do cliente **como ele**, e grava no lado do
+  usuário (restauração, destinos em pasta, exportação da auditoria,
+  leitura da chave SSH) **como ele**; se não conseguir agir como ele, a
+  operação falha (nunca vira "gravar como o serviço"). Perguntas (senha,
+  "sim") viajam por linhas de controle com uma marca aleatória por
+  pedido; o cliente responde pelo console (sem eco para senha) ou pela
+  entrada padrão com `--senha-stdin`. Cliente que some: o comando segue
+  até o fim (nunca é cortado no meio), sem perguntas.
+- **Monitor:** processo filho (`monitor run`) com a conta do serviço e as
+  leituras restritas ao dono; para quando o serviço fecha a entrada dele
+  (parada ordenada, até 60 s); volta após queda com espera crescente (5 s
+  a 5 min); é reiniciado depois de comandos que mudam as pastas.
+- **Adoção** (`agente adotar`, administrador, com o usuário dono):
+  recusa se um `monitor run` local estiver rodando, se algum repositório
+  não estiver presente, estiver em rede, ou for cifrado e monitorado sem
+  chave lembrada. Gera uma chave de transporte aleatória K; o catálogo é
+  copiado (SQLCipher → SQLCipher, chave derivada de K) e as chaves
+  lembradas e senhas de destino vão num pacote AES-GCM (chave derivada
+  de K) para uma pasta de transferência dentro dos dados do serviço; K só
+  passa pelo pipe. O serviço importa com uma chave DPAPI **dele**,
+  verifica o catálogo e registra `agent.adopted`. Depois a CLI troca a
+  DACL dos repositórios (desfaz tudo se uma falhar), grava `estado.json` e
+  a marca `agente.json` na pasta de dados do usuário (a CLI passa a mandar
+  os comandos ao serviço) e reinicia o monitor.
+- **Devolução** (`agente devolver`): DACL dos repositórios volta a ser só
+  do usuário, SYSTEM e Administradores (dono: usuário); `estado.json` é
+  renomeado (não apagado); a marca sai. Os snapshots feitos pelo serviço
+  estão no repositório; `catalog sync` os traz ao catálogo local.
+- **Desinstalar** recusa se houver adoção e nunca apaga dados.
+- **Ajuda de teste:** `PANDA_RESTRINGIR_TOKEN=1` faz a CLI rodar com uma
+  cópia restrita do próprio token (Administradores só para negar, sem
+  privilégios) — só reduz direitos.
+
+**Não feito nesta fase (desvios e limites).** Criar repositório pelo
+serviço (`repo init` recusado: criar com `--local` antes da adoção);
+destinos em pasta de rede pelo serviço (token de personificação não
+autentica na rede: `agent.network_folder`); VSS no serviço; agendas,
+bandeja e alertas do Windows (Agente B); segundo usuário no mesmo
+serviço.
+
+**Consequências.** Um programa com os direitos do usuário não grava, não
+apaga e não lê o repositório adotado, não resolve alertas, não pausa
+pastas, não roda coleta nem retenção (precisa de UAC + senha). O serviço
+lê qualquer arquivo da máquina (direito de backup): um serviço
+comprometido é grave (R97). Riscos R94–R99.
+
+**Testes.** Unidade: protocolo (ida e volta, tamanho absurdo, lixo,
+truncado, `--data-dir`/`--local` recusados), linhas de controle com
+marca, pipe impostor recusado pelo cliente, classificação dos comandos,
+cópia do catálogo com outra chave (tudo preservado, chave antiga não
+abre, nada sobrescrito, chave errada não cria nada), token/pipe/Authz.
+Aceitação na CI (`scripts/agente-teste/aceitacao.ps1`, administrador):
+instala, adota, e com token sem elevação confere: comandos do dia a dia
+pelo serviço; snapshot pula o arquivo que o usuário não lê; restauração
+na própria pasta (dono = usuário) e negada em `C:\Windows`; gc,
+resolver, pausar, remover destino recusados (`agent.needs_admin`); `repo
+init` recusado; gravar, apagar e ler o repositório direto negados; modo
+local não abre o repositório; o monitor do serviço grava snapshot sozinho;
+quadros inválidos não derrubam o serviço; usuário não cria outra
+instância do pipe; desinstalar com adoção recusado; devolução, `catalog
+sync`, verificação e desinstalação com dados preservados.

@@ -94,23 +94,30 @@ impl AppDirs {
 
 /// `%LOCALAPPDATA%` via `SHGetKnownFolderPath` (não confia na variável de
 /// ambiente, que pode ser alterada pelo processo pai).
-#[allow(unsafe_code)]
 fn local_app_data() -> Result<PathBuf, FsError> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
+}
+
+/// `%ProgramData%` (dados do serviço do agente), sem confiar na variável
+/// de ambiente.
+pub fn program_data() -> Result<PathBuf, FsError> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
+}
+
+/// `%ProgramFiles%` (executável do serviço: só administradores gravam).
+pub fn program_files() -> Result<PathBuf, FsError> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)
+}
+
+#[allow(unsafe_code)]
+fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf, FsError> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{
-        FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-    };
+    use windows_sys::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
     let mut out: *mut u16 = std::ptr::null_mut();
-    // SAFETY: GUID constante; `out` recebe memória CoTaskMemAlloc.
-    let hr = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_LocalAppData,
-            KF_FLAG_DEFAULT as u32,
-            std::ptr::null_mut(),
-            &mut out,
-        )
-    };
+    // SAFETY: GUID válido; `out` recebe memória CoTaskMemAlloc.
+    let hr =
+        unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut out) };
     if hr < 0 || out.is_null() {
         if !out.is_null() {
             // SAFETY: liberar mesmo em falha, conforme a documentação.

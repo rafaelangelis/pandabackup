@@ -15,7 +15,7 @@ use std::time::Duration;
 
 /// Sinal de parada ligado pelo Ctrl+C.
 static STOP: AtomicBool = AtomicBool::new(false);
-const MONITOR_LOCK: &str = "monitor.lock";
+pub(crate) const MONITOR_LOCK: &str = "monitor.lock";
 
 #[derive(Subcommand, Debug)]
 pub enum MonitorCmd {
@@ -195,13 +195,26 @@ fn run_monitor(json: bool, dirs: &AppDirs) -> CmdResult {
                     "outro `monitor run` já está rodando".to_owned(),
                 )
             })?;
-    panda_fs_windows::console::stop_on_ctrl_c(&STOP)
-        .map_err(|e| ("monitor.ctrl_c", e.to_string()))?;
+    if crate::agent_mode::ctx().is_some() {
+        // No serviço: para quando o serviço fecha a entrada padrão (parada
+        // ordenada, nunca no meio de um snapshot).
+        std::thread::spawn(|| {
+            let mut sink = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink);
+            STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    } else {
+        panda_fs_windows::console::stop_on_ctrl_c(&STOP)
+            .map_err(|e| ("monitor.ctrl_c", e.to_string()))?;
+    }
     // Repositórios cifrados: chave lembrada ou senha pedida uma vez aqui;
     // a chave mestra fica só na memória enquanto o monitor roda.
     let mut opts = MonitorOptions::new(APP_VERSION);
     opts.vss = crate::vss_mode();
-    if panda_fs_windows::vss::is_elevated() {
+    // No serviço o token é "elevado" (conta de serviço), mas não é de
+    // administrador: as pastas só entram com UAC ou pelo dono, que precisa
+    // conseguir lê-las, e a leitura é feita com os direitos do dono.
+    if crate::agent_mode::ctx().is_none() && panda_fs_windows::vss::is_elevated() {
         confirm_elevated(&cat, opts.vss)?;
     }
     let mut weakest = u16::MAX;

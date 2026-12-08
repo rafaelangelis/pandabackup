@@ -99,6 +99,41 @@ expostos a provedores. Não usar nome de arquivo como object key.
     autenticada.
 -   Assinar binários/instalador no lançamento.
 
+### 7.1 Serviço do Windows (Fase Agente A, ADR-025)
+
+-   Conta virtual própria `NT SERVICE\<nome>`, nunca LocalSystem nem
+    administrador. Privilégios obrigatórios fechados:
+    `SeBackupPrivilege` (ler origens), `SeImpersonatePrivilege` (gravar
+    como o usuário), `SeChangeNotifyPrivilege`.
+-   Executável copiado para `%ProgramFiles%\<nome>\` (só
+    administradores gravam). Dados em `%ProgramData%\<nome>` com DACL
+    protegida (SYSTEM, Administradores, serviço); catálogo e chaves do
+    serviço protegidos por DPAPI **da conta do serviço**.
+-   Repositório adotado: DACL protegida (SYSTEM, Administradores,
+    serviço), dono Administradores. O usuário sem elevação não grava,
+    não apaga e não lê; tudo passa pelo serviço.
+-   Pipe só local (`PIPE_REJECT_REMOTE_CLIENTS`), primeira instância
+    exclusiva, usuários autenticados só leem e gravam **dados**
+    (`0x12008b`; sem `GW`, que inclui o direito de criar outra instância
+    do pipe); a conta do serviço, SYSTEM e Administradores com tudo (o
+    serviço precisa criar as instâncias seguintes, senão o nome ficaria
+    livre enquanto ele atende). Quadros de até 1 MiB; argumentos limitados; `--data-dir`
+    e `--local` recusados. O cliente confere que o processo dono do pipe
+    é o do serviço antes de mandar qualquer coisa (senhas incluídas).
+-   Identidade do cliente pelo token do Windows (nunca pelo que ele
+    diz). Só o dono e administradores elevados usam o serviço.
+-   Cada pedido roda num processo filho; o filho decide, por comando
+    (lista fechada), o que exige administrador + senha (a chave lembrada
+    é ignorada) e o que não roda pelo serviço.
+-   Leituras de origem: só o que o **dono** pode ler (Authz contra o SID
+    dele, conferido no handle aberto). Gravações no lado do usuário
+    (restauração, destino em pasta, exportação, chave SSH): como ele; se
+    não der para agir como ele, a operação falha.
+-   Segredos no pipe: só senhas e a chave de transporte da adoção (uso
+    único); os quadros são zerados depois de usados; nada disso vai para
+    o log do serviço (só comando, SID, pid e códigos).
+-   Riscos: R94–R100.
+
 ## 8. Ransomware e imutabilidade
 
 Detecção por anomalias é heurística, não antivírus. Permitir pausa,
