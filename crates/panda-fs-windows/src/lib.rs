@@ -29,6 +29,7 @@ pub mod identity;
 pub mod localtime;
 pub mod lock;
 pub mod medium;
+pub mod netuse;
 pub mod pipe;
 pub mod power;
 pub mod process;

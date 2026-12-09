@@ -53,7 +53,8 @@ struct Cli {
     chave_recuperacao: bool,
     /// Cópia de sombra (VSS) no backup de pasta e no monitor: lê arquivos
     /// em uso e tudo do mesmo instante. Exige terminal aberto como
-    /// administrador. auto: usa quando possível (no monitor, só na nova
+    /// administrador; pelo serviço, que um administrador tenha rodado
+    /// `agente vss ligar`. auto: usa quando possível (no monitor, só na nova
     /// tentativa de arquivos em uso); sempre: sem VSS, nada é gravado;
     /// nunca: não usa.
     #[arg(long, global = true, value_enum, default_value_t = VssArg::Auto)]
@@ -202,19 +203,17 @@ fn main() -> ExitCode {
         },
     };
     let _log = init_logging(&dirs);
-    let vss = match (cli.vss, child.is_some()) {
-        // Sem cópia de sombra no serviço nesta fase (Agente B).
-        (VssArg::Sempre, true) => {
-            return fail(
-                cli.json,
-                "agent.vss",
-                "cópia de sombra ainda não é usada pelo serviço; use --local --vss sempre num terminal de administrador",
-            );
-        }
-        (_, true) | (VssArg::Nunca, false) => panda_engine::VssMode::Never,
-        (VssArg::Auto, false) => panda_engine::VssMode::Auto,
-        (VssArg::Sempre, false) => panda_engine::VssMode::Always,
+    let vss = match cli.vss {
+        VssArg::Nunca => panda_engine::VssMode::Never,
+        VssArg::Auto => panda_engine::VssMode::Auto,
+        VssArg::Sempre => panda_engine::VssMode::Always,
     };
+    if child.is_some() {
+        // Pelo serviço (Agente B2): só com a permissão dada pelo
+        // administrador (`agente vss ligar`); sem ela, `auto` segue sem
+        // cópia de sombra e `sempre` recusa, com o motivo.
+        panda_fs_windows::vss::use_service_account();
+    }
     let _ = VSS_MODE.set(vss);
     secrets::configure(secrets::SecretOpts {
         stdin: cli.senha_stdin,
@@ -232,7 +231,10 @@ fn main() -> ExitCode {
             Err((code, msg)) => fail(cli.json, code, &msg),
         };
     }
-    match run(&cli, &dirs) {
+    let result = run(&cli, &dirs);
+    // Conexões de pasta de rede abertas pelo serviço (Agente B2).
+    secrets::release_network();
+    match result {
         Ok(code) => {
             if code == ExitCode::SUCCESS
                 && policy.is_some_and(|p| p.monitor)

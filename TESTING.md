@@ -792,3 +792,19 @@ Não coberto automaticamente: a notificação aparecendo na tela (a CI não
 tem área de notificação visível; a lógica de quais avisos mostrar é
 testada) e "outro usuário abre a bandeja" (precisa de uma segunda conta
 logada; a recusa `agent.not_owner` é a mesma da Agente A).
+
+## 13. Fase Agente B2 (ADR-027)
+
+| Área | O que é testado |
+|---|---|
+| VSS (unidade) | códigos e textos de `vss.not_allowed` (com o comando que liga) e `vss.low_space` (livre e mínimo em MiB); sobra para diferenças do disco do sistema lida, com ou sem administrador, e nunca maior que o livre no disco |
+| Rede (unidade) | pasta compartilhada de um caminho UNC (também `\\?\UNC\`); letra de unidade, caminho local e `\\?\C:` não são de rede; servidor inexistente falha com código e texto; conexão que falhou não faz o serviço agir como ele mesmo na pasta |
+| CLI (integração) | `--usuario-rede` fora do serviço recusado (`cli.args`), nada cadastrado, senha fora da saída; `--usuario-rede` sem `--pasta` recusado; `agente vss` em serviço inexistente (`agent.not_installed`) e ação inválida |
+| Spike local (administrador, UAC) | `spikes/agent-b2/run.ps1` com o código do produto: VSS recusado com só o direito de backup e com `VssAccessControl`, funcionando com o grupo; `netuse::connect` grava, lê e apaga; `spikes/agent-b2/produto-local.ps1`: 16 conferências do `agente vss` num serviço de teste sem adoção (estado inicial, ligar, idempotente, privilégios sem restaurar, desligar, desinstalar com VSS ligado tira do grupo, nada no login) |
+| Aceitação (CI, administrador) | `scripts/agente-teste/aceitacao.ps1`: VSS desligado por padrão (`sempre` → `vss.not_allowed`, `auto` segue e diz por quê); sem elevação não liga; ligado, arquivo aberto sem compartilhamento lido pela cópia e restaurado; o que o usuário não lê continua de fora; serviço sem `SeRestorePrivilege`; desligar tira do grupo; pasta de rede (usuário local + compartilhamento na própria máquina): sem usuário recusada, sem elevação recusada, senha errada recusada sem aparecer, cadastrada, envio e conferência pelo usuário sem elevação, arquivos na pasta compartilhada, segredo não em texto puro, senha fora do log; desinstalar com VSS ligado tira do grupo |
+
+Não coberto automaticamente: pasta de rede em **outro** computador (a CI
+só tem a própria máquina; `\\localhost` passa pelo mesmo caminho do
+Windows, mas não testa domínio nem servidor NAS); R53 com cópias
+persistentes roda só na CI (spike, não na suíte), nunca na máquina do
+usuário.

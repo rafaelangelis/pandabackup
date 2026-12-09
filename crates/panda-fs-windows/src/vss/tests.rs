@@ -257,3 +257,35 @@ fn killed_process_leaves_no_shadow_copy() {
         start.elapsed()
     );
 }
+
+#[test]
+fn new_error_codes_and_texts() {
+    assert_eq!(VssError::NotAllowed.code(), "vss.not_allowed");
+    assert!(
+        VssError::NotAllowed
+            .to_string()
+            .contains("agente vss ligar")
+    );
+    let low = VssError::LowSpace { free_mib: 300 };
+    assert_eq!(low.code(), "vss.low_space");
+    let t = low.to_string();
+    assert!(t.contains("300 MiB") && t.contains("1024 MiB"), "{t}");
+}
+
+/// R53: o espaço para diferenças do disco do sistema é lido (com ou sem
+/// administrador: sem permissão para consultar o VSS, vale o livre no
+/// disco) e nunca passa do livre no disco.
+#[test]
+fn diff_room_of_system_volume_is_bounded_by_free_space() {
+    let (_, volume) = volume_of(&std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let _com = Apartment::enter().unwrap();
+    let room = diff_room(&volume);
+    let free = disk_free(&volume);
+    assert!(free > 0, "livre no disco não lido");
+    assert!(room <= free, "sobra {room} > livre {free}");
+    eprintln!(
+        "sobra para diferenças: {} MiB (livre {} MiB)",
+        room >> 20,
+        free >> 20
+    );
+}

@@ -146,7 +146,8 @@ expostos a provedores. Não usar nome de arquivo como object key.
     congelado.
 -   Gravações nas cópias em pasta: como o **dono**, com a cópia do token
     dele guardada por até 10 min depois de um pedido dele (R101); sem
-    ela, a tarefa espera. Nunca como o serviço.
+    ela, a tarefa espera. Nunca como o serviço (exceção da B2: pasta de
+    rede com usuário cadastrado pelo administrador, §7.3).
 -   Bandeja: executável em `%ProgramFiles%` (só administradores gravam),
     aberto pelo `HKLM\…\Run`; fala com o serviço pelo mesmo cliente da
     CLI (confere o processo do serviço) e só com o comando de resumo
@@ -156,6 +157,36 @@ expostos a provedores. Não usar nome de arquivo como object key.
 -   `repo init` pelo serviço: só administrador; pasta criada como ele e
     protegida na hora; pasta de rede recusada.
 -   Riscos: R101–R104.
+
+### 7.3 Cópia de sombra e pasta de rede pelo serviço (Fase Agente B2, ADR-027)
+
+-   **VSS desligado por padrão.** Só um administrador liga
+    (`agente vss ligar`): a conta virtual entra no grupo Operadores de
+    Backup, o mínimo que o VSS aceitou (a chave `VssAccessControl` foi
+    medida e não basta). A lista fechada de privilégios do serviço não
+    muda: sem `SeRestorePrivilege` (medido). Desligar e desinstalar tiram
+    a conta do grupo (R105).
+-   Com VSS, cada arquivo lido da cópia de sombra continua conferido
+    contra os direitos do dono (no handle aberto); o que ele não lê fica
+    de fora, como sem VSS.
+-   **R53:** nenhuma cópia é criada com menos de 1 GiB de sobra para
+    diferenças (limite configurado e livre no disco); cópias só
+    temporárias, nunca apagamos cópias que não criamos.
+-   **Pasta de rede:** só o administrador cadastra o usuário da pasta
+    compartilhada (`--usuario-rede`, UAC). Senha pedida no console ou
+    `--senha-stdin`, nunca por argumento; conferida antes de guardar;
+    guardada com DPAPI da conta do serviço (entropia ligada ao destino),
+    em arquivo na pasta do serviço (só serviço, SYSTEM e
+    administradores); nunca em mensagens ou logs; a cópia em UTF-16
+    passada ao Windows é zerada depois da chamada (R106).
+-   Nessa pasta compartilhada o serviço age **como ele mesmo**, com a
+    conexão feita com o usuário cadastrado (a identidade do dono não
+    chega à rede); a autorização é a do administrador que cadastrou. Nas
+    demais pastas, nada muda (como o dono).
+-   Conexão sem letra de unidade, temporária (não volta no próximo
+    logon), desfeita no fim de cada comando. Letras de unidade mapeadas
+    são recusadas pelo serviço.
+-   Riscos: R53, R98, R105–R107.
 
 ## 8. Ransomware e imutabilidade
 

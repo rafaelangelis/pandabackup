@@ -58,6 +58,18 @@ pub enum AgenteCmd {
         #[arg(long, default_value = DEFAULT_SERVICE)]
         nome: String,
     },
+    /// Cópia de sombra (VSS) pelo serviço: lê arquivos em uso (Outlook,
+    /// bancos de dados). Desligada até um administrador ligar. Ligar põe a
+    /// conta do serviço no grupo Operadores de Backup (só o que o VSS
+    /// exige; o serviço continua sem poder restaurar ou gravar por cima) e
+    /// reinicia o serviço.
+    Vss {
+        /// ligar, desligar ou estado.
+        #[arg(value_parser = ["ligar", "desligar", "estado"])]
+        acao: String,
+        #[arg(long, default_value = DEFAULT_SERVICE)]
+        nome: String,
+    },
     /// (Interno) Entrada do serviço do Windows.
     #[command(hide = true)]
     Servico {
@@ -201,6 +213,7 @@ pub(crate) fn run(json: bool, dirs: &AppDirs, cmd: &AgenteCmd) -> CmdResult {
         AgenteCmd::Status { nome } => status(json, dirs, nome),
         AgenteCmd::Adotar { nome } => adopt(json, dirs, nome),
         AgenteCmd::Devolver { nome } => give_back(json, dirs, nome),
+        AgenteCmd::Vss { acao, nome } => vss(json, acao, nome),
         AgenteCmd::Servico { nome } => {
             panda_agent::service::run(nome).map_err(|m| ("agent.service", m))?;
             Ok(ExitCode::SUCCESS)
@@ -236,6 +249,45 @@ fn install(json: bool, name: &str) -> CmdResult {
         println!(
             "Próximo passo: `pandabackup-cli agente adotar` (terminal de administrador, com o seu usuário)."
         );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn vss(json: bool, action: &str, name: &str) -> CmdResult {
+    if action == "estado" {
+        let on = panda_agent::install::vss_enabled(name).map_err(|e| svc_err(&e))?;
+        if json {
+            print_json(&serde_json::json!({ "service": name, "vss": on }));
+        } else if on {
+            println!("Cópia de sombra pelo serviço {name}: LIGADA.");
+        } else {
+            println!(
+                "Cópia de sombra pelo serviço {name}: desligada (arquivos em uso ficam de fora; ligue com `agente vss ligar` num terminal de administrador)."
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let on = action == "ligar";
+    let changed = panda_agent::install::set_vss(name, on).map_err(|e| svc_err(&e))?;
+    if json {
+        print_json(&serde_json::json!({ "service": name, "vss": on, "changed": changed }));
+    } else {
+        match (on, changed) {
+            (true, true) => {
+                println!("Cópia de sombra LIGADA no serviço {name} (serviço reiniciado).");
+                println!(
+                    "A conta do serviço entrou no grupo Operadores de Backup: só para pedir cópias de sombra; ela continua sem poder restaurar nem gravar por cima de arquivos."
+                );
+                println!(
+                    "Antes de cada cópia o espaço livre para cópias de sombra é conferido (mínimo 1 GiB), para não levar o Windows a apagar pontos de restauração."
+                );
+            }
+            (true, false) => println!("A cópia de sombra já estava ligada no serviço {name}."),
+            (false, true) => println!(
+                "Cópia de sombra DESLIGADA no serviço {name} (serviço reiniciado); arquivos em uso ficam de fora dos backups."
+            ),
+            (false, false) => println!("A cópia de sombra já estava desligada no serviço {name}."),
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

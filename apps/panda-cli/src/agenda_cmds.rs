@@ -247,10 +247,12 @@ impl RunOutcome {
 }
 
 /// A tarefa neste destino grava ou lê no lado do usuário (cópia em pasta;
-/// chave SSH num arquivo): pelo serviço, só com o token dele.
+/// chave SSH num arquivo): pelo serviço, só com o token dele. Pasta de rede
+/// com usuário cadastrado pelo administrador (Agente B2): o serviço entra
+/// com esse usuário, sem o token do dono.
 fn needs_user(cat: &Catalog, d: &DestinationRecord) -> Result<bool, Err> {
     if !is_remote(&d.kind) {
-        return Ok(true);
+        return Ok(!secrets::has_network_credential(d));
     }
     if d.kind == KIND_SFTP {
         let auth = cat.sftp_details(&d.id).map_err(cat_err)?;

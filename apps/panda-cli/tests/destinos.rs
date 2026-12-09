@@ -224,3 +224,57 @@ fn unknown_or_ambiguous_destinations_are_refused() {
     assert!(!o.status.success());
     assert_eq!(err_json(&o)["error"], "destination.unknown");
 }
+
+/// Agente B2: `--usuario-rede` só vale pelo serviço (no usuário, o Windows
+/// já usa a conexão dele) e nunca cadastra nada fora dele.
+#[test]
+fn network_user_is_refused_outside_the_service() {
+    let base = tempfile::tempdir().unwrap();
+    let b = base.path();
+    let repo = b.join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let o = cli(b, &["catalog", "init"], "");
+    assert!(o.status.success(), "{}", out(&o));
+    let o = cli(
+        b,
+        &["--senha-stdin", "repo", "init", "--kdf-minimo", repo_s],
+        &format!("{PW}\n{PW}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let o = cli(
+        b,
+        &[
+            "--json",
+            "--senha-stdin",
+            "destino",
+            "adicionar",
+            repo_s,
+            "--pasta",
+            r"\servidor-inexistente\pasta\copia",
+            "--usuario-rede",
+            r"SERVIDOR\usuario",
+        ],
+        "senha-da-rede\n",
+    );
+    assert!(!o.status.success());
+    let e = err_json(&o);
+    assert_eq!(e["error"], "cli.args", "{}", out(&o));
+    assert!(!out(&o).contains("senha-da-rede"));
+    let o = cli(b, &["--json", "destino", "listar"], "");
+    assert_eq!(json(&o).as_array().unwrap().len(), 0, "nada cadastrado");
+    // Sem --pasta a opção nem é aceita.
+    let o = cli(
+        b,
+        &[
+            "destino",
+            "adicionar",
+            repo_s,
+            "--sftp",
+            "u@h/x",
+            "--usuario-rede",
+            "u",
+        ],
+        "",
+    );
+    assert!(!o.status.success());
+}

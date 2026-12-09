@@ -178,8 +178,18 @@ elevação não desliga tarefas nem mexe na retenção, retenção começa por
 prévia e respeita o congelamento, rodada perdida roda depois de
 reiniciar, bandeja instalada e só para o dono, `repo init` pelo serviço.
 
-**Agente B2:** VSS no serviço, R53, destinos em pasta de rede pelo
-serviço (R98).
+**Agente B2 (aprovada em 2026-12-08; ADR-027):** cópia de
+sombra pelo serviço, desligada por padrão (`agente vss ligar`, conta no
+grupo Operadores de Backup, medido no spike como o mínimo que funciona);
+R53 mitigado (sobra para diferenças conferida antes de cada cópia,
+mínimo 1 GiB); destinos em pasta de rede pelo serviço com usuário
+cadastrado pelo administrador (R98). **Aceite:** teste de aceitação na
+CI estendido (VSS desligado por padrão, ligado lê arquivo em uso,
+desligar e desinstalar tiram do grupo; pasta de rede cadastrada, envio
+e conferência pelo usuário sem elevação, senha fora de logs).
+**Pendente:** a CI da GitHub está recusando jobs (cobrança/limite de
+gastos da conta); a aceitação estendida só roda quando isso for
+resolvido.
 
 ## Fase 12 --- Interface premium completa
 

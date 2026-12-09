@@ -265,7 +265,11 @@ struct TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         if self.armed {
-            let _ = as_client_io(|| std::fs::remove_file(&self.path));
+            if panda_fs_windows::netuse::served_by_connection(&self.path) {
+                let _ = std::fs::remove_file(&self.path);
+            } else {
+                let _ = as_client_io(|| std::fs::remove_file(&self.path));
+            }
         }
     }
 }
@@ -547,7 +551,13 @@ trait Local {
     fn set_fault(&self, fault: Option<PutFault>);
 }
 
-fn as_user<T>(f: impl FnOnce() -> Result<T, StorageError>) -> Result<T, StorageError> {
+/// Como o usuário que pediu; numa pasta de rede conectada pelo serviço com
+/// o usuário cadastrado pelo administrador (Agente B2), como o serviço: a
+/// identidade do dono não chega à rede.
+fn as_user<T>(root: &Path, f: impl FnOnce() -> Result<T, StorageError>) -> Result<T, StorageError> {
+    if panda_fs_windows::netuse::served_by_connection(root) {
+        return f();
+    }
     as_client(|e| io_err("agir como o usuário", &e), f)
 }
 
@@ -556,46 +566,49 @@ impl StorageProvider for FolderProvider {
         Local::location(self)
     }
     fn medium(&self) -> Medium {
+        if panda_fs_windows::netuse::served_by_connection(&self.root) {
+            return Local::medium(self);
+        }
         as_client_io(|| Ok(Local::medium(self))).unwrap_or(Medium::Other)
     }
     fn check(&self) -> Result<(), StorageError> {
-        as_user(|| Local::check(self))
+        as_user(&self.root, || Local::check(self))
     }
     fn create_root(&self) -> Result<(), StorageError> {
-        as_user(|| Local::create_root(self))
+        as_user(&self.root, || Local::create_root(self))
     }
     fn lock(&self, key: &Key) -> Result<StorageLock, StorageError> {
-        as_user(|| Local::lock(self, key))
+        as_user(&self.root, || Local::lock(self, key))
     }
     fn list(&self, dir: &Key) -> Result<Vec<Entry>, StorageError> {
-        as_user(|| Local::list(self, dir))
+        as_user(&self.root, || Local::list(self, dir))
     }
     fn list_root(&self) -> Result<(Vec<Entry>, Vec<String>), StorageError> {
-        as_user(|| Local::list_root(self))
+        as_user(&self.root, || Local::list_root(self))
     }
     fn ensure_dir(&self, dir: &Key) -> Result<(), StorageError> {
-        as_user(|| Local::ensure_dir(self, dir))
+        as_user(&self.root, || Local::ensure_dir(self, dir))
     }
     fn list_dirs(&self, dir: &Key) -> Result<Vec<String>, StorageError> {
-        as_user(|| Local::list_dirs(self, dir))
+        as_user(&self.root, || Local::list_dirs(self, dir))
     }
     fn head(&self, key: &Key) -> Result<Option<u64>, StorageError> {
-        as_user(|| Local::head(self, key))
+        as_user(&self.root, || Local::head(self, key))
     }
     fn get(&self, key: &Key, limit: u64) -> Result<Vec<u8>, StorageError> {
-        as_user(|| Local::get(self, key, limit))
+        as_user(&self.root, || Local::get(self, key, limit))
     }
     fn put_new(&self, key: &Key, data: &[u8]) -> Result<PutOutcome, StorageError> {
-        as_user(|| Local::put_new(self, key, data))
+        as_user(&self.root, || Local::put_new(self, key, data))
     }
     fn put_replace(&self, key: &Key, data: &[u8]) -> Result<(), StorageError> {
-        as_user(|| Local::put_replace(self, key, data))
+        as_user(&self.root, || Local::put_replace(self, key, data))
     }
     fn clean_temp(&self) -> Result<u32, StorageError> {
-        as_user(|| Local::clean_temp(self))
+        as_user(&self.root, || Local::clean_temp(self))
     }
     fn marker_seen(&self, name: &str, ancestors: bool) -> Result<Option<usize>, StorageError> {
-        as_user(|| Local::marker_seen(self, name, ancestors))
+        as_user(&self.root, || Local::marker_seen(self, name, ancestors))
     }
     #[cfg(feature = "fault-injection")]
     fn set_fault(&self, fault: Option<PutFault>) {

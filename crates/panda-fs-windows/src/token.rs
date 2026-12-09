@@ -51,7 +51,7 @@ impl Sid {
     ///
     /// # Safety
     /// `p` aponta para um SID válido.
-    unsafe fn copy_from(p: *mut core::ffi::c_void) -> Result<Self, FsError> {
+    pub(crate) unsafe fn copy_from(p: *mut core::ffi::c_void) -> Result<Self, FsError> {
         // SAFETY: pré-condição da função.
         if unsafe { IsValidSid(p) } == 0 {
             return Err(FsError::Win32 {

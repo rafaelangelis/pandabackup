@@ -469,6 +469,124 @@ pub fn run_at_login(value: &str) -> Result<Option<String>, FsError> {
     }
 }
 
+// ---- Cópia de sombra pelo serviço (Agente B2) ----
+
+/// SID do grupo local "Operadores de Backup" (nome muda com o idioma).
+pub const BACKUP_OPERATORS_SID: &str = "S-1-5-32-551";
+
+/// Nome local de um grupo pelo SID (o Windows traduz os nomes).
+fn group_name(sid: &Sid) -> Result<Vec<u16>, FsError> {
+    use windows_sys::Win32::Security::LookupAccountSidW;
+    let mut name = vec![0u16; 256];
+    let mut cn = name.len() as u32;
+    let mut dom = vec![0u16; 256];
+    let mut cd = dom.len() as u32;
+    let mut use_ = 0;
+    // SAFETY: SID válido; buffers com os tamanhos informados.
+    if unsafe {
+        LookupAccountSidW(
+            ptr::null(),
+            sid.as_ptr(),
+            name.as_mut_ptr(),
+            &mut cn,
+            dom.as_mut_ptr(),
+            &mut cd,
+            &mut use_,
+        )
+    } == 0
+    {
+        return Err(FsError::last_win32("LookupAccountSidW"));
+    }
+    name.truncate(cn as usize);
+    name.push(0);
+    Ok(name)
+}
+
+/// Põe (`true`) ou tira (`false`) a conta do grupo Operadores de Backup.
+/// Devolve se mudou algo (já estava como pedido: `false`).
+///
+/// Só para a conta virtual do serviço: com a lista de privilégios fixa do
+/// serviço, o grupo não traz o direito de restaurar (medido no spike B2);
+/// o que ele dá é a permissão de pedir cópias de sombra ao VSS.
+pub fn set_backup_operator(account: &Sid, member: bool) -> Result<bool, FsError> {
+    use windows_sys::Win32::NetworkManagement::NetManagement::{
+        LOCALGROUP_MEMBERS_INFO_0, NetLocalGroupAddMembers, NetLocalGroupDelMembers,
+    };
+    const ERROR_MEMBER_NOT_IN_ALIAS: u32 = 1377;
+    const ERROR_MEMBER_IN_ALIAS: u32 = 1378;
+    let group = group_name(&Sid::parse(BACKUP_OPERATORS_SID)?)?;
+    let info = LOCALGROUP_MEMBERS_INFO_0 {
+        lgrmi0_sid: account.as_ptr(),
+    };
+    // SAFETY: nome do grupo terminado em NUL; um elemento nível 0 com SID
+    // válido enquanto `account` vive.
+    let rc = unsafe {
+        if member {
+            NetLocalGroupAddMembers(ptr::null(), group.as_ptr(), 0, (&raw const info).cast(), 1)
+        } else {
+            NetLocalGroupDelMembers(ptr::null(), group.as_ptr(), 0, (&raw const info).cast(), 1)
+        }
+    };
+    match rc {
+        0 => Ok(true),
+        ERROR_MEMBER_IN_ALIAS if member => Ok(false),
+        ERROR_MEMBER_NOT_IN_ALIAS if !member => Ok(false),
+        code => Err(FsError::Win32 {
+            op: if member {
+                "NetLocalGroupAddMembers"
+            } else {
+                "NetLocalGroupDelMembers"
+            },
+            code,
+        }),
+    }
+}
+
+/// A conta está no grupo Operadores de Backup (membro direto)?
+pub fn is_backup_operator(account: &Sid) -> Result<bool, FsError> {
+    use windows_sys::Win32::NetworkManagement::NetManagement::{
+        LOCALGROUP_MEMBERS_INFO_0, MAX_PREFERRED_LENGTH, NetApiBufferFree, NetLocalGroupGetMembers,
+    };
+    let group = group_name(&Sid::parse(BACKUP_OPERATORS_SID)?)?;
+    let mut buf: *mut u8 = ptr::null_mut();
+    let (mut read, mut total) = (0u32, 0u32);
+    // SAFETY: nome terminado em NUL; o Windows aloca `buf` (liberado abaixo).
+    let rc = unsafe {
+        NetLocalGroupGetMembers(
+            ptr::null(),
+            group.as_ptr(),
+            0,
+            &mut buf,
+            MAX_PREFERRED_LENGTH,
+            &mut read,
+            &mut total,
+            ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(FsError::Win32 {
+            op: "NetLocalGroupGetMembers",
+            code: rc,
+        });
+    }
+    let mut found = false;
+    if !buf.is_null() {
+        // SAFETY: `read` elementos nível 0 devolvidos pelo Windows.
+        let items = unsafe {
+            std::slice::from_raw_parts(buf.cast::<LOCALGROUP_MEMBERS_INFO_0>(), read as usize)
+        };
+        for it in items {
+            // SAFETY: SID válido dentro do buffer.
+            if let Ok(s) = unsafe { Sid::copy_from(it.lgrmi0_sid) } {
+                found |= s.bytes() == account.bytes();
+            }
+        }
+        // SAFETY: buffer alocado pelo Windows, liberado uma vez.
+        unsafe { NetApiBufferFree(buf.cast()) };
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

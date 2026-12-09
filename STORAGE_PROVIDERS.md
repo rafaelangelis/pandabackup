@@ -258,3 +258,30 @@ leitura, falta de espaço e remoção durante job.
 - O resumo (bandeja) avisa cópia sem envio bem-sucedido há mais de 3
   dias, tarefa com 3 falhas seguidas, conferência com problema e trava de
   cópia imutável vencendo em menos de 7 dias.
+
+## 14. Pasta de rede pelo serviço (Fase Agente B2, ADR-027)
+
+Pelo serviço, o token do dono não autentica na rede. Para uma cópia em
+pasta compartilhada, o administrador cadastra um usuário da pasta:
+
+```
+pandabackup-cli destino adicionar C:\Repos\Principal --pasta \\nas\backup\panda --usuario-rede NAS\backup-panda
+```
+
+-   A senha é pedida e conferida na hora (conexão de verdade); errada,
+    nada é cadastrado (`destination.network_login`, com o motivo do
+    Windows: usuário/senha, pasta não encontrada, conflito de usuário).
+-   Guardada com DPAPI da conta do serviço; `destino senha <destino>`
+    troca a senha (o usuário fica).
+-   Em cada envio, conferência ou download pelo serviço (inclusive nas
+    tarefas automáticas), o serviço conecta a pasta com esse usuário,
+    trabalha como ele mesmo e desfaz a conexão no fim. Não depende do
+    dono estar logado.
+-   Use o caminho `\\servidor\pasta`; letras de unidade mapeadas não
+    existem no serviço. Repositório principal em rede continua recusado.
+-   **Recomendado:** uma conta só para o backup, com acesso só àquela
+    pasta (R106). Quem tem essa senha pode apagar as cópias; para cópia
+    que nem o computador consegue apagar, use S3 com Object Lock (§12).
+-   Fora do serviço (`--local`), `--usuario-rede` é recusado: o Windows
+    usa a conexão do próprio usuário.
+

@@ -1,9 +1,10 @@
-# Teste de aceitação do serviço (fases Agente A e B, ADR-025/026).
+# Teste de aceitação do serviço (fases Agente A, B1 e B2, ADR-025/026/027).
 #
 # Instala o serviço de verdade, adota um repositório, confere o que um
 # usuário SEM elevação consegue (e o que não consegue) fazer, as tarefas
 # automáticas (envio, conferência, verificação, retenção), a bandeja e o
-# `repo init` pelo serviço, devolve e desinstala. Exige administrador e mexe no Gerenciador de Serviços e nas
+# `repo init` pelo serviço, a cópia de sombra e a pasta de rede pelo
+# serviço (B2), devolve e desinstala. Exige administrador e mexe no Gerenciador de Serviços e nas
 # permissões de pastas: roda na CI (runner descartável). Localmente só com
 # -Forcar, e o usuário precisa ter aceitado (CLAUDE.md: UAC uma vez).
 #
@@ -91,7 +92,13 @@ public static class Restrito {
 function Invoke-Panda([string[]]$a, [string]$entrada = '', [switch]$Restrito) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $Exe
-    foreach ($x in $a) { $psi.ArgumentList.Add($x) }
+    if ($null -ne $psi.ArgumentList) { foreach ($x in $a) { $psi.ArgumentList.Add($x) } }
+    else {
+        # Windows PowerShell 5.1: monta a linha com as regras do Windows.
+        $psi.Arguments = ($a | ForEach-Object {
+                if ($_ -notmatch '[\s"]' -and $_ -ne '') { $_ } else { '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
+            }) -join ' '
+    }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
@@ -277,6 +284,82 @@ Confere ([Restrito]::Tentar('gravar', (Join-Path $novo 'intruso.txt')) -ne 'ok')
 $r = Invoke-Panda @('--senha-stdin', 'snapshot', 'create', $novo, '--dir', $origem) "$senha`n" -Restrito
 Confere ($r.Codigo -eq 0) "snapshot no repositório novo pelo serviço $($r.Erro)"
 
+Write-Host '== Cópia de sombra pelo serviço (Agente B2)'
+$travado = Join-Path $origem 'em-uso.txt'
+Set-Content $travado 'conteudo em uso' -Encoding ascii
+$trava = [System.IO.File]::Open($travado, 'Open', 'ReadWrite', 'None')
+try {
+    $r = Invoke-Panda @('agente', 'vss', 'estado', '--nome', $Servico)
+    Confere ($r.Codigo -eq 0 -and $r.Saida -match 'desligada') "VSS desligado por padrão $($r.Tudo)"
+    $r = Invoke-Panda @('--json', '--vss', 'sempre', 'snapshot', 'create', $repo, '--dir', $origem) -Restrito
+    Confere ($r.Codigo -ne 0 -and $r.Erro -match 'vss.not_allowed') "desligado: --vss sempre recusa com o motivo $($r.Tudo)"
+    $r = Invoke-Panda @('--json', 'snapshot', 'create', $repo, '--dir', $origem) -Restrito
+    Confere ($r.Codigo -eq 0 -and $r.Saida -match 'vss.not_allowed') "desligado: auto segue sem cópia de sombra e diz por quê $($r.Erro)"
+    $r = Invoke-Panda @('agente', 'vss', 'ligar', '--nome', $Servico) -Restrito
+    Confere ($r.Codigo -ne 0) 'ligar o VSS sem elevação é recusado'
+    $r = Invoke-Panda @('agente', 'vss', 'ligar', '--nome', $Servico)
+    Exige ($r.Codigo -eq 0 -and $r.Saida -match 'LIGADA') "administrador liga o VSS $($r.Tudo)"
+    $membros = (Get-LocalGroupMember -SID 'S-1-5-32-551' -ErrorAction SilentlyContinue).Name
+    Confere ($membros -contains "NT SERVICE\$Servico") "conta do serviço no grupo Operadores de Backup ($membros)"
+    Exige ((Invoke-Panda @('agente', 'status', '--nome', $Servico)).Saida -match 'rodando') 'serviço reiniciado e rodando'
+    $r = Invoke-Panda @('--json', '--vss', 'sempre', 'snapshot', 'create', $repo, '--dir', $origem) -Restrito
+    Confere ($r.Codigo -eq 0) "ligado: snapshot com cópia de sombra pelo serviço $($r.Erro)"
+    $snapVss = ($r.Saida | ConvertFrom-Json).snapshotId
+    $vssDestino = Join-Path $Pasta 'restaurado-vss'
+    $r = Invoke-Panda @('restore', $repo, $snapVss, '--to', $vssDestino) -Restrito
+    Confere ($r.Codigo -eq 0) "restauração do snapshot com VSS $($r.Erro)"
+    $lido = Get-Content (Join-Path $vssDestino 'em-uso.txt') -ErrorAction SilentlyContinue
+    Confere ($lido -eq 'conteudo em uso') "arquivo em uso (aberto sem compartilhamento) foi lido pela cópia de sombra ($lido)"
+    Confere (-not (Test-Path (Join-Path $vssDestino 'so-system.txt'))) 'com VSS, o que o usuário não lê continua de fora'
+    $privs = (& sc.exe qprivs $Servico) -join ' '
+    Confere ($privs -notmatch 'SeRestorePrivilege') 'o serviço continua sem o privilégio de restaurar'
+    $r = Invoke-Panda @('agente', 'vss', 'desligar', '--nome', $Servico)
+    Confere ($r.Codigo -eq 0 -and $r.Saida -match 'DESLIGADA') "administrador desliga o VSS $($r.Tudo)"
+    $membros = (Get-LocalGroupMember -SID 'S-1-5-32-551' -ErrorAction SilentlyContinue).Name
+    Confere ($membros -notcontains "NT SERVICE\$Servico") 'conta do serviço saiu do grupo'
+    Exige ((Invoke-Panda @('agente', 'status', '--nome', $Servico)).Saida -match 'rodando') 'serviço rodando depois de desligar o VSS'
+} finally {
+    $trava.Close()
+}
+
+Write-Host '== Pasta de rede pelo serviço (Agente B2, R98)'
+$share = Join-Path $Pasta 'compartilhada'
+New-Item -ItemType Directory -Force $share | Out-Null
+$redeUsuario = 'pandab2rede'
+$redeSenha = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 20 | ForEach-Object { [char]$_ }) + '!a1'
+New-LocalUser -Name $redeUsuario -Password (ConvertTo-SecureString $redeSenha -AsPlainText -Force) -PasswordNeverExpires | Out-Null
+icacls $share /grant "${redeUsuario}:(OI)(CI)M" | Out-Null
+New-SmbShare -Name 'pandab2rede' -Path $share -FullAccess "$env:COMPUTERNAME\$redeUsuario" | Out-Null
+try {
+    $unc = '\\localhost\pandab2rede\copia'
+    $r = Invoke-Panda @('destino', 'adicionar', $repo, '--pasta', $unc) -Restrito
+    Confere ($r.Codigo -ne 0 -and $r.Erro -match 'agent.network_folder') "pasta de rede sem usuário é recusada pelo serviço $($r.Erro)"
+    $r = Invoke-Panda @('--senha-stdin', 'destino', 'adicionar', $repo, '--pasta', $unc, '--usuario-rede', "$env:COMPUTERNAME\$redeUsuario") "$redeSenha`n" -Restrito
+    Confere ($r.Codigo -ne 0 -and $r.Erro -match 'agent.needs_admin') 'cadastrar usuário da rede sem elevação é recusado'
+    $r = Invoke-Panda @('--senha-stdin', 'destino', 'adicionar', $repo, '--pasta', $unc, '--usuario-rede', "$env:COMPUTERNAME\$redeUsuario") "senha-errada`n"
+    Confere ($r.Codigo -ne 0 -and $r.Erro -match 'destination.network_login') "senha errada da pasta de rede é recusada no cadastro $($r.Erro)"
+    Confere ($r.Tudo -notmatch 'senha-errada') 'a senha não aparece na mensagem'
+    $r = Invoke-Panda @('--json', '--senha-stdin', 'destino', 'adicionar', $repo, '--pasta', $unc, '--usuario-rede', "$env:COMPUTERNAME\$redeUsuario") "$redeSenha`n"
+    Exige ($r.Codigo -eq 0) "administrador cadastra a pasta de rede com usuário $($r.Tudo)"
+    $redeId = ($r.Saida | ConvertFrom-Json).id
+    $r = Invoke-Panda @('destino', 'enviar', $redeId) -Restrito
+    Confere ($r.Codigo -eq 0) "envio para a pasta de rede pelo serviço $($r.Tudo)"
+    Confere ((Get-ChildItem (Join-Path $share 'copia') -Recurse -File).Count -gt 0) 'arquivos chegaram na pasta compartilhada'
+    $r = Invoke-Panda @('destino', 'verificar', $redeId) -Restrito
+    Confere ($r.Codigo -eq 0) "conferência da cópia na pasta de rede $($r.Tudo)"
+    $segredo = Get-ChildItem (Join-Path $env:ProgramData "$Servico") -Recurse -Filter "destino-$redeId.segredo" -ErrorAction SilentlyContinue
+    Confere ($segredo.Count -eq 1) 'usuário da rede guardado na pasta do serviço'
+    $conteudo = [System.IO.File]::ReadAllText($segredo[0].FullName)
+    Confere ($conteudo -notmatch [regex]::Escape($redeSenha)) 'a senha não fica em texto puro'
+    $log = Get-Content (Join-Path $env:ProgramData "$Servico\agente.log") -Raw -ErrorAction SilentlyContinue
+    Confere ($log -notmatch [regex]::Escape($redeSenha)) 'a senha não aparece no log do serviço'
+    $r = Invoke-Panda @('--json', 'destino', 'remover', $redeId)
+    Confere ($r.Codigo -eq 0) "destino de rede removido $($r.Tudo)"
+} finally {
+    Remove-SmbShare -Name 'pandab2rede' -Force -ErrorAction SilentlyContinue
+    Remove-LocalUser -Name $redeUsuario -ErrorAction SilentlyContinue
+}
+
 Write-Host '== Pipe: impostor e lixo'
 foreach ($lixo in @([byte[]](0xff, 0xff, 0xff, 0x7f), [byte[]](5, 0, 0, 0, 0x7b, 0x6c, 0x69, 0x78, 0x6f))) {
     $c = New-Object System.IO.Pipes.NamedPipeClientStream('.', $Servico, [System.IO.Pipes.PipeDirection]::InOut)
@@ -294,8 +377,12 @@ $r = Invoke-Panda @('--json', 'catalog', 'sync', $repo) -Restrito
 Confere ($r.Codigo -eq 0) "catalog sync traz os snapshots do serviço $($r.Erro)"
 $r = Invoke-Panda @('repo', 'verify', $repo) -Restrito
 Confere ($r.Codigo -eq 0) "repositório íntegro depois de tudo $($r.Tudo)"
+$r = Invoke-Panda @('agente', 'vss', 'ligar', '--nome', $Servico)
+Confere ($r.Codigo -eq 0) "VSS ligado antes de desinstalar $($r.Tudo)"
 $r = Invoke-Panda @('agente', 'desinstalar', '--nome', $Servico)
 Confere ($r.Codigo -eq 0) "desinstalação $($r.Tudo)"
+$membros = @(Get-LocalGroupMember -SID 'S-1-5-32-551' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name; $_.SID.Value })
+Confere (-not ($membros -match [regex]::Escape($Servico))) "desinstalar tira a conta do grupo Operadores de Backup ($membros)"
 Confere (-not (Get-Service $Servico -ErrorAction SilentlyContinue)) 'serviço removido'
 Confere (-not (Test-Path (Join-Path $env:ProgramFiles "$Servico\pandabackup-bandeja.exe"))) 'bandeja removida'
 $run = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue)."PandaBackup-bandeja-$Servico"

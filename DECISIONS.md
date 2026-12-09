@@ -1667,3 +1667,115 @@ rodada perdida roda depois de reiniciar o serviço; resumo sem caminhos;
 bandeja instalada, no login, aberta para o dono, uma por sessão;
 `repo init` pelo serviço recusado sem elevação e funcionando com ela;
 desinstalação remove bandeja e registro.
+
+## ADR-027 --- Cópia de sombra e pasta de rede pelo serviço (Fase Agente B2, aceito)
+
+**Contexto.** Pelo serviço (ADR-025/026), arquivos em uso (PST do
+Outlook, bancos de dados) ficavam de fora: o filho do serviço forçava
+`--vss nunca`. Cópias em pasta de rede eram recusadas (R98): o token do
+dono que o serviço personifica é local e não autentica na rede. O R53
+(cópias de sombra apagando pontos de restauração) estava em aberto.
+
+**Spike** (`spikes/agent-b2/`, plano aprovado em 2026-12-08). Serviço de
+teste na conta virtual com a mesma configuração do produto (lista fechada
+de privilégios, direito de backup). Três rodadas na CI e uma local
+(Windows 10 Pro, com UAC aceito pelo usuário), todas limpando o que criaram:
+
+| Conta do serviço | VSS |
+|---|---|
+| só o direito de backup | recusado (acesso negado) |
+| + chave `VssAccessControl` | **recusado**: a chave não basta para pedir cópias |
+| + grupo Operadores de Backup | **funciona** (arquivo travado lido certo; 5/5 ciclos) |
+
+Com o grupo, o token do serviço continuou só com `SeBackupPrivilege`,
+`SeChangeNotifyPrivilege` e `SeImpersonatePrivilege` (a lista fechada do
+serviço tira o resto; **sem** `SeRestorePrivilege`).
+
+R53, na CI (só lá: mexe em cópias persistentes): 30 cópias temporárias com
+3 persistentes mais antigas: as 3 sobreviveram, nenhum evento `volsnap`
+(duas rodadas). Com limite de 1 GB para diferenças e 1,8 GB regravados
+durante a cópia, o Windows apagou as persistentes (evento 33) e a nossa
+(36); **sem** cópia nossa, a mesma escrita também apagou as persistentes.
+A causa é a falta de espaço para diferenças, não a cópia temporária.
+
+Rede: acesso direto da conta do serviço → acesso negado; personificando
+um logon `NEW_CREDENTIALS` → acesso negado (inconclusivo: o teste usa
+`\localhost`); `WNetAddConnection2W` com usuário e senha → funciona,
+para todas as threads do processo.
+
+**Escolha.**
+1. **VSS pelo serviço, desligado por padrão.** `agente vss
+   ligar|desligar|estado` (terminal de administrador): ligar põe a conta
+   virtual no grupo Operadores de Backup (o mínimo que o VSS aceitou) e
+   reinicia o serviço (o grupo só entra no token num novo logon);
+   desligar tira e reinicia; desinstalar tira antes de remover o serviço.
+   No filho do serviço, `--vss` vale como no terminal (`auto` por
+   padrão); a cópia é pedida sem conferir elevação e o VSS decide: sem a
+   permissão, `auto` segue sem cópia e diz por quê (`vss.not_allowed`, no
+   relatório e na auditoria) e `sempre` recusa sem gravar nada.
+2. **R53: espaço conferido antes de cada cópia** (pelo serviço e no
+   terminal). Antes de criar, o motor lê a associação de diferenças do
+   volume (`IVssDifferentialSoftwareSnapshotMgmt`): sobra = o menor entre
+   o que falta no limite configurado e o livre no disco das diferenças
+   (sem associação ou sem permissão para consultar: o livre no próprio
+   disco). Abaixo de **1 GiB** a cópia não é criada (`vss.low_space`):
+   `auto` segue sem ela; `sempre` recusa. A cópia continua temporária
+   (`VSS_CTX_BACKUP`) e só existe durante a leitura; se o Windows a apagar
+   no meio, a leitura não vale (`vss.lost`, já existente).
+3. **Pasta de rede pelo serviço (R98).** `destino adicionar <repo>
+   --pasta \servidor\pasta\... --usuario-rede SERVIDOR\usuario`, só
+   pelo serviço e só com administrador (UAC). A senha é pedida (nunca por
+   argumento), conferida na hora (`WNetAddConnection2W`, sem letra de
+   unidade, temporária) e guardada como o segredo de SFTP: DPAPI da conta
+   do serviço, entropia ligada ao id do destino, na pasta do serviço.
+   Senha errada não cadastra nada (`destination.network_login`; a senha
+   não aparece em mensagens). `destino senha` troca a senha (mantém o
+   usuário). Letra de unidade mapeada é recusada pelo serviço (é do
+   usuário). Sem `--usuario-rede`, pasta de rede pelo serviço continua
+   recusada (`agent.network_folder`). Repositório principal em rede
+   continua recusado.
+4. **Com qual identidade.** Numa pasta compartilhada que o processo do
+   serviço conectou com o usuário cadastrado, envio, conferência e
+   download agem **como o serviço** (com essa conexão), não como o dono:
+   a identidade do dono não chega à rede, e quem autorizou foi o
+   administrador. Por isso essas cópias **não** dependem do dono logado
+   (o R103 não vale para elas). As outras cópias em pasta continuam como
+   o dono. A conexão é desfeita no fim de cada comando.
+
+**Desvios do plano.** A chave `VssAccessControl`, primeira opção do
+plano, foi medida e não basta; o caminho é o grupo Operadores de Backup
+(previsto como alternativa medida no próprio plano). Não houve auxiliar
+privilegiado. A parte do R53 que mexe em cópias persistentes rodou só na
+CI; na máquina do usuário só rodaram cópias temporárias, com o espaço
+conferido. O teste de aceitação completo não rodou nesta máquina: ele
+adota os repositórios do catálogo do usuário, e este computador tem um
+catálogo real; roda na CI (bloqueada por cobrança da GitHub no momento
+desta fase; ver ROADMAP).
+
+**Consequências.** Arquivos em uso entram no backup pelo serviço quando
+um administrador liga. A conta do serviço no grupo Operadores de Backup
+amplia o que ela pode pedir ao Windows (R105). Uma credencial de rede
+fica guardada no computador, protegida pela conta do serviço (R106).
+O R53 deixa de ser um risco aberto da cópia temporária e passa a ser o
+limite conhecido: escrita pesada no disco durante o backup com pouco
+espaço para diferenças.
+
+**Testes.** Unidade: códigos e textos de `vss.not_allowed` e
+`vss.low_space`; sobra para diferenças lida e nunca maior que o livre no
+disco; caminho UNC → pasta compartilhada (`\?\UNC\` também; letra de
+unidade e caminho local não); servidor inexistente falha com código e
+texto; conexão que falhou não muda a identidade. Integração:
+`--usuario-rede` recusado fora do serviço sem cadastrar nada nem mostrar
+a senha; `agente vss` em serviço inexistente. Local (administrador, UAC):
+spike com o código do produto (VSS recusado sem o grupo, funcionando com
+ele; conexão de rede grava, lê e apaga) e `agente vss` num serviço de
+teste sem adoção (16 conferências: ligar, idempotente, privilégios sem
+restaurar, desligar, desinstalar com VSS ligado tira do grupo, nada no
+login). Aceitação na CI (`scripts/agente-teste/aceitacao.ps1`): VSS
+desligado por padrão (`sempre` recusa, `auto` segue e diz por quê);
+usuário sem elevação não liga; ligado, arquivo aberto sem
+compartilhamento é lido e restaurado, o que o usuário não lê continua de
+fora; desligar tira do grupo; pasta de rede sem usuário recusada, sem
+elevação recusada, senha errada recusada sem mostrar a senha; cadastrada,
+envio e conferência pelo usuário sem elevação; senha não fica em texto
+puro nem no log; desinstalar com VSS ligado tira do grupo.

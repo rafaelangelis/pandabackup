@@ -183,6 +183,7 @@ pub(crate) fn destination_secret_path(destination_id: &str) -> PathBuf {
 /// guardado: o motor explica o que falta).
 pub(crate) fn destination_access(d: &DestinationRecord) -> Result<DestAccess, Err> {
     if !is_remote(&d.kind) {
+        connect_network_folder(d)?;
         return Ok(DestAccess::default());
     }
     let path = destination_secret_path(&d.id);
@@ -201,6 +202,88 @@ pub(crate) fn destination_access(d: &DestinationRecord) -> Result<DestAccess, Er
         secret: Some(secret),
         as_of: None,
     })
+}
+
+/// Conexões de pasta de rede abertas por este processo (serviço), desfeitas
+/// em [`release_network`] no fim do comando.
+static NET: std::sync::Mutex<Vec<panda_fs_windows::netuse::NetConnection>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Segredo de pasta de rede: usuário, quebra de linha, senha (usuário
+/// nunca tem quebra de linha).
+pub(crate) fn network_secret(user: &str, password: &str) -> Zeroizing<String> {
+    Zeroizing::new(format!("{user}\n{password}"))
+}
+
+/// Destino em pasta de rede com usuário guardado (pelo serviço).
+pub(crate) fn has_network_credential(d: &DestinationRecord) -> bool {
+    !is_remote(&d.kind)
+        && panda_fs_windows::netuse::share_root(Path::new(&d.location)).is_some()
+        && destination_secret_path(&d.id).exists()
+}
+
+/// Pelo serviço, conecta a pasta compartilhada de um destino de pasta de
+/// rede com o usuário guardado (Agente B2, R98). Fora do serviço, ou sem
+/// usuário guardado, não faz nada (vale a conexão de quem roda).
+pub(crate) fn connect_network_folder(d: &DestinationRecord) -> Result<(), Err> {
+    if crate::agent_mode::ctx().is_none() {
+        return Ok(());
+    }
+    let Some(share) = panda_fs_windows::netuse::share_root(Path::new(&d.location)) else {
+        return Ok(());
+    };
+    let path = destination_secret_path(&d.id);
+    // Já conectada neste processo (várias tarefas seguidas no mesmo filho).
+    if !path.exists() || panda_fs_windows::netuse::served_by_connection(Path::new(&d.location)) {
+        return Ok(());
+    }
+    let secret = panda_keystore::load_destination_secret(&path, &d.id).map_err(|e| {
+        (
+            "destination.secret_unreadable",
+            format!(
+                "o usuário guardado da pasta de rede não pôde ser lido pelo serviço ({e}); guarde de novo com `destino senha` (administrador)"
+            ),
+        )
+    })?;
+    let Some((user, password)) = secret.split_once('\n') else {
+        return Err((
+            "destination.secret_unreadable",
+            "credencial da pasta de rede em formato inesperado; guarde de novo com `destino senha` (administrador)".into(),
+        ));
+    };
+    let c = connect_share(&share, user, password)?;
+    NET.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(c);
+    Ok(())
+}
+
+/// Conecta `share` com usuário e senha (mensagem sem a senha).
+pub(crate) fn connect_share(
+    share: &str,
+    user: &str,
+    password: &str,
+) -> Result<panda_fs_windows::netuse::NetConnection, Err> {
+    panda_fs_windows::netuse::connect(share, user, password).map_err(|e| {
+        let code = match e {
+            panda_fs_windows::FsError::Win32 { code, .. } => code,
+            _ => 0,
+        };
+        (
+            "destination.network_login",
+            format!(
+                "{share}: {} (usuário {user}, código {code})",
+                panda_fs_windows::netuse::explain(code)
+            ),
+        )
+    })
+}
+
+/// Desfaz as conexões de pasta de rede deste processo.
+pub(crate) fn release_network() {
+    NET.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 /// Guarda (DPAPI, só este usuário neste computador) a credencial do destino.

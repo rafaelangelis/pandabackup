@@ -1,0 +1,27 @@
+[package]
+name = "agent-b2-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Fase Agente B2: mede, num serviço de verdade em conta virtual (CI do
+# GitHub, administrador), (1) se a conta virtual cria cópia de sombra
+# (VSS) com o código do produto, sem nada, com VssAccessControl e com o
+# grupo Operadores de Backup; (2) pasta de rede pelo serviço: direto,
+# LogonUser(NEW_CREDENTIALS) + personificação, WNetAddConnection2;
+# (3) R53: cópias temporárias repetidas com cópias persistentes mais
+# antigas no volume, e escrita pesada com pouco espaço de diferenças.
+# Descartável (spikes/README.md).
+
+[workspace]
+
+[dependencies]
+panda-fs-windows = { path = "../../crates/panda-fs-windows" }
+windows-service = "=0.8.1"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_NetworkManagement_WNet",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }

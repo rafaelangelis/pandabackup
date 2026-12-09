@@ -34,6 +34,13 @@ pub enum DestCmd {
             conflicts_with_all = ["sftp", "s3"]
         )]
         pasta: Option<PathBuf>,
+        /// Só pelo serviço, para pasta de rede (\\servidor\pasta\...):
+        /// usuário com permissão na pasta compartilhada (SERVIDOR\usuario
+        /// ou usuario@dominio). A senha é pedida, conferida na hora e
+        /// guardada protegida pela conta do serviço. Terminal de
+        /// administrador.
+        #[arg(long, value_name = "USUARIO", requires = "pasta")]
+        usuario_rede: Option<String>,
         /// Pasta num servidor SFTP: usuario@servidor[:porta]/caminho (vazia
         /// ou inexistente). Só repositório cifrado. Sem --chave, pede a
         /// senha do servidor, que fica guardada (protegida pelo Windows)
@@ -217,6 +224,7 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &DestCmd) -> CmdResult {
         DestCmd::Adicionar {
             repo,
             pasta,
+            usuario_rede,
             sftp,
             chave,
             impressao,
@@ -226,7 +234,7 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &DestCmd) -> CmdResult {
             enderecamento,
             imutavel_dias,
         } => match (pasta, sftp, s3) {
-            (Some(pasta), _, _) => add(json, &cat, repo, pasta),
+            (Some(pasta), _, _) => add(json, &cat, repo, pasta, usuario_rede.as_deref()),
             (None, None, Some(s3)) => add_s3(
                 json,
                 &cat,
@@ -532,6 +540,32 @@ fn new_secret(json: bool, cat: &Catalog, s: &str) -> CmdResult {
         ))?;
         return save_checked_secret(json, cat, &d, &secret);
     }
+    if d.kind == destination::KIND_FOLDER
+        && crate::agent_mode::ctx().is_some()
+        && panda_fs_windows::netuse::share_root(Path::new(&d.location)).is_some()
+    {
+        // Pasta de rede pelo serviço: o usuário guardado, ou um novo.
+        let path = secrets::destination_secret_path(&d.id);
+        let old_user = panda_keystore::load_destination_secret(&path, &d.id)
+            .ok()
+            .and_then(|s| s.split_once('\n').map(|(u, _)| u.to_owned()));
+        let user = match old_user {
+            Some(u) => u,
+            None => secrets::read_secret("Usuário da pasta de rede (SERVIDOR\\usuario): ")?
+                .trim()
+                .to_owned(),
+        };
+        let (_conn, secret) = network_login(Path::new(&d.location), &user)?;
+        secrets::remember_destination_secret(&d.id, &secret)?;
+        if json {
+            print_json(&serde_json::json!({ "destinationId": d.id, "saved": true }));
+        } else {
+            println!(
+                "Conferido na pasta de rede e guardado protegido pela conta do serviço (usuário {user})."
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if d.kind != KIND_SFTP {
         return Err(not_sftp());
     }
@@ -721,8 +755,60 @@ fn medium_label(m: &str) -> &'static str {
     Medium::from_name(m).map_or("?", Medium::label)
 }
 
-fn add(json: bool, cat: &Catalog, repo: &Path, pasta: &Path) -> CmdResult {
+/// Pelo serviço, pasta de rede: pede a senha de `user`, conecta (prova que
+/// entra) e devolve a conexão e o segredo a guardar.
+fn network_login(
+    pasta: &Path,
+    user: &str,
+) -> Result<
+    (
+        panda_fs_windows::netuse::NetConnection,
+        zeroize::Zeroizing<String>,
+    ),
+    (&'static str, String),
+> {
+    if crate::agent_mode::ctx().is_none() {
+        return Err((
+            "cli.args",
+            "--usuario-rede só vale pelo serviço; no seu usuário o Windows já usa a sua conexão com a pasta de rede".into(),
+        ));
+    }
+    let share = panda_fs_windows::netuse::share_root(pasta).ok_or_else(|| {
+        (
+            "agent.network_folder",
+            "use o caminho \\\\servidor\\pasta (letras de unidade mapeadas não existem no serviço)"
+                .to_owned(),
+        )
+    })?;
+    if user.is_empty() || user.contains(['\n', '\r']) {
+        return Err(("cli.args", "--usuario-rede inválido".into()));
+    }
+    let pw = secrets::read_secret(&format!("Senha de {user} na pasta {share}: "))?;
+    let conn = secrets::connect_share(&share, user, &pw)?;
+    Ok((conn, secrets::network_secret(user, &pw)))
+}
+
+fn add(
+    json: bool,
+    cat: &Catalog,
+    repo: &Path,
+    pasta: &Path,
+    network_user: Option<&str>,
+) -> CmdResult {
+    let login = network_user.map(|u| network_login(pasta, u)).transpose()?;
     let d = destination::add_destination(cat, repo, pasta).map_err(eng_err)?;
+    if let Some((_conn, secret)) = &login {
+        secrets::remember_destination_secret(&d.id, secret).map_err(|(c, m)| {
+            (
+                c,
+                format!(
+                    "{m}. O destino {} foi cadastrado, mas sem o usuário da pasta de rede: guarde com `destino senha {}`",
+                    short(&d.id),
+                    short(&d.id)
+                ),
+            )
+        })?;
+    }
     if json {
         print_json(&d);
         return Ok(ExitCode::SUCCESS);

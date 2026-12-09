@@ -12,6 +12,9 @@
 //! 6. copia o ícone da bandeja (se veio junto) e o registra para abrir no
 //!    login de todos os usuários (Agente B).
 //!
+//! Cópia de sombra pelo serviço (Agente B2) é ligada à parte, pelo
+//! administrador ([`set_vss`]); desinstalar a desliga.
+//!
 //! Desinstalar para o serviço, tira o direito, remove o registro, a bandeja
 //! do login e os executáveis copiados. **Nunca** apaga dados (catálogo, chaves,
 //! repositórios): diz onde eles ficaram.
@@ -247,6 +250,10 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, InstallError> {
     if let Ok(sid) = svc::lookup_account(&svc::virtual_account(name)) {
         svc::revoke_all_rights(&sid)
             .map_err(|e| failed("tirar o direito de backup")(e.to_string()))?;
+        // Cópia de sombra (Agente B2): a conta sai do grupo antes de deixar
+        // de existir (depois o nome não resolve mais).
+        svc::set_backup_operator(&sid, false)
+            .map_err(|e| failed("tirar do grupo Operadores de Backup")(e.to_string()))?;
     }
     service
         .delete()
@@ -277,6 +284,62 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, InstallError> {
         data: service_base(name).map_err(|e| failed("pasta de dados")(e.to_string()))?,
         warnings,
     })
+}
+
+/// Cópia de sombra (VSS) pelo serviço: a conta virtual entra no grupo
+/// Operadores de Backup (spike B2: é o que o VSS aceita para a conta do
+/// serviço; com a lista fechada de privilégios, o grupo não traz o
+/// direito de restaurar). Reinicia o serviço para valer (o grupo entra no
+/// token só num novo logon). Devolve se mudou algo.
+pub fn set_vss(name: &str, on: bool) -> Result<bool, InstallError> {
+    if !valid_name(name) {
+        return Err(InstallError::BadName);
+    }
+    if !panda_fs_windows::token::current_is_admin() {
+        return Err(InstallError::NeedsAdmin);
+    }
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| failed("abrir o Gerenciador de Serviços")(e.to_string()))?;
+    let service = mgr
+        .open_service(
+            name,
+            ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::QUERY_STATUS,
+        )
+        .map_err(|_| InstallError::NotInstalled(name.into()))?;
+    let sid = svc::lookup_account(&svc::virtual_account(name))
+        .map_err(|e| failed("conta do serviço")(e.to_string()))?;
+    let changed = svc::set_backup_operator(&sid, on).map_err(|e| {
+        failed(if on {
+            "pôr no grupo Operadores de Backup"
+        } else {
+            "tirar do grupo Operadores de Backup"
+        })(e.to_string())
+    })?;
+    if changed
+        && service
+            .query_status()
+            .is_ok_and(|s| s.current_state != ServiceState::Stopped)
+    {
+        // Parada ordenada, como num desligamento do Windows: monitor e
+        // tarefas recebem o pedido de parar (até 60 s cada); o que ficou
+        // pela metade retoma na próxima rodada.
+        let _ = service.stop();
+        wait_state(&service, ServiceState::Stopped, Duration::from_secs(300))
+            .map_err(failed("parar o serviço"))?;
+        service
+            .start::<OsString>(&[])
+            .map_err(|e| failed("iniciar o serviço")(e.to_string()))?;
+        wait_state(&service, ServiceState::Running, Duration::from_secs(60))
+            .map_err(failed("iniciar o serviço"))?;
+    }
+    Ok(changed)
+}
+
+/// A cópia de sombra está ligada para o serviço? (Exige poder ler o grupo.)
+pub fn vss_enabled(name: &str) -> Result<bool, InstallError> {
+    let sid = svc::lookup_account(&svc::virtual_account(name))
+        .map_err(|_| InstallError::NotInstalled(name.into()))?;
+    svc::is_backup_operator(&sid).map_err(|e| failed("consultar o grupo")(e.to_string()))
 }
 
 /// Estado do serviço para `agente status`.

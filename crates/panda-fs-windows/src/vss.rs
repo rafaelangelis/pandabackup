@@ -40,7 +40,6 @@ use windows_sys::Win32::System::Com::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::{BOOL, BSTR, GUID, HRESULT};
 
-#[cfg(test)]
 const E_ACCESSDENIED: HRESULT = 0x8007_0005_u32 as i32;
 const VSS_S_ASYNC_PENDING: HRESULT = 0x0004_2309;
 const VSS_S_ASYNC_FINISHED: HRESULT = 0x0004_230A;
@@ -81,6 +80,12 @@ pub enum VssError {
     /// A cópia sumiu antes do fim da leitura (o Windows apaga cópias de
     /// sombra quando falta espaço para as diferenças). A leitura não vale.
     Lost,
+    /// No serviço (sem elevação): o VSS recusou a conta. Falta ligar a
+    /// cópia de sombra no serviço (administrador).
+    NotAllowed,
+    /// Pouco espaço para as diferenças (R53): criar a cópia poderia levar
+    /// o Windows a apagar cópias mais antigas (pontos de restauração).
+    LowSpace { free_mib: u64 },
 }
 
 impl VssError {
@@ -93,6 +98,8 @@ impl VssError {
             Self::NoSpace => "vss.no_space",
             Self::Failed { .. } => "vss.failed",
             Self::Lost => "vss.lost",
+            Self::NotAllowed => "vss.not_allowed",
+            Self::LowSpace { .. } => "vss.low_space",
         }
     }
 }
@@ -111,6 +118,14 @@ impl std::fmt::Display for VssError {
             ),
             Self::NoSpace => f.write_str(
                 "sem espaço para a cópia de sombra (VSS) ou limite de cópias do Windows atingido",
+            ),
+            Self::NotAllowed => f.write_str(
+                "a conta do serviço não tem permissão para cópia de sombra (VSS); um administrador pode ligar com: pandabackup agente vss ligar",
+            ),
+            Self::LowSpace { free_mib } => write!(
+                f,
+                "pouco espaço para cópias de sombra (VSS) neste disco ({free_mib} MiB livres; mínimo {} MiB): a cópia não foi criada para não forçar o Windows a apagar pontos de restauração",
+                MIN_DIFF_FREE / (1024 * 1024)
             ),
             Self::Lost => f.write_str(
                 "a cópia de sombra (VSS) foi apagada pelo Windows durante a leitura (provavelmente falta de espaço para cópias de sombra)",
@@ -457,6 +472,217 @@ fn volume_of(real: &Path) -> Result<(PathBuf, Vec<u16>), VssError> {
     Ok((PathBuf::from(mount), name))
 }
 
+// ---- Espaço de diferenças (R53; vsmgmt.h) ----
+
+/// Mínimo livre para as diferenças antes de criar uma cópia: o que for
+/// regravado no disco durante o backup ocupa esse espaço.
+pub const MIN_DIFF_FREE: u64 = 1024 * 1024 * 1024;
+
+const CLSID_VSS_COORDINATOR: GUID = GUID::from_u128(0xE579AB5F_1CC4_44B4_BED9_DE0991FF0623);
+const IID_IVSS_SNAPSHOT_MGMT: GUID = GUID::from_u128(0xFA7DF749_66E7_4986_A27F_E2F04AE53772);
+const IID_IVSS_DIFF_SW_MGMT: GUID = GUID::from_u128(0x214A0F28_B737_4026_B847_4F9E37D79529);
+/// Provedor de software da Microsoft (o único que usa espaço de diferenças).
+const VSS_SWPRV_PROVIDER: GUID = GUID::from_u128(0xB5946137_7B9F_4925_AF80_51ABD60B20D5);
+const VSS_MGMT_OBJECT_DIFF_AREA: i32 = 3;
+
+#[repr(C)]
+struct SnapshotMgmtVtbl {
+    _query_interface: usize,
+    _add_ref: usize,
+    release: unsafe extern "system" fn(This) -> u32,
+    get_provider_mgmt_interface:
+        unsafe extern "system" fn(This, GUID, *const GUID, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct DiffMgmtVtbl {
+    _query_interface: usize,
+    _add_ref: usize,
+    release: unsafe extern "system" fn(This) -> u32,
+    _add_diff_area: usize,
+    _change_diff_area_maximum_size: usize,
+    _query_volumes_supported_for_diff_areas: usize,
+    query_diff_areas_for_volume:
+        unsafe extern "system" fn(This, *const u16, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct EnumMgmtVtbl {
+    _query_interface: usize,
+    _add_ref: usize,
+    release: unsafe extern "system" fn(This) -> u32,
+    next: unsafe extern "system" fn(This, u32, *mut MgmtObjectProp, *mut u32) -> HRESULT,
+}
+
+/// `VSS_DIFF_AREA_PROP`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DiffAreaProp {
+    volume_name: *mut u16,
+    diff_area_volume_name: *mut u16,
+    maximum_diff_space: i64,
+    allocated_diff_space: i64,
+    used_diff_space: i64,
+}
+
+/// `VSS_MGMT_OBJECT_PROP`: tipo + união (a maior variante é a área de
+/// diferenças; sobra de propósito para versões futuras do cabeçalho).
+#[repr(C)]
+struct MgmtObjectProp {
+    kind: i32,
+    obj: DiffAreaProp,
+    _reserve: [u64; 4],
+}
+
+/// Interface COM liberada no `Drop`.
+struct ComPtr(*mut c_void);
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: toda interface começa com IUnknown; referência
+            // própria, liberada uma vez.
+            unsafe {
+                let vtbl = *(self.0 as *const *const [usize; 3]);
+                let release: unsafe extern "system" fn(This) -> u32 =
+                    std::mem::transmute((*vtbl)[2]);
+                release(self.0);
+            }
+        }
+    }
+}
+
+/// Espaço livre do disco (bytes) para quem chama; 0 se não deu para ler.
+fn disk_free(root: &[u16]) -> u64 {
+    let mut free = 0u64;
+    // SAFETY: raiz terminada em NUL; saídas opcionais nulas.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            root.as_ptr(),
+            &mut free,
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if ok == 0 { 0 } else { free }
+}
+
+/// Espaço que uma cópia nova do volume (`\\?\Volume{...}\`, com NUL)
+/// ainda pode usar para diferenças sem o Windows apagar cópias antigas:
+/// o menor entre o que falta no limite configurado (`vssadmin list
+/// shadowstorage`) e o livre no disco das diferenças. Sem associação
+/// configurada (ou sem permissão para consultar), vale o livre no disco
+/// do próprio volume.
+pub(crate) fn diff_room(volume: &[u16]) -> u64 {
+    match diff_area_of(volume) {
+        Some(a) => {
+            let free = disk_free(&a.1);
+            match a.0 {
+                Some(limit_room) => free.min(limit_room),
+                None => free,
+            }
+        }
+        None => disk_free(volume),
+    }
+}
+
+/// Quanto uma cópia de sombra nova do disco de `folder` poderia usar para
+/// diferenças (bytes), pela mesma conta feita antes de criar uma cópia.
+pub fn room_for_shadow(folder: &Path) -> Result<u64, VssError> {
+    let real = std::fs::canonicalize(folder).map_err(|e| VssError::Failed {
+        step: "localizar a pasta",
+        code: e.raw_os_error().unwrap_or(0),
+    })?;
+    let (_, volume) = volume_of(&real)?;
+    let _com = Apartment::enter()?;
+    Ok(diff_room(&volume))
+}
+
+/// (sobra no limite, se houver limite; volume das diferenças com NUL).
+fn diff_area_of(volume: &[u16]) -> Option<(Option<u64>, Vec<u16>)> {
+    use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+    let mut raw: *mut c_void = null_mut();
+    // SAFETY: GUIDs constantes; `raw` recebe uma referência nova.
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_VSS_COORDINATOR,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_IVSS_SNAPSHOT_MGMT,
+            &mut raw,
+        )
+    };
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    let mgmt = ComPtr(raw);
+    let mut raw: *mut c_void = null_mut();
+    // SAFETY: interface válida (vtable de IVssSnapshotMgmt).
+    let hr = unsafe {
+        let vtbl = &**(mgmt.0 as *const *const SnapshotMgmtVtbl);
+        (vtbl.get_provider_mgmt_interface)(
+            mgmt.0,
+            VSS_SWPRV_PROVIDER,
+            &IID_IVSS_DIFF_SW_MGMT,
+            &mut raw,
+        )
+    };
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    let diff = ComPtr(raw);
+    let mut raw: *mut c_void = null_mut();
+    // SAFETY: interface válida; nome do volume terminado em NUL.
+    let hr = unsafe {
+        let vtbl = &**(diff.0 as *const *const DiffMgmtVtbl);
+        (vtbl.query_diff_areas_for_volume)(diff.0, volume.as_ptr(), &mut raw)
+    };
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    let en = ComPtr(raw);
+    let mut found = None;
+    loop {
+        // SAFETY: zeros são um valor válido para a estrutura (ponteiros nulos).
+        let mut prop: MgmtObjectProp = unsafe { std::mem::zeroed() };
+        let mut got = 0u32;
+        // SAFETY: interface válida; um elemento no buffer informado.
+        let hr = unsafe {
+            let vtbl = &**(en.0 as *const *const EnumMgmtVtbl);
+            (vtbl.next)(en.0, 1, &mut prop, &mut got)
+        };
+        if hr < 0 || got == 0 {
+            break;
+        }
+        let a = prop.obj;
+        if prop.kind == VSS_MGMT_OBJECT_DIFF_AREA
+            && found.is_none()
+            && !a.diff_area_volume_name.is_null()
+        {
+            // SAFETY: string do VSS terminada em NUL.
+            let name = wide_nul(&unsafe { os_from_ptr(a.diff_area_volume_name) });
+            let limit = u64::try_from(a.maximum_diff_space)
+                .ok()
+                .map(|max| max.saturating_sub(u64::try_from(a.used_diff_space).unwrap_or(0)));
+            found = Some((limit, name));
+        }
+        // SAFETY: strings alocadas pelo VSS para quem chama.
+        unsafe {
+            CoTaskMemFree(a.volume_name.cast());
+            CoTaskMemFree(a.diff_area_volume_name.cast());
+        }
+    }
+    found
+}
+
+static IN_SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Este processo é do serviço (conta virtual): a permissão de usar o VSS
+/// vem do administrador (`agente vss ligar`), não da elevação.
+pub fn use_service_account() {
+    IN_SERVICE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Cópia de sombra de um volume, viva enquanto este valor existir.
 pub struct ShadowCopy {
     // Ordem dos campos = ordem de liberação: o objeto VSS antes do COM.
@@ -480,17 +706,47 @@ impl std::fmt::Debug for ShadowCopy {
 }
 
 impl ShadowCopy {
-    /// Cria a cópia de sombra do volume onde fica `folder`.
+    /// Cria a cópia de sombra do volume onde fica `folder`. No processo
+    /// do serviço (ver [`use_service_account`]), igual a
+    /// [`ShadowCopy::create_in_service`].
     pub fn create(folder: &Path) -> Result<Self, VssError> {
+        if IN_SERVICE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Self::create_in_service(folder);
+        }
         if !is_elevated() {
             return Err(VssError::NotElevated);
         }
+        Self::create_unchecked(folder)
+    }
+
+    /// Para o serviço (conta virtual, sem elevação): não confere elevação
+    /// antes; quem decide é o VSS (grupo Operadores de Backup ou a chave
+    /// `VssAccessControl`). Acesso negado vira [`VssError::NotAllowed`].
+    pub fn create_in_service(folder: &Path) -> Result<Self, VssError> {
+        Self::create_unchecked(folder).map_err(|e| match e {
+            VssError::Failed {
+                code: E_ACCESSDENIED,
+                ..
+            } => VssError::NotAllowed,
+            other => other,
+        })
+    }
+
+    fn create_unchecked(folder: &Path) -> Result<Self, VssError> {
         let real = std::fs::canonicalize(folder).map_err(|e| VssError::Failed {
             step: "localizar a pasta",
             code: e.raw_os_error().unwrap_or(0),
         })?;
         let (mount, volume) = volume_of(&real)?;
         let apartment = Apartment::enter()?;
+        // R53: com pouco espaço de diferenças, o Windows apaga as cópias
+        // mais antigas para caber a nova. Nesse caso não cria.
+        let free = diff_room(&volume);
+        if free < MIN_DIFF_FREE {
+            return Err(VssError::LowSpace {
+                free_mib: free / (1024 * 1024),
+            });
+        }
         let mut raw: *mut c_void = null_mut();
         // SAFETY: `raw` recebe uma referência nova (ou fica nulo).
         check("CreateVssBackupComponents", unsafe {

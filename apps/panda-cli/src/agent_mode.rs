@@ -124,6 +124,11 @@ pub(crate) fn policy(ctx: &ChildContext, cmd: &Command) -> Result<Policy, Err> {
             }
         },
         Command::Destino(d) => match d {
+            // Guarda um usuário da rede no serviço (Agente B2, R98).
+            DestCmd::Adicionar {
+                usuario_rede: Some(_),
+                ..
+            } => ADMIN,
             DestCmd::Adicionar { .. }
             | DestCmd::Listar { .. }
             | DestCmd::Enviar { .. }
@@ -181,15 +186,26 @@ fn check_arguments(cmd: &Command) -> Result<(), Err> {
                 ));
             }
         }
-        // Token de personificação local não chega à rede.
-        Command::Destino(DestCmd::Adicionar { pasta: Some(p), .. })
-            if panda_fs_windows::medium::is_network(p) =>
-        {
-            return Err((
-                "agent.network_folder",
-                "cópia em pasta de rede não funciona pelo serviço nesta versão; use --local ou SFTP/S3"
-                    .into(),
-            ));
+        // Token de personificação local não chega à rede: o serviço entra
+        // com um usuário da pasta compartilhada, cadastrado pelo
+        // administrador (Agente B2, R98).
+        Command::Destino(DestCmd::Adicionar {
+            pasta: Some(p),
+            usuario_rede,
+            ..
+        }) if panda_fs_windows::medium::is_network(p) => {
+            if panda_fs_windows::netuse::share_root(p).is_none() {
+                return Err((
+                    "agent.network_folder",
+                    "pelo serviço, use o caminho \\\\servidor\\pasta (letras de unidade mapeadas são do seu usuário e não existem no serviço)".into(),
+                ));
+            }
+            if usuario_rede.is_none() {
+                return Err((
+                    "agent.network_folder",
+                    "pasta de rede pelo serviço: informe --usuario-rede (um usuário com permissão na pasta compartilhada), num terminal de administrador".into(),
+                ));
+            }
         }
         _ => {}
     }

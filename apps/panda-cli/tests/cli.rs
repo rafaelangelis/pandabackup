@@ -941,3 +941,51 @@ fn format_2_measures_reuse_simulated_gc_and_missing_key() {
     let o = cli(base.path(), &["repo", "verify", repo_s]);
     assert!(o.status.success(), "{}", stdout(&o));
 }
+
+/// Agente B2: `agente vss` num serviço que não existe diz isso (estado) e
+/// ligar/desligar exige administrador ou serviço instalado.
+#[test]
+fn agente_vss_on_a_missing_service() {
+    let base = tempfile::tempdir().unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_pandabackup-cli"))
+        .arg("--data-dir")
+        .arg(base.path())
+        .args([
+            "--json",
+            "agente",
+            "vss",
+            "estado",
+            "--nome",
+            "PandaNaoExisteB2",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let e: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
+    assert_eq!(e["error"], "agent.not_installed");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_pandabackup-cli"))
+        .arg("--data-dir")
+        .arg(base.path())
+        .args([
+            "--json",
+            "agente",
+            "vss",
+            "ligar",
+            "--nome",
+            "PandaNaoExisteB2",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let e: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
+    let code = e["error"].as_str().unwrap();
+    assert!(
+        code == "agent.needs_admin" || code == "agent.not_installed",
+        "{code}"
+    );
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_pandabackup-cli"))
+        .args(["agente", "vss", "outra-coisa"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+}
