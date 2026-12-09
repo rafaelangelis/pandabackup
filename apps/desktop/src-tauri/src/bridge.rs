@@ -138,6 +138,121 @@ pub enum CliRequest {
         to: String,
         password: Option<String>,
     },
+    // --- Fase 12c1: configurações e ações de administrador ---
+    /// Agendas do repositório e como foi a última execução.
+    ScheduleShow {
+        repo: String,
+    },
+    /// Liga uma tarefa com um intervalo (ex.: `6h`, `7d`, `30m`).
+    ScheduleSet {
+        repo: String,
+        task: TaskArg,
+        every: String,
+    },
+    ScheduleOff {
+        repo: String,
+        task: TaskArg,
+    },
+    ScheduleRunNow {
+        repo: String,
+        task: TaskArg,
+        password: Option<String>,
+    },
+    RetentionShow {
+        repo: String,
+    },
+    RetentionSet {
+        repo: String,
+        rules: RetentionRules,
+    },
+    RetentionPreview {
+        repo: String,
+        password: Option<String>,
+    },
+    RetentionApply {
+        repo: String,
+        password: Option<String>,
+    },
+    /// Tira a marca de remoção de um backup (ele fica).
+    SnapshotUnmark {
+        repo: String,
+        snapshot: String,
+        password: Option<String>,
+    },
+    /// O que a coleta apagaria agora (nada é apagado).
+    GcPreview {
+        repo: String,
+        password: Option<String>,
+    },
+    /// Coleta: só o que já passou do período de segurança.
+    GcRun {
+        repo: String,
+        password: Option<String>,
+    },
+    PasswordChange {
+        repo: String,
+        current: String,
+        new: String,
+    },
+    /// Esqueceu a senha: chave de recuperação e senha nova.
+    PasswordReset {
+        repo: String,
+        recovery_key: String,
+        new: String,
+    },
+    PasswordRemember {
+        repo: String,
+        password: Option<String>,
+    },
+    PasswordForget {
+        repo: String,
+    },
+    AgentInstall,
+    AgentUninstall,
+    AgentAdopt,
+    AgentReturn,
+    VssState,
+    VssSet {
+        on: bool,
+    },
+}
+
+/// Tarefas automáticas (os mesmos nomes do JSON de `agenda mostrar`).
+#[derive(Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum TaskArg {
+    Send,
+    CopyCheck,
+    CopyCheckFull,
+    RepoCheck,
+    Retention,
+}
+
+impl TaskArg {
+    const fn cli(self) -> &'static str {
+        match self {
+            Self::Send => "envio",
+            Self::CopyCheck => "conferencia",
+            Self::CopyCheckFull => "conferencia-completa",
+            Self::RepoCheck => "verificacao",
+            Self::Retention => "retencao",
+        }
+    }
+}
+
+/// Regras de retenção (as mesmas da CLI; ausente = regra não usada).
+#[derive(Deserialize, TS, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct RetentionRules {
+    pub keep_last: Option<u32>,
+    pub keep_daily: Option<u32>,
+    pub keep_weekly: Option<u32>,
+    pub keep_monthly: Option<u32>,
+    pub keep_yearly: Option<u32>,
+    pub keep_within_days: Option<u32>,
+    pub safety_days: Option<u32>,
 }
 
 impl CliRequest {
@@ -173,7 +288,56 @@ impl CliRequest {
             R::SnapshotExplore { .. } => "snapshotExplore",
             R::Restore { .. } => "restore",
             R::RestoreVersion { .. } => "restoreVersion",
+            R::ScheduleShow { .. } => "scheduleShow",
+            R::ScheduleSet { .. } => "scheduleSet",
+            R::ScheduleOff { .. } => "scheduleOff",
+            R::ScheduleRunNow { .. } => "scheduleRunNow",
+            R::RetentionShow { .. } => "retentionShow",
+            R::RetentionSet { .. } => "retentionSet",
+            R::RetentionPreview { .. } => "retentionPreview",
+            R::RetentionApply { .. } => "retentionApply",
+            R::SnapshotUnmark { .. } => "snapshotUnmark",
+            R::GcPreview { .. } => "gcPreview",
+            R::GcRun { .. } => "gcRun",
+            R::PasswordChange { .. } => "passwordChange",
+            R::PasswordReset { .. } => "passwordReset",
+            R::PasswordRemember { .. } => "passwordRemember",
+            R::PasswordForget { .. } => "passwordForget",
+            R::AgentInstall => "agentInstall",
+            R::AgentUninstall => "agentUninstall",
+            R::AgentAdopt => "agentAdopt",
+            R::AgentReturn => "agentReturn",
+            R::VssState => "vssState",
+            R::VssSet { .. } => "vssSet",
         }
+    }
+
+    /// Pedidos que podem rodar como administrador (UAC), lista fechada:
+    /// os que a CLI ou o serviço podem recusar com `agent.needs_admin`.
+    /// Nenhum outro é elevado, nem a pedido da tela.
+    pub const fn may_elevate(&self) -> bool {
+        use CliRequest as R;
+        matches!(
+            self,
+            R::ScheduleSet { .. }
+                | R::ScheduleOff { .. }
+                | R::ScheduleRunNow { .. }
+                | R::RetentionSet { .. }
+                | R::RetentionApply { .. }
+                | R::GcRun { .. }
+                | R::PasswordChange { .. }
+                | R::PasswordReset { .. }
+                | R::PasswordForget { .. }
+                | R::AgentInstall
+                | R::AgentUninstall
+                | R::AgentAdopt
+                | R::AgentReturn
+                | R::VssSet { .. }
+                | R::MonitorPause { .. }
+                | R::MonitorResume { .. }
+                | R::MonitorRemove { .. }
+                | R::DestRemove { .. }
+        )
     }
 }
 
@@ -261,6 +425,9 @@ pub struct Plan {
     pub args: Vec<String>,
     pub stdin: Zeroizing<String>,
     pub progress: bool,
+    /// A saída é uma linha JSON por item (`agenda executar-agora`): volta
+    /// como lista.
+    pub json_lines: bool,
 }
 
 fn plan(args: &[&str], progress: bool) -> Plan {
@@ -268,7 +435,25 @@ fn plan(args: &[&str], progress: bool) -> Plan {
         args: args.iter().map(|s| (*s).to_owned()).collect(),
         stdin: Zeroizing::new(String::new()),
         progress,
+        json_lines: false,
     }
+}
+
+fn opt(p: Option<&Zeroizing<String>>) -> Vec<&str> {
+    p.map(|s| s.as_str()).into_iter().collect()
+}
+
+/// Intervalo da agenda: número e unidade (`m`, `h`, `d`), como a CLI lê.
+fn every(v: &str) -> Result<String, BridgeError> {
+    let ok = v.len() >= 2
+        && v.len() <= 7
+        && v.ends_with(['m', 'h', 'd'])
+        && v[..v.len() - 1].chars().all(|c| c.is_ascii_digit())
+        && !v.starts_with('0');
+    if !ok {
+        return Err(bad("intervalo inválido (ex.: 30m, 6h, 7d)"));
+    }
+    Ok(v.to_owned())
 }
 
 /// Senhas opcionais: sem ela, a CLI usa a chave lembrada; se precisar e não
@@ -572,6 +757,173 @@ impl CliRequest {
                 );
                 with_secrets(p, &password.iter().map(|s| s.as_str()).collect::<Vec<_>>())?
             }
+            R::ScheduleShow { repo } => {
+                let repo = abs_path(&repo, "repositório")?;
+                plan(&["agenda", "mostrar", "--repo", &repo], false)
+            }
+            R::ScheduleSet {
+                repo,
+                task,
+                every: e,
+            } => {
+                let repo = abs_path(&repo, "repositório")?;
+                let e = format!("--a-cada={}", every(&e)?);
+                plan(&["agenda", "definir", &repo, task.cli(), &e], false)
+            }
+            R::ScheduleOff { repo, task } => {
+                let repo = abs_path(&repo, "repositório")?;
+                plan(&["agenda", "desligar", &repo, task.cli()], false)
+            }
+            R::ScheduleRunNow {
+                repo,
+                task,
+                password,
+            } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let mut p = plan(
+                    &[
+                        "--senha-stdin",
+                        "agenda",
+                        "executar-agora",
+                        &repo,
+                        task.cli(),
+                    ],
+                    true,
+                );
+                p.json_lines = true;
+                with_secrets(p, &opt(password.as_ref()))?
+            }
+            R::RetentionShow { repo } => {
+                let repo = abs_path(&repo, "repositório")?;
+                plan(&["repo", "retencao", "mostrar", &repo], false)
+            }
+            R::RetentionSet { repo, rules } => {
+                let repo = abs_path(&repo, "repositório")?;
+                let mut a = vec!["repo".to_owned(), "retencao".into(), "definir".into(), repo];
+                let mut any = false;
+                for (flag, v) in [
+                    ("--manter-ultimos", rules.keep_last),
+                    ("--manter-diarios", rules.keep_daily),
+                    ("--manter-semanais", rules.keep_weekly),
+                    ("--manter-mensais", rules.keep_monthly),
+                    ("--manter-anuais", rules.keep_yearly),
+                    ("--manter-dias", rules.keep_within_days),
+                ] {
+                    if let Some(n) = v {
+                        if n == 0 || n > 100_000 {
+                            return Err(bad("quantidade da regra inválida"));
+                        }
+                        any = true;
+                        a.push(format!("{flag}={n}"));
+                    }
+                }
+                if !any {
+                    return Err(bad("escolha ao menos uma regra do que manter"));
+                }
+                if let Some(d) = rules.safety_days {
+                    // Como a CLI: pelo menos 1 dia para perceber um engano.
+                    if !(1..=3650).contains(&d) {
+                        return Err(bad("período de segurança inválido"));
+                    }
+                    a.push(format!("--periodo-seguranca={d}"));
+                }
+                Plan {
+                    args: a,
+                    stdin: Zeroizing::new(String::new()),
+                    progress: false,
+                    json_lines: false,
+                }
+            }
+            R::RetentionPreview { repo, password } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let p = plan(
+                    &["--senha-stdin", "repo", "retencao", "previa", &repo],
+                    true,
+                );
+                with_secrets(p, &opt(password.as_ref()))?
+            }
+            R::RetentionApply { repo, password } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let p = plan(
+                    &["--senha-stdin", "repo", "retencao", "aplicar", &repo],
+                    true,
+                );
+                with_secrets(p, &opt(password.as_ref()))?
+            }
+            R::SnapshotUnmark {
+                repo,
+                snapshot,
+                password,
+            } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let id = ident(&snapshot)?;
+                let p = plan(
+                    &[
+                        "--senha-stdin",
+                        "repo",
+                        "esquecer",
+                        &repo,
+                        &id,
+                        "--desfazer",
+                    ],
+                    false,
+                );
+                with_secrets(p, &opt(password.as_ref()))?
+            }
+            R::GcPreview { repo, password } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let p = plan(&["--senha-stdin", "repo", "gc", "--simular", &repo], true);
+                with_secrets(p, &opt(password.as_ref()))?
+            }
+            R::GcRun { repo, password } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let p = plan(&["--senha-stdin", "repo", "gc", &repo], true);
+                with_secrets(p, &opt(password.as_ref()))?
+            }
+            R::PasswordChange { repo, current, new } => {
+                let (current, new) = (Zeroizing::new(current), Zeroizing::new(new));
+                let repo = abs_path(&repo, "repositório")?;
+                let p = plan(&["--senha-stdin", "repo", "senha", "trocar", &repo], false);
+                with_secrets(p, &[&current, &new, &new])?
+            }
+            R::PasswordReset {
+                repo,
+                recovery_key,
+                new,
+            } => {
+                let (rk, new) = (Zeroizing::new(recovery_key), Zeroizing::new(new));
+                let repo = abs_path(&repo, "repositório")?;
+                let p = plan(
+                    &["--senha-stdin", "repo", "senha", "redefinir", &repo],
+                    false,
+                );
+                with_secrets(p, &[&rk, &new, &new])?
+            }
+            R::PasswordRemember { repo, password } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let p = plan(&["--senha-stdin", "repo", "senha", "lembrar", &repo], false);
+                with_secrets(p, &opt(password.as_ref()))?
+            }
+            R::PasswordForget { repo } => {
+                let repo = abs_path(&repo, "repositório")?;
+                plan(&["repo", "senha", "esquecer", &repo], false)
+            }
+            R::AgentInstall => plan(&["agente", "instalar"], false),
+            R::AgentUninstall => plan(&["agente", "desinstalar"], false),
+            R::AgentAdopt => plan(&["agente", "adotar"], false),
+            R::AgentReturn => plan(&["agente", "devolver"], false),
+            R::VssState => plan(&["agente", "vss", "estado"], false),
+            R::VssSet { on } => plan(
+                &["agente", "vss", if on { "ligar" } else { "desligar" }],
+                false,
+            ),
         })
     }
 }
@@ -630,7 +982,7 @@ pub fn run_with(
     exe: &Path,
     prefix: &[&std::ffi::OsStr],
     p: Plan,
-    mut on_progress: impl FnMut(Value),
+    on_progress: impl FnMut(Value),
 ) -> Result<CliOutput, BridgeError> {
     let mut cmd = Command::new(exe);
     cmd.args(prefix).arg("--json");
@@ -652,21 +1004,54 @@ pub fn run_with(
         code: "ui.cli_failed".into(),
         message: format!("não foi possível executar a CLI: {e}"),
     })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // Erro de escrita (a CLI já terminou) aparece no código de saída.
-        let _ = stdin.write_all(p.stdin.as_bytes());
-    }
+    let stdin = child.stdin.take().ok_or_else(|| bad("sem entrada"))?;
+    let stdout = child.stdout.take().ok_or_else(|| bad("sem saída"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| bad("sem saída de erro"))?;
+    drive(stdin, stdout, stderr, p, on_progress, move || {
+        let status = child.wait().map_err(|e| BridgeError {
+            code: "ui.cli_failed".into(),
+            message: e.to_string(),
+        })?;
+        Ok(status.code().unwrap_or(-1))
+    })
+}
+
+/// Conversa com uma CLI já iniciada (filho comum ou elevado pelos pipes,
+/// [`crate::admin`]): escreve a entrada e fecha, lê a saída inteira e as
+/// linhas de progresso/erro da saída de erro, e interpreta o código.
+pub(crate) fn drive(
+    mut stdin: impl Write,
+    mut stdout: impl Read + Send + 'static,
+    stderr: impl Read,
+    p: Plan,
+    mut on_progress: impl FnMut(Value),
+    wait: impl FnOnce() -> Result<i32, BridgeError>,
+) -> Result<CliOutput, BridgeError> {
+    // Erro de escrita (a CLI já terminou) aparece no código de saída.
+    let _ = stdin.write_all(p.stdin.as_bytes());
+    drop(stdin);
+    let lines = p.json_lines;
     drop(p.stdin);
-    let mut stdout = child.stdout.take().ok_or_else(|| bad("sem saída"))?;
     let out_thread = std::thread::spawn(move || {
         let mut b = Vec::new();
         let _ = stdout.read_to_end(&mut b);
         b
     });
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| bad("sem saída de erro"))?;
+    let (last_error, other) = read_stderr(stderr, &mut on_progress);
+    let code = wait()?;
+    let out = out_thread.join().unwrap_or_default();
+    finish(code, &out, lines, last_error, &other)
+}
+
+/// Linhas da saída de erro: progresso vai para `on_progress`; o último
+/// erro JSON e o texto restante (com limite) voltam.
+pub(crate) fn read_stderr(
+    stderr: impl Read,
+    on_progress: &mut impl FnMut(Value),
+) -> (Option<Value>, String) {
     let mut last_error: Option<Value> = None;
     let mut other = String::new();
     for line in BufReader::new(stderr).lines() {
@@ -687,20 +1072,56 @@ pub fn run_with(
             }
         }
     }
-    let status = child.wait().map_err(|e| BridgeError {
-        code: "ui.cli_failed".into(),
-        message: e.to_string(),
-    })?;
-    let out = out_thread.join().unwrap_or_default();
-    let code = status.code().unwrap_or(-1);
+    (last_error, other)
+}
+
+/// Erro JSON da CLI (`{"error":..,"message":..}`) como [`BridgeError`].
+pub(crate) fn cli_error(v: &Value) -> BridgeError {
+    BridgeError {
+        code: v["error"].as_str().unwrap_or("cli.failed").to_owned(),
+        message: v["message"].as_str().unwrap_or("falhou").to_owned(),
+    }
+}
+
+fn finish(
+    code: i32,
+    out: &[u8],
+    lines: bool,
+    last_error: Option<Value>,
+    other: &str,
+) -> Result<CliOutput, BridgeError> {
+    // Código 2 sem nada na saída não é "problemas encontrados" (que
+    // sempre trazem o relatório): é a CLI recusando os argumentos.
+    let silent = out.iter().all(u8::is_ascii_whitespace);
+    if code == 2 && silent && !lines {
+        return Err(match last_error {
+            Some(v) => cli_error(&v),
+            None => BridgeError {
+                code: "cli.usage".into(),
+                message: if other.trim().is_empty() {
+                    "a CLI recusou o pedido".into()
+                } else {
+                    other.trim().to_owned()
+                },
+            },
+        });
+    }
     if code == 0 || code == 2 {
-        let data = if out.iter().all(u8::is_ascii_whitespace) {
+        let unexpected = |e: serde_json::Error| BridgeError {
+            code: "ui.bad_output".into(),
+            message: format!("resposta inesperada da CLI: {e}"),
+        };
+        let data = if lines {
+            Value::Array(
+                serde_json::Deserializer::from_slice(out)
+                    .into_iter::<Value>()
+                    .collect::<Result<_, _>>()
+                    .map_err(unexpected)?,
+            )
+        } else if out.iter().all(u8::is_ascii_whitespace) {
             Value::Null
         } else {
-            serde_json::from_slice(&out).map_err(|e| BridgeError {
-                code: "ui.bad_output".into(),
-                message: format!("resposta inesperada da CLI: {e}"),
-            })?
+            serde_json::from_slice(out).map_err(unexpected)?
         };
         return Ok(CliOutput {
             data,
@@ -708,10 +1129,7 @@ pub fn run_with(
         });
     }
     Err(match last_error {
-        Some(v) => BridgeError {
-            code: v["error"].as_str().unwrap_or("cli.failed").to_owned(),
-            message: v["message"].as_str().unwrap_or("falhou").to_owned(),
-        },
+        Some(v) => cli_error(&v),
         None => BridgeError {
             code: "cli.failed".into(),
             message: if other.trim().is_empty() {

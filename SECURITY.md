@@ -218,6 +218,24 @@ expostos a provedores. Não usar nome de arquivo como object key.
 -   A senha digitada na tela Restaurar fica só na memória da janela,
     enquanto a tela está aberta (R110).
 
+**Configurações e ações de administrador (Fase 12c1, ADR-030).**
+
+-   A janela continua sem administrador. Só uma lista fechada de pedidos
+    pode rodar como administrador, com o UAC; a tela tenta primeiro sem
+    e explica antes de pedir.
+-   Canal com o processo elevado: três pipes nomeados criados pela janela
+    (nome aleatório, primeira instância exclusiva, DACL só do usuário,
+    sem clientes de rede); PID de quem conecta conferido; a CLI confere o
+    PID do servidor, conecta com nível identificação e exige o mesmo
+    usuário do Windows. Nada de segredo na linha de comando (R111).
+-   Retenção e limpeza: prévia com números reais antes de marcar; marcar
+    não apaga e pode ser desfeito; a limpeza apaga só o que passou do
+    período de segurança, depois de uma confirmação que diz que não tem
+    volta. A senha da aba fica só na memória enquanto ela está aberta
+    (R112).
+-   Trocar a senha: atual, nova e confirmação só pela entrada da CLI; o
+    erro de senha atual não abre outra janela de senha.
+
 ## 8. Ransomware e imutabilidade
 
 Detecção por anomalias é heurística, não antivírus. Permitir pausa,

@@ -77,6 +77,7 @@ describe("App", () => {
       "Meus backups",
       "Restaurar",
       "Destinos",
+      "Configurações",
       "Aparência",
     ]);
     expect(

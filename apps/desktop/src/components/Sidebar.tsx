@@ -6,6 +6,7 @@ import {
   IconDashboard,
   IconDestinations,
   IconRestore,
+  IconSettings,
 } from "./Icons";
 
 export type Page =
@@ -13,14 +14,16 @@ export type Page =
   | "backups"
   | "restore"
   | "destinations"
+  | "settings"
   | "appearance";
 
-/** Só as telas que existem de verdade nesta versão (Fases 12a e 12b). */
+/** Só as telas que existem de verdade nesta versão (Fases 12a a 12c1). */
 export const PAGES: { id: Page; label: string; icon: ReactNode }[] = [
   { id: "dashboard", label: "Painel", icon: <IconDashboard /> },
   { id: "backups", label: "Meus backups", icon: <IconBackups /> },
   { id: "restore", label: "Restaurar", icon: <IconRestore /> },
   { id: "destinations", label: "Destinos", icon: <IconDestinations /> },
+  { id: "settings", label: "Configurações", icon: <IconSettings /> },
   { id: "appearance", label: "Aparência", icon: <IconAppearance /> },
 ];
 

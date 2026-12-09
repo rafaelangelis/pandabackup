@@ -271,6 +271,14 @@ fn targets(cat: &Catalog, repo_id: &str, k: TaskKind) -> Result<Vec<DestinationR
     })
 }
 
+/// Senha ausente, errada ou ilegível na entrada.
+const fn credential_error(code: &str) -> bool {
+    matches!(
+        code.as_bytes(),
+        b"cli.secret_missing" | b"repo.wrong_password" | b"repo.wrong_recovery_key" | b"cli.stdin"
+    )
+}
+
 /// Roda uma tarefa. `preview`: retenção só como prévia.
 fn execute(
     cat: &Catalog,
@@ -691,9 +699,18 @@ fn run_now(json: bool, cat: &Catalog, path: &Path, k: TaskKind) -> CmdResult {
     let mut bad = false;
     for d in dests {
         let target = d.as_ref().map_or("", |d| d.id.as_str());
-        let st = cat.task_state(&id, k, target, &now).map_err(cat_err)?;
+        cat.task_state(&id, k, target, &now).map_err(cat_err)?;
+        let started = time_text(OffsetDateTime::now_utc());
+        // Pedido à mão: senha ausente ou errada é erro de quem pediu (a
+        // tela pede a senha e tenta de novo), não uma execução que falhou;
+        // nada é registrado.
+        let r = match execute_inner(cat, &repo, k, d.as_ref(), false) {
+            Err(e) if credential_error(e.0) => return Err(e),
+            Ok(o) => o,
+            Err(e) => RunOutcome::from_err(&e),
+        };
         // Com --json, a linha do registro; sem, uma frase.
-        let r = run_and_record(cat, &repo, k, d.as_ref(), &st, false, json)?;
+        record(cat, &repo, k, d.as_ref(), &r, &started, false, json)?;
         if !json {
             println!(
                 "{}{}: {}{}",

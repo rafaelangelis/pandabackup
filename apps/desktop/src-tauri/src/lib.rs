@@ -3,6 +3,7 @@
 //! repositórios passa pela CLI ([`bridge`], Fase 12a). Nenhuma lógica
 //! crítica de backup vive aqui (CLAUDE.md §6).
 
+mod admin;
 mod bridge;
 mod commands;
 mod state;

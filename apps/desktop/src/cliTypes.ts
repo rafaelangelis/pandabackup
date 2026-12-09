@@ -229,3 +229,144 @@ export interface RestoreResult {
   previousVersion: unknown[];
   metadataWarnings: unknown[];
 }
+
+// Fase 12c1: configurações.
+
+export type TaskKind =
+  "send" | "copyCheck" | "copyCheckFull" | "repoCheck" | "retention";
+
+export interface Schedule {
+  repositoryId: string;
+  task: TaskKind;
+  enabled: boolean;
+  everyMinutes: number;
+  /** `null` = padrão (nunca mudada). */
+  updatedAt: string | null;
+}
+
+export type TaskOutcome = "ok" | "problems" | "failed" | "skipped" | "preview";
+
+export interface TaskState {
+  repositoryId: string;
+  task: TaskKind;
+  /** Destino (cópias) ou vazio (tarefas do repositório). */
+  target: string;
+  lastAttemptAt: string | null;
+  lastOutcome: TaskOutcome | null;
+  lastCode: string | null;
+  lastDoneAt: string | null;
+  failures: number;
+}
+
+export interface Schedules {
+  agendas: Schedule[];
+  estados: TaskState[];
+}
+
+/** Uma linha de `agenda executar-agora` (uma por destino). */
+export interface TaskRunLine {
+  destino: string | null;
+  resultado: TaskOutcome;
+  codigo: string | null;
+}
+
+export interface RetentionPolicy {
+  keepLast: number | null;
+  keepDaily: number | null;
+  keepWeekly: number | null;
+  keepMonthly: number | null;
+  keepYearly: number | null;
+  keepWithinDays: number | null;
+  safetyDays: number;
+}
+
+export interface Removal {
+  snapshotId: string;
+  committedAt: string | null;
+  sourceLabel: string | null;
+  reason: string;
+  markedAt: string;
+  eligibleAt: string;
+  removedAt: string | null;
+}
+
+export interface RetentionState {
+  policy: RetentionPolicy | null;
+  removals: Removal[];
+}
+
+export type KeepRule =
+  | "newest"
+  | "newestIntact"
+  | "last"
+  | "daily"
+  | "weekly"
+  | "monthly"
+  | "yearly"
+  | "within"
+  | "degraded"
+  | "unknownDate";
+
+export interface RetentionDecision {
+  snapshotId: string;
+  sourceLabel: string | null;
+  committedAt: string | null;
+  keep: boolean;
+  rules: KeepRule[];
+  markedUntil: string | null;
+}
+
+export interface RemovalEffect {
+  snapshotsRemoved: number;
+  snapshotsRemaining: number;
+  objectBytes: number;
+  manifestBytes: number;
+  blocked: string[];
+}
+
+export interface RetentionPreview {
+  policy: RetentionPolicy;
+  decisions: RetentionDecision[];
+  toMark: string[];
+  effect: RemovalEffect;
+}
+
+export interface RetentionApplied {
+  marked: string[];
+  eligibleAt: string | null;
+}
+
+export interface GcPreview {
+  due: string[];
+  waiting: number;
+  nextEligibleAt: string | null;
+  held: { snapshotId: string; rule: KeepRule }[];
+  orphanObjectBytes: number;
+  orphanObjects: unknown[];
+  orphanManifests: unknown[];
+}
+
+export interface GcReport {
+  run: {
+    removedSnapshots: string[];
+    remainingSnapshots: number;
+    deletedObjects: number;
+    deletedObjectBytes: number;
+    deletedManifestBytes: number;
+  };
+  waiting: number;
+  nextEligibleAt: string | null;
+  reindexError: string | null;
+}
+
+export interface ServiceDetail {
+  service: {
+    service: string;
+    installed: boolean;
+    running: boolean;
+    owner: string | null;
+    adoptedAt: string | null;
+  };
+  /** Este usuário já trabalha pelo serviço (adotado). */
+  thisUserRoutesToService: string | null;
+}

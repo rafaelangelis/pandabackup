@@ -120,6 +120,8 @@ export function makeInvoke(state: {
   handler: Handler;
   calls: CliRequest[];
   info?: unknown;
+  /** Operações pedidas como administrador (UAC). */
+  elevated?: string[];
 }) {
   return vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
     await Promise.resolve();
@@ -131,6 +133,7 @@ export function makeInvoke(state: {
       const req = args?.["request"] as CliRequest;
       const ch = args?.["onProgress"] as FakeChannel;
       state.calls.push(req);
+      if (args?.["admin"] === true) state.elevated?.push(req.op);
       try {
         const data: unknown = state.handler(req, (p) => ch.onmessage?.(p));
         const resolved: unknown = await Promise.resolve(data);

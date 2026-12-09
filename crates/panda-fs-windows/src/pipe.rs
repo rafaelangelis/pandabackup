@@ -28,7 +28,11 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_WRITE_DATA, FlushFileBuffers, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT, WriteFile,
+    PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_IMPERSONATION,
+    SECURITY_SQOS_PRESENT, WriteFile,
+};
+use windows_sys::Win32::System::Console::{
+    STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -114,6 +118,13 @@ impl PipeListener {
         Ok(conn)
     }
 
+    /// Cria a instância sem esperar: quem chama espera depois, com
+    /// [`PipeConn::wait_for_client`] (ex.: noutra thread). Assim o nome já
+    /// é nosso antes de o outro processo começar.
+    pub fn listen(&mut self) -> Result<PipeConn, FsError> {
+        self.create_instance()
+    }
+
     fn create_instance(&mut self) -> Result<PipeConn, FsError> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -150,7 +161,7 @@ impl PipeConn {
     /// conectou e já fechou antes desta chamada (`ERROR_NO_DATA`) não é
     /// erro: a instância é desconectada e volta a esperar, sem ser fechada
     /// (fechar deixaria o nome do pipe livre por um instante).
-    fn wait_for_client(&self) -> Result<(), FsError> {
+    pub fn wait_for_client(&self) -> Result<(), FsError> {
         loop {
             // SAFETY: instância nossa, em modo bloqueante.
             if unsafe { ConnectNamedPipe(self.0, ptr::null_mut()) } != 0 {
@@ -177,6 +188,14 @@ impl PipeConn {
 #[derive(Debug)]
 pub struct PipeConn(HANDLE);
 
+/// Qual saída/entrada padrão ([`PipeConn::install_as_std`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdStream {
+    Input,
+    Output,
+    Error,
+}
+
 // SAFETY: o handle é usado por uma thread de cada vez (protocolo meio-duplex).
 unsafe impl Send for PipeConn {}
 
@@ -190,6 +209,17 @@ impl Drop for PipeConn {
 impl PipeConn {
     /// Conecta como cliente, esperando instância livre até `wait`.
     pub fn connect(name: &str, wait: Duration) -> Result<Self, FsError> {
+        Self::open(name, wait, SECURITY_IMPERSONATION)
+    }
+
+    /// Como [`connect`](Self::connect), mas só com nível identificação: o
+    /// servidor sabe quem conectou e não consegue agir como ele. Para um
+    /// processo elevado falando com a janela que o pediu (Fase 12c1).
+    pub fn connect_identify(name: &str, wait: Duration) -> Result<Self, FsError> {
+        Self::open(name, wait, SECURITY_IDENTIFICATION)
+    }
+
+    fn open(name: &str, wait: Duration, level: u32) -> Result<Self, FsError> {
         let path = crate::wide::os_to_wide(std::ffi::OsStr::new(&pipe_path(name)))?;
         let deadline = Instant::now() + wait;
         loop {
@@ -202,7 +232,7 @@ impl PipeConn {
                     0,
                     ptr::null(),
                     OPEN_EXISTING,
-                    SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION,
+                    SECURITY_SQOS_PRESENT | level,
                     ptr::null_mut(),
                 )
             };
@@ -259,6 +289,22 @@ impl PipeConn {
             op: "OpenThreadToken",
             code: 0,
         })
+    }
+
+    /// Passa a ser a entrada, a saída ou a saída de erro padrão deste
+    /// processo até o fim (o handle não é mais fechado).
+    pub fn install_as_std(self, which: StdStream) -> Result<(), FsError> {
+        let id: STD_HANDLE = match which {
+            StdStream::Input => STD_INPUT_HANDLE,
+            StdStream::Output => STD_OUTPUT_HANDLE,
+            StdStream::Error => STD_ERROR_HANDLE,
+        };
+        // SAFETY: handle de pipe válido; o processo fica com ele.
+        if unsafe { SetStdHandle(id, self.0) } == 0 {
+            return Err(FsError::last_win32("SetStdHandle"));
+        }
+        std::mem::forget(self);
+        Ok(())
     }
 
     /// Espera o outro lado ler tudo e desconecta (servidor).

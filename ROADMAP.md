@@ -214,9 +214,13 @@ Dividida em três partes (plano aprovado em 2026-12-08):
     arquivo) e Arquivos excluídos; restaurar sempre em pasta nova, do
     repositório ou de uma cópia, com progresso real; `history ...
     --catalogo` e `snapshot explorar` na CLI.
--   **12c:** segurança, relatórios, configurações (agenda, retenção,
-    serviço, VSS; como pedir elevação decidido aqui), revisão de
-    acessibilidade e animações.
+-   **12c1 (aprovada em 2026-12-09, ADR-030 aceito; CI verde):** tela
+    Configurações (tarefas automáticas, retenção e limpeza com prévia e
+    desfazer marca, senha, serviço e cópia de sombra) e ações de
+    administrador pela janela com o UAC, por um canal de pipes conferido.
+-   **12c2:** segurança (alertas, pausas, congelar, sensibilidade),
+    atividade (auditoria e execuções, exportar sem caminhos) e revisão
+    de acessibilidade e animações.
 
 ## Fase "USN + R24" --- Journal e metadados NTFS
 

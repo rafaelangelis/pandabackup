@@ -14,11 +14,18 @@ import type { Progress } from "./cliTypes";
 export const api = {
   getAppInfo: () => invoke<AppInfo>("get_app_info"),
   setTheme: (theme: Theme) => invoke<ConfigDiag>("set_theme", { theme }),
-  /** Pedido da lista fechada à CLI; o progresso chega enquanto roda. */
-  cli: (request: CliRequest, onProgress?: (p: Progress) => void) => {
+  /**
+   * Pedido da lista fechada à CLI; o progresso chega enquanto roda. Com
+   * `admin`, roda como administrador: o Windows pede a confirmação (UAC).
+   */
+  cli: (
+    request: CliRequest,
+    onProgress?: (p: Progress) => void,
+    admin = false,
+  ) => {
     const channel = new Channel<Progress>();
     if (onProgress) channel.onmessage = onProgress;
-    return invoke<CliResult>("cli", { request, onProgress: channel });
+    return invoke<CliResult>("cli", { request, admin, onProgress: channel });
   },
   /** Janela nativa de escolher pasta; `null` se cancelada. */
   pickFolder: async (title: string): Promise<string | null> => {
@@ -54,4 +61,9 @@ export function needsPassword(e: unknown): boolean {
     isCommandError(e) &&
     (e.code === "cli.secret_missing" || e.code === "repo.wrong_password")
   );
+}
+
+/** A ação exige administrador (a CLI ou o serviço recusou sem). */
+export function needsAdmin(e: unknown): boolean {
+  return isCommandError(e) && e.code === "agent.needs_admin";
 }

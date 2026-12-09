@@ -1900,3 +1900,80 @@ o app (rejeitada: mais tempo exposta do que o necessário).
 catálogo sabe: um snapshot ainda não sincronizado com o repositório
 (feito por outro computador) só aparece depois de uma operação que abra
 o repositório.
+
+## ADR-030 --- Configurações e ações de administrador pela interface (Fase 12c1, aceito)
+
+**Contexto.** A janela roda sem administrador (ADR-028). Várias ações de
+configuração reduzem a proteção ou o histórico e, depois da adoção pelo
+serviço, só valem com administrador (`agent.needs_admin`): desligar uma
+tarefa, deixá-la menos frequente que o padrão, mexer na retenção, coletar,
+trocar ou esquecer a senha, remover pasta ou destino. Instalar, adotar,
+devolver, desinstalar e a cópia de sombra exigem administrador sempre. Até
+aqui isso só existia num terminal de administrador.
+
+**Decisões.**
+
+1.  A janela roda a **mesma CLI** como administrador com o pedido do
+    Windows (`ShellExecuteExW`, verbo `runas`), só para uma **lista
+    fechada** de pedidos (`CliRequest::may_elevate`); qualquer outro é
+    recusado pelo comando da janela, mesmo que a tela peça.
+2.  O processo elevado não herda nada da janela. A janela cria antes três
+    pipes nomeados (`<nome>-in`, `-out`, `-err`), com nome aleatório
+    (16 bytes), primeira instância exclusiva (ninguém cria o nome antes),
+    DACL só do usuário atual com os direitos de cliente, recusa de
+    clientes de rede. Quem conecta precisa ser o processo que o Windows
+    abriu (PID); senão o pedido inteiro é abandonado.
+3.  A CLI lê `--canal=`, `--canal-pid=` e `--canal-usuario=` (opções
+    ocultas) **antes de tudo**, conecta com nível **identificação** (a
+    janela sem administrador não consegue agir como o processo elevado),
+    confere que cada pipe foi criado pelo PID combinado, liga entrada,
+    saída e saída de erro aos pipes e confere que o administrador que
+    aceitou é **o mesmo usuário do Windows** (`ui.admin_other_user`):
+    com outra conta, os dados (catálogo, chaves) seriam os dela.
+4.  Nada de segredo na linha de comando: a senha, quando precisa, vai
+    pela entrada (pipe), como no caminho comum. A saída (JSON), o
+    progresso e os erros voltam pelos pipes e são lidos pela mesma rotina
+    do caminho comum.
+5.  A tela tenta primeiro **sem** administrador; se a CLI ou o serviço
+    responder `agent.needs_admin`, explica e só com o "sim" do usuário
+    repete como administrador. Instalar, adotar, devolver, desinstalar e
+    ligar/desligar a cópia de sombra já começam como administrador,
+    depois de uma explicação. Recusar o UAC vira `ui.admin_cancelled`,
+    nada feito.
+6.  Tela Configurações com quatro abas: Tarefas automáticas (intervalo,
+    ligar/desligar, rodar agora, última execução), Retenção e limpeza
+    (regras, prévia com números reais, marcar, **desfazer a marca**,
+    limpeza só do que passou do período de segurança, sempre com
+    confirmação), Senha (trocar, redefinir com a chave de recuperação,
+    lembrar e esquecer neste computador) e Serviço (instalar, entregar os
+    backups, devolver, desinstalar, cópia de sombra).
+7.  `agenda executar-agora --json` continua uma linha por execução (já
+    usado pelos testes e pela aceitação); a ponte lê essas linhas como
+    lista.
+8.  A senha digitada na aba Retenção fica só na memória, enquanto a aba
+    está aberta, para a prévia, o marcar, o desfazer e a limpeza não
+    pedirem de novo (mesma regra do R110).
+9.  Achados da demonstração, corrigidos: (a) `agenda executar-agora` à
+    mão sem a senha (ou com a errada) registrava uma execução "falhou"
+    e respondia normalmente, então a tela nunca pedia a senha; agora é
+    erro do comando com o código de senha e nada é registrado (as
+    execuções automáticas não mudam); (b) a CLI recusando argumentos sai
+    com o código 2, o mesmo de "problemas encontrados", e a ponte
+    mostrava sucesso: código 2 sem relatório na saída agora é erro
+    (`cli.usage`); (c) o período de segurança é de 1 a 3650 dias, como
+    a CLI e o motor já exigiam; a tela e a ponte aceitavam 0.
+
+**Alternativas.** Mostrar o comando para o usuário rodar num terminal de
+administrador (rejeitada: pouco prática para leigo); resultado num arquivo
+temporário (rejeitada: arquivo que um programa do usuário pode trocar,
+sem progresso e sem a entrada para a senha); manter a janela inteira como
+administrador (rejeitada: menor privilégio); um serviço auxiliar só para
+isso (rejeitada: mais superfície do que o canal por pedido).
+
+**Consequências.** Riscos R111 e R112. Cada ação de administrador mostra
+o UAC (e de novo se a senha precisar ser pedida depois). Com o UAC
+pedindo usuário e senha de outra conta (usuário padrão), as ações de
+administrador desta janela são recusadas com a explicação; continua
+valendo o terminal de administrador com o próprio usuário. A elevação de
+verdade é testada no CI (processo já administrador, sem pergunta); fora
+dele, o mesmo canal é testado com a CLI iniciada sem elevação.

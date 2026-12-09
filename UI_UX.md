@@ -112,3 +112,25 @@ preparada para internacionalização.
     atributos que não voltaram).
 -   A senha é pedida uma vez por repositório enquanto a tela está
     aberta.
+
+## 11. Configurações (Fase 12c1, ADR-030)
+
+-   Menu: Painel, Meus backups, Restaurar, Destinos, **Configurações**,
+    Aparência.
+-   Quatro abas. **Tarefas automáticas**: cada tarefa com o que faz, "a
+    cada 1 dia" ou "desligada", a última vez e o resultado; "Mudar…"
+    (número e unidade; ligar, salvar, desligar) e "Rodar agora" com
+    progresso. Aviso de que só rodam sozinhas pelo serviço.
+    **Retenção e limpeza**: as regras em frases ("Um por mês, de 12
+    meses"; o mais recente de cada pasta sempre fica), o período de
+    segurança, "Usar a sugestão", prévia com a tabela Fica/Sai e o porquê
+    e quanto espaço volta; marcar pede confirmação e explica que continua
+    restaurável; marcados com "Desfazer a marca"; "Limpar agora…" mostra
+    o que sai e só apaga depois de "não tem volta". **Senha**: trocar,
+    esqueci a senha (chave de recuperação), lembrar e esquecer neste
+    computador, cada um com o que significa. **Serviço**: estado,
+    instalar, entregar os backups, devolver, desinstalar (só depois de
+    devolver) e cópia de sombra.
+-   Ação que exige administrador: a tela explica ("reduz a proteção ou o
+    histórico") e pergunta antes; o Windows confirma; recusar não faz
+    nada e diz isso.

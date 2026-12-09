@@ -369,3 +369,61 @@ fn the_tasks_round_only_runs_inside_the_service() {
     assert!(!o.status.success());
     assert_eq!(err_code(&o), "agent.not_allowed");
 }
+
+/// Rodar à mão sem a senha (ou com a errada) é erro de quem pediu: código
+/// de senha, nada registrado como execução da tarefa; com a senha, roda.
+#[test]
+fn running_by_hand_without_the_password_is_an_error_not_a_failed_run() {
+    let s = setup();
+    let b = &s.base;
+    let o = cli(b, &["repo", "senha", "esquecer", &s.repo], "");
+    assert!(o.status.success(), "{}", out(&o));
+    let state = |b: &Path| {
+        let o = cli(b, &["--json", "agenda", "mostrar", "--repo", &s.repo], "");
+        assert!(o.status.success(), "{}", out(&o));
+        json(&o)["estados"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["task"] == "repoCheck" && !e["lastAttemptAt"].is_null())
+            .count()
+    };
+    let before = state(b);
+    for input in [String::new(), "senha-errada-999\n".to_owned()] {
+        let o = cli(
+            b,
+            &[
+                "--json",
+                "--senha-stdin",
+                "agenda",
+                "executar-agora",
+                &s.repo,
+                "verificacao",
+            ],
+            &input,
+        );
+        assert!(!o.status.success(), "{}", out(&o));
+        let code = err_code(&o);
+        assert!(
+            code == "cli.secret_missing" || code == "repo.wrong_password",
+            "{code}"
+        );
+        assert!(runs(&o).is_empty(), "{}", out(&o));
+        assert_eq!(state(b), before, "nada registrado");
+    }
+    let o = cli(
+        b,
+        &[
+            "--json",
+            "--senha-stdin",
+            "agenda",
+            "executar-agora",
+            &s.repo,
+            "verificacao",
+        ],
+        &format!("{PW}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(runs(&o)[0]["resultado"], "ok");
+    assert_eq!(state(b), before + 1);
+}

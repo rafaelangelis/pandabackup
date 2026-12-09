@@ -82,20 +82,41 @@ pub struct CliResult {
 }
 
 /// Roda um pedido da lista fechada ([`CliRequest`]) fora da thread da
-/// interface; o progresso chega pelo canal enquanto roda.
+/// interface; o progresso chega pelo canal enquanto roda. Com `admin`, roda
+/// como administrador (o Windows pergunta; [`crate::admin`]), só para os
+/// pedidos de [`CliRequest::may_elevate`].
 #[tauri::command]
 pub async fn cli(
     request: CliRequest,
+    admin: Option<bool>,
     on_progress: Channel<Value>,
 ) -> Result<CliResult, CommandError> {
     // Só o nome da operação vai para o log (nunca os campos: senhas).
     let op = request.name();
+    let admin = admin.unwrap_or(false);
+    if admin && !request.may_elevate() {
+        return Err(CommandError {
+            code: "ui.bad_request".into(),
+            message: "este pedido não roda como administrador".into(),
+        });
+    }
     let plan = request.plan()?;
     let exe = bridge::cli_path()?;
+    if admin {
+        tracing::info!(op, "pedido como administrador (UAC)");
+    }
     let out = tauri::async_runtime::spawn_blocking(move || {
-        bridge::run(&exe, plan, |p| {
+        let send = |p| {
             let _ = on_progress.send(p);
-        })
+        };
+        if admin {
+            let prefix: Vec<String> = bridge::dev_data_dir()
+                .map(|d| vec!["--data-dir".to_owned(), d.display().to_string()])
+                .unwrap_or_default();
+            crate::admin::run_admin(&exe, &prefix, plan, send)
+        } else {
+            bridge::run(&exe, plan, send)
+        }
     })
     .await
     .map_err(|e| CommandError {

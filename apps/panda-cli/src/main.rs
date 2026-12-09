@@ -12,6 +12,7 @@
 mod agenda_cmds;
 mod agent_mode;
 mod agente_cmds;
+mod channel;
 mod dest_cmds;
 mod explore;
 mod history_cmds;
@@ -70,6 +71,14 @@ struct Cli {
     /// catálogo local, como antes.
     #[arg(long, global = true)]
     local: bool,
+    /// Canal com a janela quando ela roda a CLI como administrador (uso
+    /// interno da interface; lido antes de tudo em `channel.rs`).
+    #[arg(long = "canal", global = true, hide = true)]
+    _canal: Option<String>,
+    #[arg(long = "canal-pid", global = true, hide = true)]
+    _canal_pid: Option<u32>,
+    #[arg(long = "canal-usuario", global = true, hide = true)]
+    _canal_usuario: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -160,6 +169,11 @@ struct ErrorOut<'a> {
 }
 
 fn main() -> ExitCode {
+    // Antes de tudo (até da leitura dos argumentos): pedido da janela como
+    // administrador, com entrada e saídas pelos pipes dela.
+    if let Err((code, m)) = channel::attach_if_requested() {
+        return fail(true, code, &m);
+    }
     let cli = Cli::parse();
     // O Windows inicia o serviço: nada das pastas de usuário.
     if let Command::Agente(agente_cmds::AgenteCmd::Servico { nome }) = &cli.command {
@@ -227,10 +241,7 @@ fn main() -> ExitCode {
             if let Ok(line) = serde_json::to_string(&serde_json::json!({ "progress": p })) {
                 let mut err = std::io::stderr().lock();
                 let _ = std::io::Write::write_all(&mut err, line.as_bytes());
-                let _ = std::io::Write::write_all(
-                    &mut err, b"
-",
-                );
+                let _ = std::io::Write::write_all(&mut err, b"\n");
                 let _ = std::io::Write::flush(&mut err);
             }
         });

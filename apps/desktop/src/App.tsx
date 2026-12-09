@@ -9,6 +9,7 @@ import { Backups } from "./pages/Backups";
 import { Dashboard } from "./pages/Dashboard";
 import { Destinations } from "./pages/Destinations";
 import { Restore } from "./pages/Restore";
+import { Settings } from "./pages/Settings";
 import { applyTheme } from "./theme";
 
 type Catalog = "checking" | "missing" | "ready" | { error: string };
@@ -108,6 +109,8 @@ export function App() {
     body = <Backups />;
   } else if (page === "restore") {
     body = <Restore />;
+  } else if (page === "settings") {
+    body = <Settings />;
   } else if (page === "destinations") {
     body = <Destinations />;
   } else {

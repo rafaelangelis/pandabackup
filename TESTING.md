@@ -847,3 +847,21 @@ pastas nativo (simulado nos testes).
 
 Não coberto automaticamente: o seletor de pastas nativo (simulado) e o
 clique de ponta a ponta na janela real.
+
+## 16. Fase 12c1 (ADR-030)
+
+| Área | O que é testado |
+|---|---|
+| Elevação (`panda-fs-windows/src/elevate/tests.rs`) | citação de argumentos (espaços, aspas, barras no fim, vazio, acentos) conferida separando de volta com `CommandLineToArgvW`; NUL recusado |
+| CLI (`tests/agenda.rs`) | rodar à mão sem a senha ou com a errada: erro com o código de senha, nenhuma linha de execução e nada registrado; com a senha, roda e registra |
+| CLI (`channel.rs`) | sem canal nada muda; pedido completo lido; nome fora do padrão, PID zero ou ausente e usuário inválido recusados |
+| Canal (`desktop/src-tauri/src/admin/tests.rs`, CLI de verdade sem elevação) | senha duas vezes pela entrada, resultado, progresso e erro com código (sem a senha na mensagem) passam pelos pipes; sem a linha da senha a CLI recebe o fim da entrada; outro usuário do Windows recusado com `ui.admin_other_user`; PID combinado errado faz a CLI não ligar; intruso conectado no lugar do processo cancela o pedido (`ui.admin_channel`); processo que termina sem conectar e UAC recusado não travam |
+| Elevação real (mesmo arquivo) | só num processo já administrador (CI, sem pergunta; falha sem administrador com `PANDA_REQUIRE_ADMIN_TESTS`): a CLI roda elevada, cria o catálogo na pasta pedida e responde |
+| Ponte (Rust) | argumentos fixos de agenda, retenção (regras viram opções), prévia, aplicar, desfazer marca, coleta, senha (atual/nova/nova pela entrada), serviço e VSS; intervalo, regras, período e senha com quebra de linha inválidos recusados; tarefa ou campo fora da lista nem viram pedido; lista fechada do que pode rodar como administrador (prévias, leitura, backup e restauração nunca); período de segurança 0 recusado; CLI recusando os argumentos (código 2 sem relatório) vira erro `cli.usage`, não sucesso; **CLI de verdade**: agenda padrão, mudar, rodar agora (uma linha por destino, com dois destinos), desligar; regras, prévia que não marca, aplicar, desfazer a marca, coleta que não apaga nada dentro do período; trocar a senha (a velha não abre mais), lembrar, esquecer, senha nova fraca recusada sem trocar |
+| Interface (vitest, `Settings.test.tsx` e `settingsHelpers.test.ts`) | tarefas com intervalo e resultado; mudar o intervalo pede administrador só depois da recusa da CLI e repete elevado; recusar o administrador não eleva nada; rodar agora pede a senha e resume; regras pela sugestão, prévia pede a senha uma vez e marcar reaproveita a mesma; desfazer marca; limpeza só depois da prévia e do "não tem volta"; trocar a senha confere tamanho e confirmação e não abre a janela de senha com a atual errada; esquecer pergunta antes; instalar explica, roda como administrador e mostra a recusa do UAC; auxiliares (intervalos, regras em frases, última execução) |
+| Demonstração manual (`PANDA_DEV_DATA_DIR`, pasta de teste com 5 backups) | tarefas com intervalo e última execução; rodar agora a verificação (pede a senha, "Tudo certo"); mudar o envio para 6 horas; retenção: prévia (1 fica, 3 a marcar, 1 já marcado, espaço que volta), marcar 3 sem pedir a senha de novo, desfazer uma marca, limpeza sem nada vencido explicando o prazo; trocar a senha (a antiga recusada e a nova aceita pela CLI, conferido) e lembrar a chave (arquivo criado na pasta de teste); aba Serviço só vista. Achados corrigidos na hora: rodar agora sem senha virava "falhou" registrado sem pedir a senha; período de segurança 0 mostrava "Regras salvas" sem salvar (erro de uso da CLI lido como "problemas"); mensagens de resultado abaixo da dobra; marcados fora de ordem; rótulo "entre os últimos" |
+
+Não coberto automaticamente: o UAC de verdade numa máquina com
+confirmação (o CI já é administrador) e instalar/adotar o serviço pela
+janela nesta máquina (mexeria no sistema e nos backups reais; a CLI
+desses comandos é testada na aceitação do Agente no CI).

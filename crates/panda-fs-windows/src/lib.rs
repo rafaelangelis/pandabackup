@@ -25,6 +25,7 @@ pub mod attributes;
 pub mod authz;
 pub mod console;
 pub mod dirs;
+pub mod elevate;
 pub mod identity;
 pub mod localtime;
 pub mod lock;

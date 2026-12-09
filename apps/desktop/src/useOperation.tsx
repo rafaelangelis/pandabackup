@@ -5,7 +5,13 @@ import {
   type SyntheticEvent,
   type ReactNode,
 } from "react";
-import { api, describeError, isCommandError, needsPassword } from "./api";
+import {
+  api,
+  describeError,
+  isCommandError,
+  needsAdmin,
+  needsPassword,
+} from "./api";
 import type { CliRequest } from "./bindings/CliRequest";
 import type { CliResult } from "./bindings/CliResult";
 import type { Progress } from "./cliTypes";
@@ -15,6 +21,9 @@ import { Modal } from "./components/Modal";
  * Roda um pedido à CLI com progresso e erro visíveis. Se o repositório
  * pedir a senha (não lembrada, ou errada), abre a janela de senha e tenta de
  * novo com ela; a senha vive só durante a operação (não é guardada aqui).
+ * Se a ação exigir administrador, explica e, com o "sim" do usuário, tenta
+ * de novo como administrador (o Windows confirma). Com `admin: true`, já
+ * começa como administrador (a tela explicou antes).
  */
 export function useOperation() {
   const [running, setRunning] = useState(false);
@@ -26,12 +35,23 @@ export function useOperation() {
     wrong: boolean;
     resolve: (pw: string | null) => void;
   } | null>(null);
+  const [adminAsk, setAdminAsk] = useState<{
+    resolve: (yes: boolean) => void;
+  } | null>(null);
   const asked = useRef(0);
   const busy = useRef(false);
 
   const run = useCallback(
     async (
       build: (password: string | null) => CliRequest,
+      opts?: {
+        admin?: boolean;
+        /** A senha digitada funcionou (a tela pode guardá-la na memória). */
+        onPassword?: (password: string) => void;
+        /** `false`: a senha já vai no pedido (trocar a senha); erro de
+         * senha vira mensagem, sem abrir a janela de senha. */
+        askPassword?: boolean;
+      },
     ): Promise<CliResult | null> => {
       if (busy.current) return null;
       busy.current = true;
@@ -39,15 +59,29 @@ export function useOperation() {
       setError(null);
       setProgress(null);
       let password: string | null = null;
+      let admin = opts?.admin ?? false;
       try {
         for (;;) {
           try {
-            return await api.cli(build(password), setProgress);
+            const r = await api.cli(build(password), setProgress, admin);
+            if (password !== null) opts?.onPassword?.(password);
+            return r;
           } catch (e) {
+            if (needsAdmin(e) && !admin) {
+              const yes = await new Promise<boolean>((resolve) => {
+                setAdminAsk({ resolve });
+              });
+              setAdminAsk(null);
+              if (!yes) return null;
+              admin = true;
+              setProgress(null);
+              continue;
+            }
             // Com a senha dada, "faltou a senha" seria outro problema:
             // mostra o erro em vez de pedir de novo para sempre.
             if (
               !needsPassword(e) ||
+              opts?.askPassword === false ||
               (password !== null && !isWrongPassword(e))
             ) {
               setError(describeError(e));
@@ -80,6 +114,23 @@ export function useOperation() {
         ask.resolve(pw);
       }}
     />
+  ) : adminAsk ? (
+    <ConfirmDialog
+      title="Precisa de administrador"
+      confirmLabel="Continuar como administrador"
+      onAnswer={(yes) => {
+        adminAsk.resolve(yes);
+      }}
+    >
+      <p>
+        Esta ação reduz a proteção ou o histórico dos backups, por isso só um
+        administrador do computador pode fazê-la.
+      </p>
+      <p className="muted">
+        O Windows vai pedir a sua confirmação. Nada mais roda como
+        administrador: só esta ação.
+      </p>
+    </ConfirmDialog>
   ) : null;
 
   return { run, running, progress, error, setError, dialog };
