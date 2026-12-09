@@ -90,7 +90,7 @@ pub(crate) fn policy(ctx: &ChildContext, cmd: &Command) -> Result<Policy, Err> {
         Command::Repo(r) => match r {
             // A pasta é criada como o administrador, já só do serviço.
             RepoCmd::Init { .. } => ADMIN,
-            RepoCmd::Verify { .. } | RepoCmd::List => USER,
+            RepoCmd::Verify { .. } | RepoCmd::List | RepoCmd::Estatisticas { .. } => USER,
             RepoCmd::Gc { .. } => ADMIN,
             RepoCmd::Esquecer { desfazer, .. } => {
                 if *desfazer {

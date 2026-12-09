@@ -59,7 +59,7 @@ crates/panda-storage       destinos (Fases 9, 9b, 9c e 11b): contrato StoragePro
 crates/panda-agent         serviço do Windows: instalação, pipe, filhos por pedido, monitor e tarefas automáticas
 apps/panda-cli             pandabackup-cli: paths, catalog, repo, snapshot, restore, monitor, history, destino, seguranca, auditoria, agente, agenda
 apps/panda-bandeja         pandabackup-bandeja: ícone na bandeja (estado do serviço e avisos do Windows)
-apps/desktop               Tauri 2 + React + TypeScript (tela de diagnóstico)
+apps/desktop               Tauri 2 + React + TypeScript (painel, backups, destinos; usa a CLI)
 tools/cdc-poc              prova de conceito da Fase 6 (medição dos tamanhos de pedaço; fora do app)
 .github/workflows/ci.yml   CI (Windows + cargo-deny)
 scripts/ci-local.ps1       mesmos passos do CI, localmente
@@ -73,6 +73,8 @@ Pré-requisitos e versões: `docs/ENVIRONMENT.md`.
 cargo test --workspace                 # testes Rust (gera também src/bindings do frontend)
 cd apps\desktop
 pnpm install --frozen-lockfile
+cargo build -p panda-cli                # a janela usa a CLI ao lado dela (target\debug)
+$env:PANDA_DEV_DATA_DIR = "D:\teste"  # opcional, só desenvolvimento: dados fora do %LOCALAPPDATA%
 pnpm tauri dev                         # app em modo desenvolvimento
 pnpm tauri build --no-bundle           # executável release em target\release\panda-backup.exe
 cd ..\..
@@ -82,6 +84,7 @@ cargo run -p panda-cli -- repo senha trocar D:\teste\repo  # também: redefinir,
 cargo run -p panda-cli -- snapshot create D:\teste\repo --dir C:\alguma\pasta
 cargo run -p panda-cli -- --vss sempre snapshot create D:\teste\repo --dir C:\alguma\pasta   # terminal como administrador: arquivos em uso pela cópia de sombra (padrão: --vss auto)
 cargo run -p panda-cli -- snapshot list D:\teste\repo
+cargo run -p panda-cli -- repo estatisticas D:\teste\repo   # tamanho, deduplicação e compressão (separadas)
 cargo run -p panda-cli -- repo verify D:\teste\repo --full
 cargo run -p panda-cli -- restore D:\teste\repo <snapshot> --to D:\teste\restaurado
 cargo run -p panda-cli -- monitor add D:\teste\repo --dir C:\alguma\pasta   # backup a cada alteração

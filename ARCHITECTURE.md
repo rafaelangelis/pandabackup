@@ -9,7 +9,10 @@ processo/serviço separado para sobreviver ao fechamento da janela.
 ## 2. Processos
 
 -   **Desktop UI:** Tauri 2 + React + TypeScript. Não possui acesso
-    direto irrestrito ao sistema de arquivos.
+    direto irrestrito ao sistema de arquivos. Fala com o motor rodando a
+    CLI empacotada ao lado dela (`--json`, lista fechada de pedidos,
+    progresso por `--progresso`; ADR-028), o mesmo caminho que funciona
+    antes e depois da adoção pelo serviço.
 -   **Engine/Worker:** serviço Windows ou processo em segundo plano com
     identidade de menor privilégio. Executa monitoramento, jobs e
     operações de armazenamento.

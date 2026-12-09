@@ -1,7 +1,9 @@
-//! Aplicativo desktop. Camada fina: inicializa pastas, logs, configuração e
-//! o catálogo, e expõe comandos tipados (ADR-009). Nenhuma lógica crítica de
-//! backup vive aqui (CLAUDE.md §6).
+//! Aplicativo desktop. Camada fina: inicializa pastas, logs e configuração,
+//! e expõe comandos tipados (ADR-009). Tudo o que mexe em catálogo e
+//! repositórios passa pela CLI ([`bridge`], Fase 12a). Nenhuma lógica
+//! crítica de backup vive aqui (CLAUDE.md §6).
 
+mod bridge;
 mod commands;
 mod state;
 
@@ -13,24 +15,14 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn run() {
     let (state, log_guard) = state::bootstrap();
     let state = Arc::new(state);
-    let opener = Arc::clone(&state);
-    let on_exit = Arc::clone(&state);
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(state)
-        .setup(move |_app| {
-            // O catálogo abre fora da thread da interface: a janela aparece
-            // imediatamente com o estado "abrindo".
-            std::thread::Builder::new()
-                .name("panda-catalog-open".into())
-                .spawn(move || opener.open_catalog())
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-            Ok(())
-        })
         .invoke_handler(tauri::generate_handler![
-            commands::get_diagnostics,
+            commands::get_app_info,
             commands::set_theme,
-            commands::verify_catalog,
+            commands::cli,
         ])
         .build(tauri::generate_context!());
 
@@ -43,13 +35,11 @@ pub fn run() {
         }
     };
 
-    // O laço de eventos do Tauri encerra o processo ao terminar; por isso o
-    // fechamento ordenado acontece no evento Exit: fecha o catálogo (faz o
-    // checkpoint do WAL) e esvazia a fila de logs antes de sair.
+    // O laço de eventos do Tauri encerra o processo ao terminar; por isso a
+    // fila de logs é esvaziada no evento Exit.
     let mut log_guard = log_guard;
     app.run(move |_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            on_exit.close_catalog();
             tracing::info!("aplicativo encerrado");
             drop(log_guard.take());
         }

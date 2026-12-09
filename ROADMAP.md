@@ -198,6 +198,21 @@ restauração, segurança, relatórios, temas, acessibilidade e animações.
 **Aceite:** toda ação visual chama funcionalidade real; estados refletem
 o motor; movimento reduzido respeitado.
 
+Dividida em três partes (plano aprovado em 2026-12-08):
+
+-   **12a (aprovada em 2026-12-09, ADR-028 aceito):** a janela fala
+    com o motor pela CLI empacotada; `--progresso`; `repo estatisticas`;
+    `snapshot list --catalogo`; menu lateral só com telas reais; temas e
+    intensidade de animação; Painel com dados reais; Meus backups
+    (criar repositório com chave de recuperação, pastas monitoradas,
+    backup agora com progresso); Destinos (cadastrar pasta/SFTP/S3,
+    enviar, conferir, remover); Aparência. Validada localmente (a CI da
+    GitHub segue recusando jobs por cobrança da conta).
+-   **12b:** linha do tempo, explorador, restauração.
+-   **12c:** segurança, relatórios, configurações (agenda, retenção,
+    serviço, VSS; como pedir elevação decidido aqui), revisão de
+    acessibilidade e animações.
+
 ## Fase "USN + R24" --- Journal e metadados NTFS
 
 **Entregas:** leitura do USN Journal pelo agente (retomada sem

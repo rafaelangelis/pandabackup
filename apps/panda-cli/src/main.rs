@@ -59,6 +59,12 @@ struct Cli {
     /// nunca: não usa.
     #[arg(long, global = true, value_enum, default_value_t = VssArg::Auto)]
     vss: VssArg,
+    /// Progresso das operações longas (backup, verificação, envio,
+    /// conferência, restauração) em linhas JSON na saída de erro:
+    /// `{"progress":{"stage":...,"done":...,"total":...,"bytes":...}}`.
+    /// Só contagens, nunca caminhos. Para a interface.
+    #[arg(long, global = true)]
+    progresso: bool,
     /// Não usa o serviço (`agente`) mesmo depois da adoção: trabalha com o
     /// catálogo local, como antes.
     #[arg(long, global = true)]
@@ -215,6 +221,19 @@ fn main() -> ExitCode {
         panda_fs_windows::vss::use_service_account();
     }
     let _ = VSS_MODE.set(vss);
+    if cli.progresso {
+        panda_repository::progress::set_sink(|p| {
+            if let Ok(line) = serde_json::to_string(&serde_json::json!({ "progress": p })) {
+                let mut err = std::io::stderr().lock();
+                let _ = std::io::Write::write_all(&mut err, line.as_bytes());
+                let _ = std::io::Write::write_all(
+                    &mut err, b"
+",
+                );
+                let _ = std::io::Write::flush(&mut err);
+            }
+        });
+    }
     secrets::configure(secrets::SecretOpts {
         stdin: cli.senha_stdin,
         recovery: cli.chave_recuperacao,

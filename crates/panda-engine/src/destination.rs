@@ -1219,6 +1219,33 @@ fn run_send(
         p.ensure_dir(&key(dir)?)?;
     }
     // 2. Chaves.
+    // Progresso real (Fase 12a): arquivos conferidos ou enviados de todos
+    // os que a cópia precisa ter.
+    let send_total = (usize::from(inv.header.is_some())
+        + inv.keys.len()
+        + inv.objects.len()
+        + inv.manifests.len()
+        + inv.commits.len()) as u64;
+    let tick = |r: &SendReport, finished: bool| {
+        let done = r.files_sent + r.files_already_there + u64::from(r.keys_replaced);
+        if finished {
+            panda_repository::progress::finish(
+                panda_repository::progress::Stage::Send,
+                done,
+                Some(send_total),
+                r.bytes_sent,
+                None,
+            );
+        } else {
+            panda_repository::progress::report(
+                panda_repository::progress::Stage::Send,
+                done,
+                Some(send_total),
+                r.bytes_sent,
+                None,
+            );
+        }
+    };
     let keys_before = report.keys_replaced;
     for f in &inv.keys {
         if f.class.is_mutable() {
@@ -1243,6 +1270,7 @@ fn run_send(
     // 3. Objetos e manifests.
     for f in inv.objects.iter().chain(&inv.manifests) {
         send_file(p, &header, f, &remote, report)?;
+        tick(report, false);
     }
     // 4. Commits: só se nada antes deu problema (um commit na cópia sem um
     // arquivo de que ele depende seria um snapshot falso).
@@ -1253,6 +1281,7 @@ fn run_send(
             report.commits_sent += report.files_sent - before;
         }
     }
+    tick(report, true);
     // Destino imutável: a trava de tudo o que está na cópia (inclusive os
     // blocos antigos, usados pelos snapshots novos) não pode vencer. A data
     // de antes do envio + a menor trava relida neste envio = a real.
@@ -1778,7 +1807,19 @@ pub fn verify_copy_with(
             .chain(&inv.objects)
             .chain(&inv.manifests)
             .chain(&inv.commits);
-        for f in all {
+        let check_total = (usize::from(inv.header.is_some())
+            + inv.keys.len()
+            + inv.objects.len()
+            + inv.manifests.len()
+            + inv.commits.len()) as u64;
+        for (i, f) in all.enumerate() {
+            panda_repository::progress::report(
+                panda_repository::progress::Stage::CopyCheck,
+                i as u64,
+                Some(check_total),
+                0,
+                None,
+            );
             match remote.get(&f.rel) {
                 None => check.not_yet_sent.push(f.rel.clone()),
                 // Fatias de chave mudam com a troca de senha: o envio
@@ -1810,6 +1851,13 @@ pub fn verify_copy_with(
                 }
             }
         }
+        panda_repository::progress::finish(
+            panda_repository::progress::Stage::CopyCheck,
+            check_total,
+            Some(check_total),
+            0,
+            None,
+        );
         let mut counts = SendReport {
             destination_id: String::new(),
             location: String::new(),

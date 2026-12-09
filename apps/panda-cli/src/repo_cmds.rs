@@ -52,6 +52,14 @@ pub enum RepoCmd {
     },
     /// Repositórios registrados no catálogo.
     List,
+    /// Tamanho e economia do repositório: soma das versões, conteúdo único
+    /// (depois da deduplicação) e gravado no disco (depois da compressão e
+    /// da criptografia). Abre o repositório (senha ou chave lembrada) e lê
+    /// os registros, sem decifrar o conteúdo dos arquivos.
+    Estatisticas {
+        /// Pasta do repositório.
+        repo: PathBuf,
+    },
     /// Coleta de lixo: remove os snapshots marcados cujo período de
     /// segurança venceu e tudo o que nenhum snapshot usa (inclusive sobras
     /// de backups interrompidos). As cópias (destinos) não são alteradas.
@@ -265,6 +273,11 @@ pub enum SnapshotCmd {
     List {
         /// Pasta do repositório.
         repo: PathBuf,
+        /// Só o que o catálogo registrou, sem abrir o repositório (sem
+        /// senha e sem sincronizar). Para telas de resumo; o repositório
+        /// precisa estar cadastrado.
+        #[arg(long)]
+        catalogo: bool,
     },
     /// Detalhes, arquivos, pastas e itens não copiados de um snapshot.
     Show {
@@ -355,6 +368,29 @@ pub(crate) fn open_repo(
         }
     }
     Ok(opened)
+}
+
+/// Mesmo caminho, sem diferença de barra, maiúscula ou barra final.
+fn same_location(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// Id do repositório cadastrado nesse caminho (sem abrir o repositório).
+fn registered_id(cat: &Catalog, path: &Path) -> Result<String, (&'static str, String)> {
+    let abs = std::path::absolute(path).map_err(|e| ("cli.path", e.to_string()))?;
+    let want = abs.to_string_lossy();
+    cat.repositories()
+        .map_err(cat_err)?
+        .into_iter()
+        .find(|r| same_location(&r.location, &want))
+        .map(|r| r.id)
+        .ok_or_else(|| {
+            (
+                "cli.repo_not_registered",
+                format!("{} não está cadastrado neste catálogo", path.display()),
+            )
+        })
 }
 
 /// Abre com as credenciais; chave lembrada recusada vira dica de esquecer.
@@ -475,6 +511,20 @@ pub fn run_repo(json: bool, dirs: &AppDirs, cmd: &RepoCmd) -> CmdResult {
             } else {
                 ExitCode::from(2)
             })
+        }
+        RepoCmd::Estatisticas { repo } => {
+            let opened = open_repo(json, &cat, repo)?;
+            let report = opened
+                .repo
+                .verify(VerifyLevel::Quick)
+                .map_err(|e| (e.code(), e.to_string()))?;
+            let st = RepoStats::from_report(&report);
+            if json {
+                print_json(&st);
+            } else {
+                print_stats(&st);
+            }
+            Ok(ExitCode::SUCCESS)
         }
         RepoCmd::List => {
             let repos = cat.repositories().map_err(cat_err)?;
@@ -665,9 +715,14 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
             }
             Ok(ExitCode::SUCCESS)
         }
-        SnapshotCmd::List { repo } => {
-            let opened = open_repo(json, &cat, repo)?;
-            let list = panda_engine::list_snapshots(&cat, &opened.repo).map_err(eng_err)?;
+        SnapshotCmd::List { repo, catalogo } => {
+            let list = if *catalogo {
+                let id = registered_id(&cat, repo)?;
+                cat.snapshots(&id).map_err(cat_err)?
+            } else {
+                let opened = open_repo(json, &cat, repo)?;
+                panda_engine::list_snapshots(&cat, &opened.repo).map_err(eng_err)?
+            };
             if json {
                 print_json(&list);
             } else {
@@ -1306,4 +1361,97 @@ fn init_repo(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Números de `repo estatisticas` (Fase 12a). Todos medidos na verificação
+/// rápida; nenhum estimado.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RepoStats {
+    pub repository_id: String,
+    /// Snapshots confirmados.
+    pub snapshots: u64,
+    /// Soma do tamanho de todas as versões (cada snapshot inteiro).
+    pub logical_bytes: u64,
+    /// Conteúdo único que os snapshots usam (cada bloco uma vez).
+    pub unique_bytes: u64,
+    /// O que esse conteúdo ocupa gravado (comprimido + cifrado).
+    pub stored_bytes: u64,
+    /// Tudo o que está na pasta de objetos (inclui o que nenhum snapshot
+    /// usa mais, até a coleta).
+    pub disk_object_bytes: u64,
+    /// `logical - unique`: o que não foi gravado de novo por já existir.
+    pub dedup_saved_bytes: u64,
+    /// `unique - stored`: negativo quando a sobrecarga da criptografia
+    /// (cabeçalho e autenticação de cada bloco) passa do ganho da
+    /// compressão (arquivos pequenos ou já comprimidos).
+    pub compression_saved_bytes: i64,
+    /// Problemas que a verificação rápida achou (detalhes: `repo verify`).
+    pub problems: u64,
+}
+
+impl RepoStats {
+    pub(crate) fn from_report(r: &panda_repository::VerifyReport) -> Self {
+        let snapshots = r
+            .snapshots
+            .iter()
+            .filter(|s| s.state == panda_repository::SnapshotState::Committed)
+            .count() as u64;
+        let problems =
+            (r.problems.len() + r.snapshots.iter().map(|s| s.problems.len()).sum::<usize>()) as u64;
+        let diff = i128::from(r.referenced_object_bytes) - i128::from(r.referenced_stored_bytes);
+        Self {
+            repository_id: r.repository_id.clone(),
+            snapshots,
+            logical_bytes: r.logical_bytes,
+            unique_bytes: r.referenced_object_bytes,
+            stored_bytes: r.referenced_stored_bytes,
+            disk_object_bytes: r.stored_object_bytes,
+            dedup_saved_bytes: r.logical_bytes.saturating_sub(r.referenced_object_bytes),
+            compression_saved_bytes: i64::try_from(diff).unwrap_or(if diff < 0 {
+                i64::MIN
+            } else {
+                i64::MAX
+            }),
+            problems,
+        }
+    }
+}
+
+fn print_stats(s: &RepoStats) {
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+    println!(
+        "Repositório {}: {} snapshot(s)",
+        s.repository_id, s.snapshots
+    );
+    println!(
+        "  Soma das versões:        {:>12.2} MiB  (cada snapshot inteiro)",
+        mib(s.logical_bytes)
+    );
+    println!(
+        "  Conteúdo único:          {:>12.2} MiB  (deduplicação economizou {:.2} MiB)",
+        mib(s.unique_bytes),
+        mib(s.dedup_saved_bytes)
+    );
+    let comp = s.compression_saved_bytes;
+    println!(
+        "  Gravado no disco:        {:>12.2} MiB  ({} {:.2} MiB)",
+        mib(s.stored_bytes),
+        if comp >= 0 {
+            "compressão economizou"
+        } else {
+            "a criptografia somou"
+        },
+        mib(comp.unsigned_abs())
+    );
+    println!(
+        "  Pasta de objetos:        {:>12.2} MiB  (inclui o que só sai na coleta)",
+        mib(s.disk_object_bytes)
+    );
+    if s.problems > 0 {
+        println!(
+            "ATENÇÃO: a verificação achou {} problema(s); rode `repo verify`.",
+            s.problems
+        );
+    }
 }

@@ -3,11 +3,13 @@
 //! português, sem segredos.
 
 use crate::SharedState;
-use crate::state::{CatalogDiag, ConfigDiag};
-use panda_catalog::VerifyReport;
+use crate::bridge::{self, BridgeError, CliRequest};
+use crate::state::ConfigDiag;
 use panda_config::Theme;
 use serde::Serialize;
+use serde_json::Value;
 use tauri::State;
+use tauri::ipc::Channel;
 use ts_rs::TS;
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -24,27 +26,33 @@ impl From<(String, String)> for CommandError {
     }
 }
 
+impl From<BridgeError> for CommandError {
+    fn from(e: BridgeError) -> Self {
+        Self {
+            code: e.code,
+            message: e.message,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct Diagnostics {
+pub struct AppInfo {
     pub app_version: String,
-    pub target_os: String,
-    pub target_arch: String,
     pub debug_build: bool,
     /// Pasta de dados do app (local; exibida só nesta máquina).
     pub data_dir: Option<String>,
     pub log_dir: Option<String>,
     pub config: ConfigDiag,
-    pub catalog: CatalogDiag,
+    /// A CLI está ao lado do app (sem ela, nada funciona).
+    pub cli_found: bool,
 }
 
 #[tauri::command]
-pub fn get_diagnostics(state: State<'_, SharedState>) -> Diagnostics {
-    Diagnostics {
+pub fn get_app_info(state: State<'_, SharedState>) -> AppInfo {
+    AppInfo {
         app_version: crate::APP_VERSION.into(),
-        target_os: std::env::consts::OS.into(),
-        target_arch: std::env::consts::ARCH.into(),
         debug_build: cfg!(debug_assertions),
         data_dir: state
             .dirs
@@ -53,7 +61,7 @@ pub fn get_diagnostics(state: State<'_, SharedState>) -> Diagnostics {
             .map(|d| d.root.display().to_string()),
         log_dir: state.log_dir.clone(),
         config: state.config_diag(),
-        catalog: state.catalog_diag(),
+        cli_found: bridge::cli_path().is_ok(),
     }
 }
 
@@ -62,32 +70,45 @@ pub fn set_theme(state: State<'_, SharedState>, theme: Theme) -> Result<ConfigDi
     state.set_theme(theme).map_err(CommandError::from)
 }
 
-/// Verificação completa do catálogo (integridade, HMAC de páginas, chaves
-/// estrangeiras, histórico de migrações). Roda fora da thread da interface.
+/// Resultado de um pedido à CLI.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CliResult {
+    #[ts(type = "unknown")]
+    pub data: Value,
+    /// Terminou com "problemas encontrados" (verificação, conferência).
+    pub problems: bool,
+}
+
+/// Roda um pedido da lista fechada ([`CliRequest`]) fora da thread da
+/// interface; o progresso chega pelo canal enquanto roda.
 #[tauri::command]
-pub async fn verify_catalog(state: State<'_, SharedState>) -> Result<VerifyReport, CommandError> {
-    let state = SharedState::clone(&state);
-    tauri::async_runtime::spawn_blocking(move || {
-        state
-            .with_catalog(|cat| {
-                let report = cat.verify();
-                if let Ok(r) = &report {
-                    let _ = cat.record_audit("catalog.verified", r.is_ok(), None);
-                }
-                report
-            })
-            .ok_or_else(|| CommandError {
-                code: "catalog.not_ready".into(),
-                message: "o catálogo ainda não está aberto".into(),
-            })?
-            .map_err(|e| CommandError {
-                code: e.code().into(),
-                message: e.to_string(),
-            })
+pub async fn cli(
+    request: CliRequest,
+    on_progress: Channel<Value>,
+) -> Result<CliResult, CommandError> {
+    // Só o nome da operação vai para o log (nunca os campos: senhas).
+    let op = request.name();
+    let plan = request.plan()?;
+    let exe = bridge::cli_path()?;
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        bridge::run(&exe, plan, |p| {
+            let _ = on_progress.send(p);
+        })
     })
     .await
     .map_err(|e| CommandError {
         code: "internal.task_failed".into(),
         message: e.to_string(),
-    })?
+    })?;
+    match &out {
+        Ok(o) => tracing::info!(op, problems = o.problems, "pedido à CLI"),
+        Err(e) => tracing::warn!(op, code = %e.code, "pedido à CLI falhou"),
+    }
+    let out = out?;
+    Ok(CliResult {
+        data: out.data,
+        problems: out.problems,
+    })
 }

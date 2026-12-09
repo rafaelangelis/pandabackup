@@ -188,6 +188,25 @@ expostos a provedores. Não usar nome de arquivo como object key.
     são recusadas pelo serviço.
 -   Riscos: R53, R98, R105–R107.
 
+### 7.4 Interface e motor (Fase 12a, ADR-028)
+
+-   A janela não abre o catálogo nem repositórios: roda a CLI da **própria
+    pasta do app** (nunca do PATH), sem shell, com uma lista fechada de
+    pedidos convertidos em argumentos fixos (caminhos absolutos,
+    identificadores conferidos, nada começando com `-`).
+-   Senhas e segredos só pela entrada padrão, zerados depois; o tipo dos
+    pedidos não tem `Debug` automático e o log registra só o nome da
+    operação. A tela não guarda senhas: a janela de senha vale para uma
+    operação.
+-   Progresso só com contagens (`--progresso`), nunca caminhos.
+-   Permissões da janela: núcleo do Tauri, os comandos do app e
+    `dialog:allow-open` (seletor de pastas). Sem fs, shell, opener ou
+    http; CSP inalterada.
+-   A chave de recuperação aparece uma vez, sem botão de copiar (evita o
+    histórico da área de transferência); a janela só fecha depois de o
+    usuário confirmar que guardou.
+-   Riscos: R108, R109.
+
 ## 8. Ransomware e imutabilidade
 
 Detecção por anomalias é heurística, não antivírus. Permitir pausa,

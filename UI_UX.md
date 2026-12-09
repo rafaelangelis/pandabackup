@@ -67,3 +67,28 @@ conteúdo.
 Navegação por teclado, foco visível, labels, contraste, escalonamento de
 fonte e mensagens de erro compreensíveis. Interface inicial em pt-BR,
 preparada para internacionalização.
+
+## 9. Estado da implementação (Fase 12a, ADR-028)
+
+-   Menu lateral com as telas que existem: Painel, Meus backups, Destinos
+    e Aparência. Linha do tempo, explorador e restauração entram na 12b;
+    segurança, relatórios e configurações na 12c.
+-   Painel: serviço, pastas monitoradas, último backup confirmado,
+    versões guardadas, fila local (alterações esperando backup), cópias
+    desatualizadas (destino com menos snapshots que o repositório) e
+    alertas de segurança. Cada indicador explica como é calculado
+    (dica). Tamanho e economia só depois de "Medir economia" (lê o
+    repositório): soma das versões, conteúdo único e gravado, em barras
+    na mesma escala a partir do zero; deduplicação e compressão
+    separadas, cada uma sobre a sua base, e a compressão negativa
+    explicada. Sem medir: "não medido".
+-   Progresso real: com total, barra proporcional; sem total (backup),
+    contagem que sobe e barra indeterminada, nunca porcentagem
+    inventada.
+-   Animações: Seguir o sistema (respeita `prefers-reduced-motion`),
+    Normal, Discreta, Sem animações. Nenhuma animação atrasa ação ou
+    esconde erro; brilho discreto só em indicador de erro.
+-   Ícones e gráfico desenhados à mão em SVG (sem bibliotecas).
+-   Ações destrutivas (parar de monitorar, remover destino) pedem
+    confirmação e dizem o que **não** é apagado.
+

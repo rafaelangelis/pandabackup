@@ -381,6 +381,13 @@ pub fn backup_folder(
         let seen = std::mem::take(&mut walk.seen_keys);
         let observer = walk.observer.take();
         let mut out = walk.out;
+        panda_repository::progress::finish(
+            panda_repository::progress::Stage::Backup,
+            out.files,
+            None,
+            out.bytes,
+            None,
+        );
         if walked.is_ok()
             && let Some(b) = &base
         {
@@ -834,6 +841,18 @@ fn times_of(meta: &Metadata) -> Times {
 }
 
 impl Walk<'_, '_, '_> {
+    /// Progresso real (Fase 12a): arquivos e bytes já no snapshot; o total
+    /// não é conhecido (a pasta é lida enquanto é percorrida).
+    fn progress(&self) {
+        panda_repository::progress::report(
+            panda_repository::progress::Stage::Backup,
+            self.out.files,
+            None,
+            self.out.bytes,
+            None,
+        );
+    }
+
     fn skip(&mut self, path: Vec<Name>, reason: SkipReason, detail: Option<String>) {
         let detail: Option<String> =
             detail.map(|d| d.chars().take(format::MAX_SKIP_DETAIL_CHARS).collect());
@@ -906,6 +925,7 @@ impl Walk<'_, '_, '_> {
                     Ok(a) => {
                         self.out.files += 1;
                         self.out.bytes += a.size;
+                        self.progress();
                     }
                     // Objeto ausente: este arquivo não é mantido (o
                     // snapshot-base já está degradado; a verificação acusa).
@@ -1049,6 +1069,7 @@ impl Walk<'_, '_, '_> {
                     }
                     self.out.files += 1;
                     self.out.bytes += added.size;
+                    self.progress();
                     self.out.unchanged += 1;
                     self.seen_keys.insert(key);
                     return Ok(None);
@@ -1089,6 +1110,7 @@ impl Walk<'_, '_, '_> {
                 }
                 self.out.files += 1;
                 self.out.bytes += added.size;
+                self.progress();
                 self.seen_keys.insert(key);
             }
             Err((reason, detail)) => {
@@ -1126,6 +1148,7 @@ impl Walk<'_, '_, '_> {
                     Ok(a) => {
                         self.out.files += 1;
                         self.out.bytes += a.size;
+                        self.progress();
                         self.out.kept_previous += 1;
                         self.seen_keys.insert(key.to_vec());
                         true

@@ -339,6 +339,14 @@ fn run(
 
     // 4. Conteúdo.
     let mut dirs: Vec<(PathBuf, &Entry)> = Vec::new();
+    // Progresso real (Fase 12a): arquivos e bytes conferidos de um total
+    // conhecido (o que foi selecionado).
+    let total_files = selected.iter().filter(|e| !e.is_dir()).count() as u64;
+    let total_bytes: u64 = selected
+        .iter()
+        .filter(|e| !e.is_dir())
+        .map(|e| e.size)
+        .sum();
     for entry in &selected {
         let rel = &entry.path[strip..];
         let target = job.ensure_parents(rel).map_err(fail)?;
@@ -348,8 +356,22 @@ fn run(
         } else {
             job.write_file(&target, entry).map_err(fail)?;
             job.faults.hit(RestorePoint::FileWritten).map_err(fail)?;
+            panda_repository::progress::report(
+                panda_repository::progress::Stage::Restore,
+                job.report.files,
+                Some(total_files),
+                job.report.bytes_verified,
+                Some(total_bytes),
+            );
         }
     }
+    panda_repository::progress::finish(
+        panda_repository::progress::Stage::Restore,
+        job.report.files,
+        Some(total_files),
+        job.report.bytes_verified,
+        Some(total_bytes),
+    );
     // 5. Metadados das pastas por último (gravar dentro delas muda as datas),
     //    das mais fundas para as mais rasas.
     for (path, entry) in dirs.iter().rev() {

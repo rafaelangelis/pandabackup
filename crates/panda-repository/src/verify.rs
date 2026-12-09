@@ -335,6 +335,7 @@ impl Repository {
                     ));
                 } else {
                     check.content_bytes_verified += size;
+                    crate::progress::add_bytes(crate::progress::Stage::Verify, size);
                 }
             }
         }
@@ -406,15 +407,35 @@ impl Repository {
         let mut refs = HashSet::new();
         let mut mrefs = HashSet::new();
         let mut sizes = HashMap::new();
-        for n in &names {
+        // Progresso: snapshots conferidos e bytes de conteúdo relidos e
+        // conferidos (só na verificação completa; a rápida não relê).
+        let total = Some(names.len() as u64);
+        let mut verified = 0u64;
+        crate::progress::report(crate::progress::Stage::Verify, 0, total, 0, None);
+        for (i, n) in names.iter().enumerate() {
             let check = self.check_snapshot_sizes(n, level, &mut refs, &mut mrefs, &mut sizes);
             if check.state == SnapshotState::Committed
                 && let Some(c) = &check.commit
             {
                 report.logical_bytes += c.logical_bytes;
             }
+            verified += check.content_bytes_verified;
             report.snapshots.push(check);
+            crate::progress::report(
+                crate::progress::Stage::Verify,
+                i as u64 + 1,
+                total,
+                verified,
+                None,
+            );
         }
+        crate::progress::finish(
+            crate::progress::Stage::Verify,
+            names.len() as u64,
+            total,
+            verified,
+            None,
+        );
 
         let scan = self.scan_objects()?;
         report.unexpected_files.extend(scan.unexpected);

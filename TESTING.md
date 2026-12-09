@@ -808,3 +808,17 @@ só tem a própria máquina; `\\localhost` passa pelo mesmo caminho do
 Windows, mas não testa domínio nem servidor NAS); R53 com cópias
 persistentes roda só na CI (spike, não na suíte), nunca na máquina do
 usuário.
+
+## 14. Fase 12a (ADR-028)
+
+| Área | O que é testado |
+|---|---|
+| Progresso (unidade) | avisos espaçados por etapa (estado isolado); bytes somados dentro de um item grande movem o último aviso, outra etapa não mexe, depois do fim nada é avisado; JSON em camelCase sem caminhos |
+| CLI (integração, `tests/interface.rs`) | `--progresso`: backup termina com `finished`, 3 arquivos e bytes exatos; só as chaves de contagem, nenhum nome de pasta ou arquivo na saída de erro; verificação 1 de 1; envio e conferência terminam com feito = total; sem a opção, nenhuma linha. `repo estatisticas`: sem senha `cli.secret_missing`, senha errada `repo.wrong_password`; vazio = zeros; dois snapshots iguais dobram a soma, não o único; arquivos iguais guardados uma vez; economia de compressão = único − gravado; texto mostra as duas economias separadas. `snapshot list --catalogo`: sem senha, aceita barras e maiúsculas diferentes, repositório não cadastrado dá `cli.repo_not_registered` |
+| Ponte (Rust, `apps/desktop/src-tauri/src/bridge/tests.rs`) | pedidos viram argumentos fixos e senhas vão só para a entrada padrão; operação desconhecida ou campo extra recusados; valores que virariam opção, caminhos relativos, identificadores inválidos, senha com quebra de linha, S3 sem https, SFTP sem `SHA256:` recusados; `Debug` não mostra segredos; **a CLI de verdade** numa pasta temporária: catálogo, repositório (chave de recuperação), backup sem senha recusado com código e sem a senha na mensagem, backup com senha e progresso final, estatísticas, lista; CLI ausente |
+| Interface (vitest, ponte simulada no formato da CLI) | menu só com as telas existentes; primeira vez só prepara o catálogo quando o usuário pede; CLI ausente avisada sem nenhum pedido; painel com dados reais e "não medido" antes de medir; senha pedida, senha errada avisada e janela limpa, senha certa mede; compressão negativa explicada; criar repositório (senhas diferentes bloqueiam, chave de recuperação só fecha depois de confirmar); backup com progresso sem porcentagem inventada; pausar e parar de monitorar com confirmação; envio, conferência com arquivo danificado vira erro, cadastro S3 só completo e com https, remover com confirmação; falha de um repositório vira aviso; tema e intensidade das animações |
+| Demonstração manual (compilação de desenvolvimento, `PANDA_DEV_DATA_DIR` numa pasta de teste) | painel com dados reais, medição de economia, Meus backups, envio real com resultado, conferência completa com barra de progresso, tema escuro, senha errada e certa num repositório sem chave lembrada |
+
+Não coberto automaticamente: clique de ponta a ponta na janela real
+(WebDriver fica para depois; a demonstração foi manual), o seletor de
+pastas nativo (simulado nos testes).

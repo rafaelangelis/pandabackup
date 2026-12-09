@@ -1,86 +1,139 @@
 import { useEffect, useState } from "react";
 import { api, describeError } from "./api";
-import type { Diagnostics } from "./bindings/Diagnostics";
-import type { Theme } from "./bindings/Theme";
+import type { AppInfo } from "./bindings/AppInfo";
+import type { CatalogStatus } from "./cliTypes";
+import { Sidebar, type Page } from "./components/Sidebar";
+import { applyMotion, loadMotion, saveMotion, type Motion } from "./motion";
+import { Appearance } from "./pages/Appearance";
+import { Backups } from "./pages/Backups";
+import { Dashboard } from "./pages/Dashboard";
+import { Destinations } from "./pages/Destinations";
 import { applyTheme } from "./theme";
-import { CatalogCard } from "./components/CatalogCard";
-import { AppCard } from "./components/AppCard";
-import { ThemeCard } from "./components/ThemeCard";
-import pandaLogo from "./assets/panda.png";
 
-/** Intervalo de consulta enquanto o catálogo ainda está abrindo. */
-export const OPENING_POLL_MS = 400;
+type Catalog = "checking" | "missing" | "ready" | { error: string };
 
 export function App() {
-  const [diag, setDiag] = useState<Diagnostics | null>(null);
+  const [info, setInfo] = useState<AppInfo | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [catalog, setCatalog] = useState<Catalog>("checking");
+  const [page, setPage] = useState<Page>("dashboard");
+  const [motion, setMotion] = useState<Motion>(loadMotion);
+  const [preparing, setPreparing] = useState(false);
 
-  // Assinatura do estado real: consulta uma vez e, enquanto o catálogo
-  // estiver abrindo em segundo plano, consulta de novo a cada intervalo.
   useEffect(() => {
     let cancelled = false;
-    let timer: number | undefined;
-    const tick = async () => {
-      try {
-        const next = await api.getDiagnostics();
+    api
+      .getAppInfo()
+      .then((i) => {
         if (cancelled) return;
-        setDiag(next);
-        setLoadError(null);
-        if (next.catalog.state === "opening") {
-          timer = window.setTimeout(() => void tick(), OPENING_POLL_MS);
-        }
-      } catch (e) {
+        setInfo(i);
+        if (!i.cliFound) return;
+        return api.cli({ op: "catalogStatus" }).then((r) => {
+          if (cancelled) return;
+          const st = r.data as CatalogStatus;
+          setCatalog(st.state === "notInitialized" ? "missing" : "ready");
+        });
+      })
+      .catch((e: unknown) => {
         if (!cancelled) setLoadError(describeError(e));
-      }
-    };
-    void tick();
+      });
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
     };
   }, []);
 
-  const theme: Theme = diag?.config.theme ?? "system";
+  const theme = info?.config.theme ?? "system";
   useEffect(() => applyTheme(theme), [theme]);
+  useEffect(() => applyMotion(motion), [motion]);
+
+  const prepare = async () => {
+    setPreparing(true);
+    try {
+      await api.cli({ op: "catalogInit" });
+      setCatalog("ready");
+    } catch (e) {
+      setCatalog({ error: describeError(e) });
+    } finally {
+      setPreparing(false);
+    }
+  };
+
+  let body;
+  if (loadError) {
+    body = (
+      <div className="alert alert-error" role="alert">
+        Não foi possível iniciar a interface: {loadError}
+      </div>
+    );
+  } else if (!info) {
+    body = <p aria-live="polite">Carregando…</p>;
+  } else if (!info.cliFound) {
+    body = (
+      <div className="alert alert-error" role="alert">
+        O programa de linha de comando (pandabackup-cli.exe) não está na pasta
+        do aplicativo. Reinstale o PANDA BACKUP.
+      </div>
+    );
+  } else if (catalog === "checking") {
+    body = <p aria-live="polite">Carregando…</p>;
+  } else if (typeof catalog === "object") {
+    body = (
+      <div className="alert alert-error" role="alert">
+        Não foi possível preparar o catálogo: {catalog.error}
+      </div>
+    );
+  } else if (catalog === "missing") {
+    body = (
+      <section className="card welcome">
+        <h1>Bem-vindo ao PANDA BACKUP</h1>
+        <p>
+          Para começar, o aplicativo prepara o catálogo: um banco de dados
+          cifrado, nesta conta do Windows, que lembra os repositórios, as pastas
+          e os destinos. Nada é enviado para fora deste computador.
+        </p>
+        <button
+          type="button"
+          className="btn"
+          disabled={preparing}
+          onClick={() => void prepare()}
+        >
+          {preparing ? "Preparando…" : "Preparar"}
+        </button>
+      </section>
+    );
+  } else if (page === "dashboard") {
+    body = <Dashboard />;
+  } else if (page === "backups") {
+    body = <Backups />;
+  } else if (page === "destinations") {
+    body = <Destinations />;
+  } else {
+    body = (
+      <Appearance
+        info={info}
+        motion={motion}
+        onTheme={(config) => {
+          setInfo((i) => (i ? { ...i, config } : i));
+        }}
+        onMotion={(m) => {
+          saveMotion(m);
+          setMotion(m);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="shell">
-      <header className="topbar">
-        <img src={pandaLogo} alt="" className="brand-logo" width={40} height={40} />
-        <div>
-          <h1 className="brand-title">PANDA BACKUP</h1>
-          <p className="brand-subtitle">Fundação do sistema — diagnóstico</p>
+      <Sidebar
+        page={page}
+        onNavigate={setPage}
+        version={info?.appVersion ?? null}
+      />
+      <main className="content" aria-busy={info === null}>
+        <div key={page} className="page-enter">
+          {body}
         </div>
-      </header>
-
-      <main className="content" aria-busy={diag === null}>
-        <p className="notice">
-          Esta versão contém a base técnica e um repositório experimental, cifrado e protegido por
-          senha (ainda sem revisão profissional da criptografia), com backup de pastas, restauração,
-          monitoramento contínuo, versões por arquivo, linha do tempo e deduplicação por pedaços
-          disponíveis só pela linha de comando (Fase 7). Ainda não há telas de backup.
-        </p>
-
-        {loadError && (
-          <div className="alert alert-error" role="alert">
-            Não foi possível consultar o aplicativo: {loadError}
-          </div>
-        )}
-
-        {diag === null && !loadError && <p aria-live="polite">Carregando…</p>}
-
-        {diag && (
-          <div className="grid">
-            <CatalogCard catalog={diag.catalog} />
-            <ThemeCard
-              config={diag.config}
-              onChanged={(config) => {
-                setDiag((d) => (d ? { ...d, config } : d));
-              }}
-            />
-            <AppCard diag={diag} />
-          </div>
-        )}
       </main>
     </div>
   );

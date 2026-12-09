@@ -1,153 +1,475 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { Diagnostics } from "./bindings/Diagnostics";
-import type { CatalogDiag } from "./bindings/CatalogDiag";
-import type { ConfigDiag } from "./bindings/ConfigDiag";
-import type { VerifyReport } from "./bindings/VerifyReport";
+import type { CliRequest } from "./bindings/CliRequest";
+import {
+  APP_INFO,
+  CliFailure,
+  defaultHandler,
+  DEST,
+  makeInvoke,
+  REPO,
+  type Handler,
+} from "./test/fakeBackend";
 
-const invoke = vi.fn();
+const state: { handler: Handler; calls: CliRequest[]; info?: unknown } = {
+  handler: defaultHandler(),
+  calls: [],
+};
+const invoke = makeInvoke(state);
+const pick = vi.fn<() => Promise<string | null>>();
+
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, args?: unknown) => invoke(cmd, args) as Promise<unknown>,
+  invoke: (cmd: string, args?: Record<string, unknown>) => invoke(cmd, args),
+  Channel: class {
+    onmessage?: (p: unknown) => void;
+  },
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: () => pick(),
 }));
 
-const { App, OPENING_POLL_MS } = await import("./App");
+const { App } = await import("./App");
 
-const READY: CatalogDiag = {
-  state: "ready",
-  catalogId: "8d1e5f3a-6b2c-4e0f-9a7d-1c2b3d4e5f60",
-  createdAt: "2026-12-04T03:00:00.000000Z",
-  schemaVersion: 1,
-  report: {
-    created: true,
-    keyCreated: true,
-    migrationsApplied: [1],
-    preMigrationBackup: null,
-    schemaVersion: 1,
-  },
-};
-
-function diag(catalog: CatalogDiag, config: Partial<ConfigDiag> = {}): Diagnostics {
-  return {
-    appVersion: "0.1.0",
-    targetOs: "windows",
-    targetArch: "x86_64",
-    debugBuild: false,
-    dataDir: "C:\\Dados\\PandaBackup",
-    logDir: "C:\\Dados\\PandaBackup\\logs",
-    config: { theme: "system", writable: true, problem: null, ...config },
-    catalog,
-  };
+function ops() {
+  return state.calls.map((c) => c.op);
 }
 
-const OK_REPORT: VerifyReport = {
-  integrityProblems: [],
-  cipherProblems: [],
-  foreignKeyViolations: 0,
-  migrationProblem: null,
-};
+function text(el: Element | null | undefined): string {
+  return el?.textContent ?? "";
+}
+
+function disabled(el: HTMLElement): boolean {
+  return (el as HTMLButtonElement).disabled;
+}
 
 beforeEach(() => {
-  invoke.mockReset();
+  state.handler = defaultHandler();
+  state.calls = [];
+  delete state.info;
+  invoke.mockClear();
+  pick.mockReset();
+  window.localStorage.clear();
 });
 
 afterEach(() => {
   cleanup();
-  vi.useRealTimers();
 });
 
 describe("App", () => {
-  it("consulta de novo enquanto o catálogo abre e mostra o estado real ao final", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    invoke
-      .mockResolvedValueOnce(diag({ state: "opening" }))
-      .mockResolvedValueOnce(diag(READY));
-
+  it("mostra só as telas que existem", async () => {
     render(<App />);
-    expect(await screen.findByText("Abrindo")).toBeTruthy();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(OPENING_POLL_MS + 10);
+    const nav = await screen.findByRole("navigation", {
+      name: "Menu principal",
     });
-    expect(await screen.findByText("Pronto")).toBeTruthy();
-    expect(screen.getByText(READY.catalogId)).toBeTruthy();
-    expect(screen.getByText("Catálogo criado agora.")).toBeTruthy();
+    const items = within(nav)
+      .getAllByRole("button")
+      .map((b) => b.textContent);
+    expect(items).toEqual(["Painel", "Meus backups", "Destinos", "Aparência"]);
+    expect(
+      within(nav)
+        .getByRole("button", { name: "Painel" })
+        .getAttribute("aria-current"),
+    ).toBe("page");
+  });
 
-    // Parou de consultar depois de pronto.
-    const calls = invoke.mock.calls.length;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(OPENING_POLL_MS * 5);
+  it("primeira vez: prepara o catálogo só quando o usuário pede", async () => {
+    let ready = false;
+    state.handler = defaultHandler({
+      catalogStatus: () =>
+        ready ? { state: "upToDate" } : { state: "notInitialized" },
+      catalogInit: () => {
+        ready = true;
+        return { created: true };
+      },
     });
-    expect(invoke.mock.calls.length).toBe(calls);
+    render(<App />);
+    const btn = await screen.findByRole("button", { name: "Preparar" });
+    expect(ops()).not.toContain("catalogInit");
+    await userEvent.click(btn);
+    await screen.findByRole("heading", { name: "Painel" });
+    expect(ops()).toContain("catalogInit");
   });
 
-  it("mostra erro do catálogo com código", async () => {
-    invoke.mockResolvedValueOnce(
-      diag({ state: "failed", code: "catalog.key_missing", message: "chave não encontrada" }),
+  it("avisa quando a CLI não está ao lado do app", async () => {
+    state.info = { ...APP_INFO, cliFound: false };
+    render(<App />);
+    expect(text(await screen.findByRole("alert"))).toContain(
+      "pandabackup-cli.exe",
     );
-    render(<App />);
-    expect(await screen.findByText("chave não encontrada")).toBeTruthy();
-    expect(screen.getByText("Código: catalog.key_missing")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /verificar/i })).toBeNull();
+    expect(state.calls).toEqual([]);
   });
+});
 
-  it("mostra falha ao consultar o aplicativo", async () => {
-    invoke.mockRejectedValueOnce({ code: "x.y", message: "IPC indisponível" });
+describe("Painel", () => {
+  it("mostra dados reais e 'não medido' antes de medir a economia", async () => {
     render(<App />);
-    expect(await screen.findByText(/IPC indisponível \[x\.y\]/)).toBeTruthy();
-  });
-
-  it("executa a verificação real e exibe o resultado", async () => {
-    invoke.mockImplementation((cmd: string) =>
-      Promise.resolve(cmd === "verify_catalog" ? OK_REPORT : diag(READY)),
+    await screen.findByText("Pastas monitoradas");
+    expect(text(screen.getByText("Versões guardadas").parentElement)).toContain(
+      "1",
     );
-    render(<App />);
-    const button = await screen.findByRole("button", { name: "Verificar integridade agora" });
-    await userEvent.click(button);
-    expect(await screen.findByText(/sem problemas/)).toBeTruthy();
-    expect(invoke).toHaveBeenCalledWith("verify_catalog", undefined);
+    expect(text(screen.getByText("Fila local").parentElement)).toContain("3");
+    expect(
+      text(screen.getByText("Cópias desatualizadas").parentElement),
+    ).toContain("1 de 1");
+    expect(
+      screen.getByText(/Deduplicação e compressão: não medido/),
+    ).toBeTruthy();
+    expect(ops()).not.toContain("repoStats");
   });
 
-  it("lista os problemas encontrados pela verificação", async () => {
-    invoke.mockImplementation((cmd: string) =>
-      Promise.resolve(
-        cmd === "verify_catalog"
-          ? { ...OK_REPORT, cipherProblems: ["HMAC inválido na página 3"] }
-          : diag(READY),
+  it("pede a senha quando o repositório não tem a chave lembrada e mede", async () => {
+    const seen: (string | null)[] = [];
+    state.handler = defaultHandler({
+      repoStats: (req) => {
+        const pw = req.op === "repoStats" ? req.password : null;
+        seen.push(pw);
+        if (pw === null)
+          throw new CliFailure("cli.secret_missing", "faltou a senha");
+        if (pw !== "senha-certa-123")
+          throw new CliFailure("repo.wrong_password", "senha incorreta");
+        return {
+          repositoryId: REPO.id,
+          snapshots: 2,
+          logicalBytes: 4096,
+          uniqueBytes: 1024,
+          storedBytes: 512,
+          diskObjectBytes: 512,
+          dedupSavedBytes: 3072,
+          compressionSavedBytes: 512,
+          problems: 0,
+        };
+      },
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: "Medir economia" }),
+    );
+    const dlg = await screen.findByRole("dialog", {
+      name: "Senha do repositório",
+    });
+    await user.type(within(dlg).getByLabelText("Senha"), "errada");
+    await user.click(within(dlg).getByRole("button", { name: "Continuar" }));
+    const again = await screen.findByRole("dialog", {
+      name: "Senha do repositório",
+    });
+    expect(text(within(again).getByRole("alert"))).toContain("Senha incorreta");
+    await user.type(within(again).getByLabelText("Senha"), "senha-certa-123");
+    await user.click(within(again).getByRole("button", { name: "Continuar" }));
+    expect(
+      await screen.findByText(
+        /não gravados de novo \(75% da soma das versões\)/,
       ),
-    );
-    render(<App />);
-    await userEvent.click(await screen.findByRole("button", { name: /verificar/i }));
-    expect(await screen.findByText("HMAC inválido na página 3")).toBeTruthy();
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/512 bytes a menos \(50% do conteúdo único\)/),
+    ).toBeTruthy();
+    expect(screen.getByText(/As duas economias não se somam/)).toBeTruthy();
+    expect(seen).toEqual([null, "errada", "senha-certa-123"]);
   });
 
-  it("altera o tema chamando o comando e aplica no documento", async () => {
-    invoke.mockImplementation((cmd: string, args?: { theme?: string }) =>
-      Promise.resolve(
-        cmd === "set_theme"
-          ? { theme: args?.theme, writable: true, problem: null }
-          : diag(READY, { theme: "light" }),
-      ),
-    );
+  it("explica quando a criptografia soma mais do que a compressão tira", async () => {
+    state.handler = defaultHandler({
+      repoStats: () => ({
+        repositoryId: REPO.id,
+        snapshots: 1,
+        logicalBytes: 12,
+        uniqueBytes: 6,
+        storedBytes: 102,
+        diskObjectBytes: 102,
+        dedupSavedBytes: 6,
+        compressionSavedBytes: -96,
+        problems: 0,
+      }),
+    });
     render(<App />);
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Medir economia" }),
+    );
+    expect(
+      await screen.findByText(/a criptografia somou 96 bytes/),
+    ).toBeTruthy();
+  });
+});
+
+describe("Meus backups", () => {
+  async function open() {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: "Meus backups" }),
+    );
+    await screen.findByRole("heading", { name: "Meus backups" });
+    return user;
+  }
+
+  it("cria repositório: senha duas vezes e chave de recuperação mostrada uma vez", async () => {
+    state.handler = defaultHandler({
+      repoInit: () => ({
+        recoveryKey: "AAAA-BBBB-CCCC",
+        remembered: true,
+        warnings: [],
+      }),
+    });
+    pick.mockResolvedValue("E:\\Novo");
+    const user = await open();
+    await user.click(screen.getByRole("button", { name: "Novo repositório" }));
+    const dlg = await screen.findByRole("dialog", { name: "Novo repositório" });
+    await user.click(within(dlg).getByRole("button", { name: "Escolher…" }));
+    await user.type(within(dlg).getByLabelText("Senha"), "uma-senha-longa");
+    await user.type(
+      within(dlg).getByLabelText("Repita a senha"),
+      "outra-senha-xx",
+    );
+    const create = within(dlg).getByRole("button", {
+      name: "Criar repositório",
+    });
+    expect(disabled(create)).toBe(true);
+    expect(
+      within(dlg).getByText("As duas senhas não são iguais."),
+    ).toBeTruthy();
+    await user.clear(within(dlg).getByLabelText("Repita a senha"));
+    await user.type(
+      within(dlg).getByLabelText("Repita a senha"),
+      "uma-senha-longa",
+    );
+    await user.click(create);
+    const keyDlg = await screen.findByRole("dialog", {
+      name: "Chave de recuperação",
+    });
+    expect(within(keyDlg).getByText("AAAA-BBBB-CCCC")).toBeTruthy();
+    // Não fecha sem confirmar que guardou (nem pelo X).
+    expect(within(keyDlg).queryByRole("button", { name: "Fechar" })).toBeNull();
+    const done = within(keyDlg).getByRole("button", { name: "Concluir" });
+    expect(disabled(done)).toBe(true);
+    await user.click(within(keyDlg).getByRole("checkbox"));
+    await user.click(done);
     await waitFor(() => {
-      expect(document.documentElement.dataset["theme"]).toBe("light");
+      expect(screen.queryByRole("dialog")).toBeNull();
     });
-    await userEvent.click(await screen.findByLabelText("Escuro"));
-    expect(invoke).toHaveBeenCalledWith("set_theme", { theme: "dark" });
+    const req = state.calls.find((c) => c.op === "repoInit");
+    expect(req).toEqual({
+      op: "repoInit",
+      path: "E:\\Novo",
+      password: "uma-senha-longa",
+      remember: true,
+    });
+  });
+
+  it("backup agora mostra o progresso real e o resultado", async () => {
+    let finish: (() => void) | undefined;
+    state.handler = defaultHandler({
+      snapshotCreate: (_req, progress) =>
+        new Promise((resolve) => {
+          progress({
+            stage: "backup",
+            done: 7,
+            total: null,
+            bytes: 2048,
+            totalBytes: null,
+            finished: false,
+          });
+          finish = () => {
+            resolve({ snapshotId: "0123456789abcdef" });
+          };
+        }),
+    });
+    const user = await open();
+    await user.click(screen.getByRole("button", { name: "Backup agora" }));
+    const bar = await screen.findByRole("progressbar", {
+      name: "Fazendo backup",
+    });
+    expect(bar.getAttribute("aria-valuetext")).toBe("7 arquivo(s) · 2 KB");
+    // Sem total conhecido: nenhuma porcentagem inventada.
+    expect(bar.hasAttribute("aria-valuenow")).toBe(false);
+    finish?.();
+    expect(
+      await screen.findByText(
+        /Backup concluído e confirmado \(snapshot 01234567\)/,
+      ),
+    ).toBeTruthy();
+  });
+
+  it("pausar e parar de monitorar (com confirmação)", async () => {
+    const user = await open();
+    await user.click(screen.getByRole("button", { name: "Pausar" }));
+    await waitFor(() => {
+      expect(ops()).toContain("monitorPause");
+    });
+    await user.click(
+      screen.getByRole("button", { name: /Parar de monitorar C:\\Docs/ }),
+    );
+    const dlg = await screen.findByRole("dialog", {
+      name: "Parar de monitorar?",
+    });
+    expect(text(dlg)).toContain("Nenhum backup já feito é apagado");
+    await user.click(within(dlg).getByRole("button", { name: "Cancelar" }));
+    expect(ops()).not.toContain("monitorRemove");
+    await user.click(
+      screen.getByRole("button", { name: /Parar de monitorar C:\\Docs/ }),
+    );
+    await user.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Parar de monitorar",
+      }),
+    );
+    await waitFor(() => {
+      expect(ops()).toContain("monitorRemove");
+    });
+  });
+});
+
+describe("Destinos", () => {
+  async function open() {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Destinos" }));
+    await screen.findByRole("heading", { name: "Destinos" });
+    return user;
+  }
+
+  it("envia e mostra o resultado", async () => {
+    state.handler = defaultHandler({
+      destSend: (_req, progress) => {
+        progress({
+          stage: "send",
+          done: 5,
+          total: 10,
+          bytes: 0,
+          totalBytes: null,
+          finished: false,
+        });
+        return {
+          result: "ok",
+          filesSent: 10,
+          bytesSent: 3000,
+          filesAlreadyThere: 0,
+          snapshotsOnCopy: 1,
+          problems: [],
+        };
+      },
+    });
+    const user = await open();
+    expect(screen.getByText("Nunca enviado")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Enviar agora" }));
+    expect(
+      await screen.findByText(/Cópia em dia: 10 arquivo\(s\) enviado\(s\)/),
+    ).toBeTruthy();
+    expect(state.calls).toContainEqual({ op: "destSend", id: DEST.id });
+  });
+
+  it("conferência que acha arquivo danificado vira erro visível", async () => {
+    state.handler = defaultHandler({
+      destVerify: () => ({
+        notYetSent: [],
+        sizeMismatch: [],
+        corrupt: ["objects/ab/abcd"],
+        keysOutdated: [],
+        snapshotsOnCopy: 1,
+      }),
+    });
+    const user = await open();
+    await user.click(screen.getByRole("button", { name: "Conferir" }));
+    expect(
+      await screen.findByText(/1 arquivo\(s\) danificado\(s\)/),
+    ).toBeTruthy();
+    expect(state.calls).toContainEqual({
+      op: "destVerify",
+      id: DEST.id,
+      full: false,
+      password: null,
+    });
+  });
+
+  it("cadastra destino S3 só com os campos completos", async () => {
+    const user = await open();
+    await user.click(screen.getByRole("button", { name: "Novo destino" }));
+    const dlg = await screen.findByRole("dialog", { name: "Novo destino" });
+    await user.click(within(dlg).getByRole("radio", { name: "Bucket S3" }));
+    const save = within(dlg).getByRole("button", { name: "Cadastrar" });
+    await user.type(
+      within(dlg).getByLabelText("Endereço do bucket"),
+      "http://inseguro",
+    );
+    expect(disabled(save)).toBe(true);
+    await user.clear(within(dlg).getByLabelText("Endereço do bucket"));
+    await user.type(
+      within(dlg).getByLabelText("Endereço do bucket"),
+      "https://s3.exemplo.com/b/pc1",
+    );
+    await user.type(within(dlg).getByLabelText("Região"), "us-east-1");
+    await user.type(within(dlg).getByLabelText("Chave de acesso"), "AKIA123");
+    await user.type(
+      within(dlg).getByLabelText("Segredo da chave de acesso"),
+      "segredo",
+    );
+    await user.type(
+      within(dlg).getByLabelText(/Imutável por quantos dias/),
+      "30",
+    );
+    await user.click(save);
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect(state.calls).toContainEqual({
+      op: "destAddS3",
+      repo: REPO.location,
+      url: "https://s3.exemplo.com/b/pc1",
+      region: "us-east-1",
+      accessKey: "AKIA123",
+      addressing: null,
+      immutableDays: 30,
+      secret: "segredo",
+    });
+  });
+
+  it("remover pede confirmação e diz que a cópia não é apagada", async () => {
+    const user = await open();
+    await user.click(screen.getByRole("button", { name: /Remover o destino/ }));
+    const dlg = await screen.findByRole("dialog", { name: "Remover destino?" });
+    expect(text(dlg)).toContain("A cópia que já está lá não é apagada");
+    await user.click(
+      within(dlg).getByRole("button", { name: "Remover cadastro" }),
+    );
+    await waitFor(() => {
+      expect(state.calls).toContainEqual({ op: "destRemove", id: DEST.id });
+    });
+  });
+});
+
+describe("Aparência", () => {
+  it("troca tema e intensidade das animações", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Aparência" }));
+    await user.click(await screen.findByRole("radio", { name: "Escuro" }));
     await waitFor(() => {
       expect(document.documentElement.dataset["theme"]).toBe("dark");
     });
+    await user.click(screen.getByRole("radio", { name: "Sem animações" }));
+    expect(document.documentElement.dataset["motion"]).toBe("none");
+    expect(window.localStorage.getItem("panda.motion")).toBe("none");
   });
+});
 
-  it("bloqueia a troca de tema quando a configuração é inválida", async () => {
-    invoke.mockResolvedValueOnce(
-      diag(READY, { writable: false, problem: "arquivo inválido: linha 2" }),
-    );
+describe("Falha parcial", () => {
+  it("versões de um repositório ilegíveis viram aviso, não zero nem tela vazia", async () => {
+    state.handler = defaultHandler({
+      snapshotList: () => {
+        throw new CliFailure("cli.repo_not_registered", "não está cadastrado");
+      },
+    });
     render(<App />);
-    expect(await screen.findByText("arquivo inválido: linha 2")).toBeTruthy();
-    const dark = screen.getByLabelText<HTMLInputElement>("Escuro");
-    // Desabilitado via <fieldset disabled>.
-    expect(dark.matches(":disabled")).toBe(true);
+    expect(
+      await screen.findByText(/Versões não lidas: não está cadastrado/),
+    ).toBeTruthy();
+    expect(screen.getByText("Pastas monitoradas")).toBeTruthy();
   });
 });

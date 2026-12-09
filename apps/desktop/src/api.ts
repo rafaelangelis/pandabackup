@@ -1,16 +1,35 @@
-// Fachada tipada dos comandos Tauri (ADR-009). Os tipos vêm de
-// src/bindings/, gerados do Rust pelo ts-rs — não edite à mão.
-import { invoke } from "@tauri-apps/api/core";
+// Fachada tipada dos comandos Tauri (ADR-009, ADR-028). Os tipos dos
+// comandos vêm de src/bindings/ (gerados do Rust pelo ts-rs); os formatos
+// do JSON da CLI estão em ./cliTypes.ts.
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import type { AppInfo } from "./bindings/AppInfo";
+import type { CliRequest } from "./bindings/CliRequest";
+import type { CliResult } from "./bindings/CliResult";
 import type { CommandError } from "./bindings/CommandError";
 import type { ConfigDiag } from "./bindings/ConfigDiag";
-import type { Diagnostics } from "./bindings/Diagnostics";
 import type { Theme } from "./bindings/Theme";
-import type { VerifyReport } from "./bindings/VerifyReport";
+import type { Progress } from "./cliTypes";
 
 export const api = {
-  getDiagnostics: () => invoke<Diagnostics>("get_diagnostics"),
+  getAppInfo: () => invoke<AppInfo>("get_app_info"),
   setTheme: (theme: Theme) => invoke<ConfigDiag>("set_theme", { theme }),
-  verifyCatalog: () => invoke<VerifyReport>("verify_catalog"),
+  /** Pedido da lista fechada à CLI; o progresso chega enquanto roda. */
+  cli: (request: CliRequest, onProgress?: (p: Progress) => void) => {
+    const channel = new Channel<Progress>();
+    if (onProgress) channel.onmessage = onProgress;
+    return invoke<CliResult>("cli", { request, onProgress: channel });
+  },
+  /** Janela nativa de escolher pasta; `null` se cancelada. */
+  pickFolder: async (title: string): Promise<string | null> => {
+    const r = await open({ directory: true, multiple: false, title });
+    return typeof r === "string" ? r : null;
+  },
+  /** Janela nativa de escolher arquivo; `null` se cancelada. */
+  pickFile: async (title: string): Promise<string | null> => {
+    const r = await open({ directory: false, multiple: false, title });
+    return typeof r === "string" ? r : null;
+  },
 };
 
 export function isCommandError(e: unknown): e is CommandError {
@@ -27,4 +46,12 @@ export function describeError(e: unknown): string {
   if (isCommandError(e)) return `${e.message} [${e.code}]`;
   if (e instanceof Error) return e.message;
   return String(e);
+}
+
+/** A operação precisa da senha do repositório (não lembrada ou errada). */
+export function needsPassword(e: unknown): boolean {
+  return (
+    isCommandError(e) &&
+    (e.code === "cli.secret_missing" || e.code === "repo.wrong_password")
+  );
 }

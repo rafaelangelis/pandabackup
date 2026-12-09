@@ -2,7 +2,10 @@ import type { Theme } from "./bindings/Theme";
 
 export type ResolvedTheme = "light" | "dark";
 
-export function resolveTheme(pref: Theme, systemPrefersDark: boolean): ResolvedTheme {
+export function resolveTheme(
+  pref: Theme,
+  systemPrefersDark: boolean,
+): ResolvedTheme {
   if (pref === "system") return systemPrefersDark ? "dark" : "light";
   return pref;
 }
@@ -10,7 +13,10 @@ export function resolveTheme(pref: Theme, systemPrefersDark: boolean): ResolvedT
 const DARK_QUERY = "(prefers-color-scheme: dark)";
 
 export function systemPrefersDark(): boolean {
-  return typeof window.matchMedia === "function" && window.matchMedia(DARK_QUERY).matches;
+  return (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia(DARK_QUERY).matches
+  );
 }
 
 /** Aplica o tema no <html> e acompanha mudanças do sistema quando "system". */

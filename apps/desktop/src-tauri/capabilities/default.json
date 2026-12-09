@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Janela principal: somente o núcleo do Tauri e os comandos próprios do app (ADR-009). Sem fs, shell, opener ou http.",
+  "description": "Janela principal: núcleo do Tauri, os comandos próprios do app (ADR-009) e só a janela nativa de escolher pasta/arquivo (Fase 12a, ADR-028). Sem fs, shell, opener ou http.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "dialog:allow-open"]
 }

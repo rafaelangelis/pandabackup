@@ -1779,3 +1779,71 @@ fora; desligar tira do grupo; pasta de rede sem usuário recusada, sem
 elevação recusada, senha errada recusada sem mostrar a senha; cadastrada,
 envio e conferência pelo usuário sem elevação; senha não fica em texto
 puro nem no log; desinstalar com VSS ligado tira do grupo.
+
+## ADR-028 --- Interface fala com o motor pela CLI empacotada (Fase 12a, aceito)
+
+**Contexto.** Até a Fase 11 a interface só mostrava diagnóstico e abria o
+catálogo direto (panda-catalog). Com o serviço (ADR-025), o catálogo e os
+repositórios de um usuário adotado ficam com o serviço; abrir o catálogo
+pela janela o deixaria travado para a CLI e não funcionaria depois da
+adoção. A CLI já encaminha ao serviço quando é o caso, e cada comando
+dela é testado ponta a ponta.
+
+**Decisão.**
+
+1.  A janela roda o `pandabackup-cli.exe` **da própria pasta do app**
+    (nunca do PATH), com `--json`, sem shell e sem janela de console.
+    O comando Tauri `cli` aceita só uma lista fechada de pedidos
+    (`CliRequest`, enum com `op`); cada um vira argumentos fixos no Rust.
+    Caminhos precisam ser absolutos, identificadores só hexadecimal e
+    hífen, nenhum valor pode começar com `-`; S3 só `https://`; SFTP só
+    com impressão digital `SHA256:`.
+2.  Senhas e segredos só pela entrada padrão (`--senha-stdin`), em
+    `Zeroizing`, zerados depois de escritos. O tipo dos pedidos não tem
+    `Debug` automático (os logs registram só o nome da operação).
+3.  `--progresso` (CLI, global): linhas JSON
+    `{"progress":{stage,done,total,bytes,totalBytes,finished}}` na saída
+    de erro, no máximo uma a cada 250 ms por etapa, sempre a final. Só
+    contagens, nunca caminhos. Etapas: backup (sem total: a pasta é lida
+    uma vez só; a tela mostra contagem, não porcentagem), verificação
+    (snapshots + bytes conferidos), envio e conferência de cópia
+    (arquivos), restauração (arquivos e bytes). Passa pelo pipe do
+    serviço como as demais linhas de erro.
+4.  `repo estatisticas` (somente leitura): da verificação rápida, soma
+    das versões, conteúdo único (depois da deduplicação), gravado
+    (depois da compressão e da criptografia), pasta de objetos,
+    economia de deduplicação e de compressão **separadas** (a de
+    compressão pode ser negativa: a tela explica). Nada estimado; sem
+    medir, a tela diz "não medido".
+5.  `snapshot list --catalogo`: listagem só pelo cadastro, sem abrir o
+    repositório (sem senha); as telas de resumo usam esta, a medição
+    abre o repositório.
+6.  A janela deixa de abrir o catálogo: guarda só pastas, configuração
+    (tema) e logs. A intensidade das animações fica no armazenamento da
+    própria janela (não altera o formato do arquivo de configuração).
+7.  Seletor de pastas nativo: `tauri-plugin-dialog` 2.9.0 (aprovado na
+    Fase 12a), permissão só `dialog:allow-open`. Traz `rfd` e
+    `tauri-plugin-fs` como dependências de compilação; nenhum comando de
+    arquivos é registrado nem permitido.
+8.  Em compilação de desenvolvimento, `PANDA_DEV_DATA_DIR` troca a pasta
+    de dados (app e CLI) para demonstrações sem tocar no catálogo real;
+    a compilação final ignora.
+
+**Telas desta etapa.** Painel, Meus backups, Destinos e Aparência (o menu
+mostra só o que existe). Linha do tempo, explorador e restauração: 12b.
+Segurança, relatórios, configurações (agenda, retenção, serviço, VSS),
+revisão de acessibilidade e animações: 12c.
+
+**Medido (R109).** Cada consulta é um processo: ~170 ms em release
+(abrir o catálogo), o painel inteiro ~0,6 s com as consultas em
+paralelo; 70 leituras paralelas e 30 leituras durante um backup sem
+nenhuma falha. O painel atualiza a cada 30 s, só com a janela visível;
+as demais telas, ao abrir e depois de cada ação.
+
+**Alternativas.** Interface ligada ao motor por biblioteca (rejeitada:
+duas portas de entrada, quebra com o serviço); servidor local HTTP
+(rejeitada: porta de rede sem necessidade, CLAUDE.md); pipe próprio da
+janela com o serviço (adiado: a CLI já faz isso).
+
+**Consequências.** O instalador (Fase 13) precisa pôr a CLI ao lado do
+app; sem ela a tela avisa e não faz nada. Riscos R108 e R109.

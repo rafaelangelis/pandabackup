@@ -37,6 +37,7 @@ pub mod fault;
 pub mod format;
 mod gc;
 pub mod inventory;
+pub mod progress;
 mod verify;
 mod writer;
 
