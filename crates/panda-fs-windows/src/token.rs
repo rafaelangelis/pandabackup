@@ -241,10 +241,14 @@ impl Token {
     /// o grupo só para negar: conta como não). Exige token de
     /// personificação (o do cliente já é).
     pub fn is_admin(&self) -> Result<bool, FsError> {
-        let admins = Sid::administrators()?;
+        self.is_member(&Sid::administrators()?)
+    }
+
+    /// Membro **ativo** do grupo `group`. Exige token de personificação.
+    pub fn is_member(&self, group: &Sid) -> Result<bool, FsError> {
         let mut member = 0;
         // SAFETY: token de personificação válido; SID válido.
-        if unsafe { CheckTokenMembership(self.0, admins.as_ptr(), &mut member) } == 0 {
+        if unsafe { CheckTokenMembership(self.0, group.as_ptr(), &mut member) } == 0 {
             return Err(FsError::last_win32("CheckTokenMembership"));
         }
         Ok(member != 0)

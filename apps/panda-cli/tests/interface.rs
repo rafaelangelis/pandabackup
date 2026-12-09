@@ -1,5 +1,5 @@
-//! O que a interface (Fase 12a) usa da CLI: `--progresso` e
-//! `repo estatisticas`.
+//! O que a interface (Fases 12a e 12b) usa da CLI: `--progresso`,
+//! `repo estatisticas`, `snapshot explorar` e o histórico pelo catálogo.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write;
@@ -323,4 +323,119 @@ fn snapshot_list_from_catalog_needs_no_password() {
     );
     let e: serde_json::Value = serde_json::from_slice(&o.stderr).unwrap();
     assert_eq!(e["error"], "cli.repo_not_registered");
+}
+
+/// Fase 12b: explorador por pasta e histórico só pelo catálogo.
+#[test]
+fn explore_a_folder_and_read_history_from_the_catalog() {
+    let s = setup();
+    let src = s.src.to_str().unwrap();
+    std::fs::create_dir(s.src.join("Sub")).unwrap();
+    std::fs::write(s.src.join("Sub").join("dentro.txt"), "12345").unwrap();
+    let snap = |s: &Setup| {
+        json(&cli(
+            s.base.path(),
+            &[
+                "--json",
+                "--senha-stdin",
+                "snapshot",
+                "create",
+                &s.repo,
+                "--dir",
+                src,
+            ],
+            &format!("{PW}\n"),
+        ))
+    };
+    snap(&s);
+    std::fs::remove_file(s.src.join("texto.txt")).unwrap();
+    snap(&s);
+    let list = json(&cli(
+        s.base.path(),
+        &["--json", "snapshot", "list", "--catalogo", &s.repo],
+        "",
+    ));
+    // A lista vem da mais nova para a mais antiga.
+    let first = list[1]["id"].as_str().unwrap().to_owned();
+
+    // Explorar abre o repositório: sem senha não lista.
+    let o = cli(
+        s.base.path(),
+        &[
+            "--json",
+            "--senha-stdin",
+            "snapshot",
+            "explorar",
+            &s.repo,
+            &first,
+        ],
+        "",
+    );
+    assert!(!o.status.success(), "{}", out(&o));
+    let root = json(&cli(
+        s.base.path(),
+        &[
+            "--json",
+            "--senha-stdin",
+            "snapshot",
+            "explorar",
+            &s.repo,
+            &first,
+        ],
+        &format!("{PW}\n"),
+    ));
+    let names: Vec<&str> = root["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Sub", "a.bin", "b.bin", "texto.txt"]);
+    assert_eq!(root["entries"][0]["files"], 1);
+    assert_eq!(root["entries"][0]["bytes"], 5);
+    let sub = json(&cli(
+        s.base.path(),
+        &[
+            "--json",
+            "--senha-stdin",
+            "snapshot",
+            "explorar",
+            &s.repo,
+            &first,
+            "--pasta",
+            "sub",
+        ],
+        &format!("{PW}\n"),
+    ));
+    assert_eq!(sub["path"][0], "Sub");
+    assert_eq!(sub["entries"][0]["name"], "dentro.txt");
+
+    // Histórico pelo catálogo: sem senha.
+    let deleted = json(&cli(
+        s.base.path(),
+        &["--json", "history", "deleted", "--catalogo", &s.repo],
+        "",
+    ));
+    assert_eq!(deleted[0]["deleted"][0]["path"], "texto.txt");
+    let file = s.src.join("texto.txt");
+    let versions = json(&cli(
+        s.base.path(),
+        &[
+            "--json",
+            "history",
+            "versions",
+            "--catalogo",
+            &s.repo,
+            file.to_str().unwrap(),
+        ],
+        "",
+    ));
+    assert_eq!(versions["entries"][0]["number"], 1);
+    assert_eq!(versions["entries"][0]["restorable"], true);
+    let timeline = json(&cli(
+        s.base.path(),
+        &["--json", "history", "timeline", "--catalogo", &s.repo, src],
+        "",
+    ));
+    assert!(timeline["changes"].as_array().unwrap().len() >= 5);
 }

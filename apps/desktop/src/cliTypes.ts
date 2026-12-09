@@ -130,3 +130,102 @@ export interface ServiceStatus {
 export interface SnapshotCreated {
   snapshotId: string;
 }
+
+// Fase 12b: histórico, explorador e restauração.
+
+export type ChangeKind =
+  | "added"
+  | "modified"
+  | "metadata"
+  | "renamed"
+  | "movedOut"
+  | "deleted"
+  | "notCopied"
+  | "returned";
+
+/** Uma mudança (ou versão) de um item, do índice do catálogo. */
+export interface Change {
+  number: number | null;
+  restorable: boolean;
+  /** Relativo à pasta de origem, com `\`. */
+  path: string;
+  otherPath: string | null;
+  snapshotId: string;
+  committedAt: string;
+  status: string;
+  change: ChangeKind;
+  isDir: boolean;
+  size: number | null;
+  reason: string | null;
+  detail: string | null;
+}
+
+export interface HistoryLine {
+  sourcePath: string;
+  sourceLabel: string | null;
+  snapshots: number;
+  firstAt: string | null;
+  lastAt: string | null;
+}
+
+export interface Resolved {
+  line: HistoryLine;
+  relText: string;
+}
+
+export interface Timeline {
+  resolved: Resolved;
+  changes: Change[];
+  truncated: boolean;
+  gaps: unknown[];
+  pending: string[];
+}
+
+export interface Versions {
+  resolved: Resolved;
+  entries: Change[];
+}
+
+export interface DeletedGroup {
+  origin: Resolved;
+  deleted: {
+    path: string;
+    deletedAt: string;
+    deletedInSnapshot: string;
+    lastVersion: Change | null;
+  }[];
+}
+
+export interface ExploreItem {
+  name: string;
+  kind: "file" | "directory";
+  size: number;
+  modified: string | null;
+  files: number;
+  bytes: number;
+}
+
+export interface Listing {
+  snapshotId: string;
+  committedAt: string;
+  sourceLabel: string | null;
+  path: string[];
+  entries: ExploreItem[];
+  skipped: {
+    name: string;
+    reason: string;
+    reasonText: string;
+    detail: string | null;
+  }[];
+}
+
+export interface RestoreResult {
+  snapshotId: string;
+  destination: string;
+  files: number;
+  directories: number;
+  bytesVerified: number;
+  notInBackup: unknown[];
+  previousVersion: unknown[];
+  metadataWarnings: unknown[];
+}

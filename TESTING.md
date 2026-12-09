@@ -713,6 +713,18 @@ e dividiam a pasta de compilação; o cargo reaproveitou um crate antigo
 Achados da CI (o roteiro de aceitação e o runner com administrador
 elevado pegaram o que os testes locais não pegavam):
 
+-   Agente B2, primeira rodada na CI (2026-12-09; antes a conta da
+    GitHub recusava os jobs): com o VSS desligado, o VSS do runner
+    respondeu `0x80042302` em `InitializeForBackup`, não "acesso negado"
+    como no spike local, e a recusa saía como `vss.failed` (também no
+    modo automático). Agora o serviço confere no próprio token se está em
+    Operadores de Backup e recusa antes de chamar o VSS
+    (`vss.not_allowed`); teste novo cobre o caminho sem o grupo. O
+    roteiro procurava o segredo da pasta de rede como administrador, mas
+    a pasta de chaves do serviço é só do serviço e do SYSTEM: agora
+    confere que o administrador **não** lê e olha o arquivo por uma
+    tarefa temporária como SYSTEM.
+
 -   Instalação falhava com "SID inválido": `LookupAccountNameW` não
     informa o tamanho usado quando dá certo e o buffer inteiro era
     tratado como SID. Corrigido (tamanho pelo cabeçalho) e coberto por
@@ -822,3 +834,16 @@ usuário.
 Não coberto automaticamente: clique de ponta a ponta na janela real
 (WebDriver fica para depois; a demonstração foi manual), o seletor de
 pastas nativo (simulado nos testes).
+
+## 15. Fase 12b (ADR-029)
+
+| Área | O que é testado |
+|---|---|
+| Explorador (unidade, `apps/panda-cli/src/explore/tests.rs`) | raiz com pastas primeiro e em ordem de nome, arquivos e bytes dentro de cada pasta (em qualquer nível), pasta vazia com zero, data em RFC 3339, itens não copiados só da pasta mostrada; subpasta sem diferenciar maiúsculas devolvendo o nome do snapshot; pasta inexistente `cli.path_not_in_snapshot`, arquivo `cli.not_a_folder`; divisão de caminho e conversão de FILETIME |
+| CLI (integração, `tests/interface.rs`) | `snapshot explorar` sem senha recusado, com senha lista raiz e subpasta (`--pasta sub` acha `Sub`); `history deleted/versions/timeline --catalogo` sem senha acham o arquivo excluído, a versão 1 restaurável e as mudanças |
+| Ponte (Rust) | argumentos fixos de histórico, explorar, restaurar (com caminho, cópia e download) e restaurar versão; caminho com `..`, barra, vazio ou controle recusado; destino relativo, cópia com id inválido, caminho vazio, snapshot inválido, versão 0 e arquivo relativo recusados; **CLI de verdade**: explorar, versões, restaurar o snapshot com progresso final e conteúdo igual ao original, restaurar de novo na mesma pasta recusado, restaurar uma versão |
+| Interface (vitest) | linha do tempo agrupada por backup com resumo e aviso de alterações sem backup; janela de restauração só libera com pasta escolhida e nome válido, mostra o caminho final, pedido exato e resultado com aviso; explorar pede a senha uma vez e não pede de novo ao entrar numa pasta, mostra itens não copiados, restaura um item com o caminho por partes; versões restauram a versão escolhida; excluídos restauram a última versão; cópia SFTP exige a pasta de download; auxiliares (caminhos, nomes inválidos, agrupamento, plural) |
+| Demonstração manual (`PANDA_DEV_DATA_DIR`, pasta de teste) | linha do tempo com 6 backups reais (alterado, excluído, novos), explorar o backup e entrar em subpasta, restaurar a pasta Fotos pelo seletor nativo numa pasta nova (2 arquivos, 2 pastas, conteúdo conferido no disco), aba de excluídos com a última versão; corrigida na demonstração a linha da tabela quebrada pela célula de ações |
+
+Não coberto automaticamente: o seletor de pastas nativo (simulado) e o
+clique de ponta a ponta na janela real.

@@ -705,6 +705,16 @@ impl std::fmt::Debug for ShadowCopy {
     }
 }
 
+/// O processo está, com certeza, fora do grupo Operadores de Backup? Na
+/// dúvida (erro ao ler o token) responde `false` e o VSS decide.
+fn process_outside_backup_operators() -> bool {
+    let check = || -> Result<bool, crate::FsError> {
+        let group = crate::token::Sid::parse(crate::svc::BACKUP_OPERATORS_SID)?;
+        Ok(!crate::token::process_token()?.is_member(&group)?)
+    };
+    check().unwrap_or(false)
+}
+
 impl ShadowCopy {
     /// Cria a cópia de sombra do volume onde fica `folder`. No processo
     /// do serviço (ver [`use_service_account`]), igual a
@@ -719,10 +729,17 @@ impl ShadowCopy {
         Self::create_unchecked(folder)
     }
 
-    /// Para o serviço (conta virtual, sem elevação): não confere elevação
-    /// antes; quem decide é o VSS (grupo Operadores de Backup ou a chave
-    /// `VssAccessControl`). Acesso negado vira [`VssError::NotAllowed`].
+    /// Para o serviço (conta virtual, sem elevação): não confere elevação.
+    /// A conta só consegue cópia de sombra no grupo Operadores de Backup
+    /// (`agente vss ligar`; medido na Agente B2: a chave `VssAccessControl`
+    /// não basta). Fora do grupo, recusa antes de tentar: o VSS não
+    /// responde sempre com "acesso negado" (num runner da GitHub respondeu
+    /// 0x80042302 em `InitializeForBackup`). Acesso negado também vira
+    /// [`VssError::NotAllowed`].
     pub fn create_in_service(folder: &Path) -> Result<Self, VssError> {
+        if process_outside_backup_operators() {
+            return Err(VssError::NotAllowed);
+        }
         Self::create_unchecked(folder).map_err(|e| match e {
             VssError::Failed {
                 code: E_ACCESSDENIED,

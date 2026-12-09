@@ -201,6 +201,26 @@ function Estado([string]$tarefa, [string]$r = $repo) {
     $j = (Invoke-Panda @('--json', 'agenda', 'mostrar', '--repo', $r) -Restrito).Saida | ConvertFrom-Json
     @($j.estados | Where-Object { $_.task -eq $tarefa })[0]
 }
+# Roda um comando como SYSTEM (tarefa agendada temporária) e espera o fim.
+# Só para conferir o que fica em pastas que nem o administrador lê.
+function Invoke-ComoSistema([string]$comando, [int]$segundos = 90) {
+    $nome = "PandaAceitacaoSistema"
+    $arq = Join-Path $Pasta 'como-sistema.ps1'
+    $fim = Join-Path $Pasta 'como-sistema.fim'
+    Remove-Item $fim -ErrorAction SilentlyContinue
+    Set-Content -Path $arq -Encoding UTF8 -Value "try { $comando } finally { Set-Content -Path '$fim' -Value ok }"
+    $acao = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$arq`""
+    Register-ScheduledTask -TaskName $nome -Action $acao -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+    try {
+        Start-ScheduledTask -TaskName $nome
+        $limite = (Get-Date).AddSeconds($segundos)
+        while (-not (Test-Path $fim) -and (Get-Date) -lt $limite) { Start-Sleep -Milliseconds 500 }
+        return [bool](Test-Path $fim)
+    } finally {
+        Unregister-ScheduledTask -TaskName $nome -Confirm:$false -ErrorAction SilentlyContinue
+        Remove-Item $arq, $fim -ErrorAction SilentlyContinue
+    }
+}
 function Espera([scriptblock]$cond, [int]$segundos = 240) {
     $fim = (Get-Date).AddSeconds($segundos)
     while ((Get-Date) -lt $fim) {
@@ -347,10 +367,23 @@ try {
     Confere ((Get-ChildItem (Join-Path $share 'copia') -Recurse -File).Count -gt 0) 'arquivos chegaram na pasta compartilhada'
     $r = Invoke-Panda @('destino', 'verificar', $redeId) -Restrito
     Confere ($r.Codigo -eq 0) "conferência da cópia na pasta de rede $($r.Tudo)"
-    $segredo = Get-ChildItem (Join-Path $env:ProgramData "$Servico") -Recurse -Filter "destino-$redeId.segredo" -ErrorAction SilentlyContinue
-    Confere ($segredo.Count -eq 1) 'usuário da rede guardado na pasta do serviço'
-    $conteudo = [System.IO.File]::ReadAllText($segredo[0].FullName)
-    Confere ($conteudo -notmatch [regex]::Escape($redeSenha)) 'a senha não fica em texto puro'
+    # As chaves do serviço ficam numa pasta só do serviço e do SYSTEM: nem o
+    # administrador lista. Quem confere o arquivo é uma tarefa como SYSTEM,
+    # que copia o arquivo (cifrado) para a pasta do teste.
+    $base = Join-Path $env:ProgramData "$Servico"
+    $visto = @(Get-ChildItem $base -Recurse -Filter "destino-$redeId.segredo" -ErrorAction SilentlyContinue)
+    Confere ($visto.Count -eq 0) 'administrador não lê as chaves do serviço'
+    $copiaSegredo = Join-Path $Pasta 'segredo-copiado.bin'
+    Remove-Item $copiaSegredo -ErrorAction SilentlyContinue
+    $ok = Invoke-ComoSistema "`$s = Get-ChildItem '$base' -Recurse -Filter 'destino-$redeId.segredo' | Select-Object -First 1; if (`$s) { Copy-Item -LiteralPath `$s.FullName -Destination '$copiaSegredo' }"
+    Confere $ok 'tarefa como SYSTEM rodou'
+    Confere (Test-Path $copiaSegredo) 'usuário da rede guardado na pasta do serviço'
+    if (Test-Path $copiaSegredo) {
+        $bytes = [System.IO.File]::ReadAllBytes($copiaSegredo)
+        $comoTexto = [System.Text.Encoding]::UTF8.GetString($bytes) + [System.Text.Encoding]::Unicode.GetString($bytes)
+        Confere ($comoTexto -notmatch [regex]::Escape($redeSenha)) 'a senha não fica em texto puro'
+        Remove-Item $copiaSegredo -ErrorAction SilentlyContinue
+    }
     $log = Get-Content (Join-Path $env:ProgramData "$Servico\agente.log") -Raw -ErrorAction SilentlyContinue
     Confere ($log -notmatch [regex]::Escape($redeSenha)) 'a senha não aparece no log do serviço'
     $r = Invoke-Panda @('--json', 'destino', 'remover', $redeId)

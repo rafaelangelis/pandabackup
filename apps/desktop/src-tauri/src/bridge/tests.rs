@@ -154,6 +154,161 @@ fn real_cli_end_to_end_with_progress_and_errors() {
     assert_eq!(out.data["logicalBytes"], 8);
     let list = go(serde_json::json!({"op": "repoList"}), &mut prog).unwrap();
     assert_eq!(list.data.as_array().unwrap().len(), 1);
+
+    // Fase 12b: explorar, histórico e restaurar de verdade.
+    let snap = out_id(&go(
+        serde_json::json!({"op": "snapshotList", "repo": repo_s}),
+        &mut prog,
+    ));
+    let pw = "senha-de-teste-123";
+    let l = go(
+        serde_json::json!({"op": "snapshotExplore", "repo": repo_s, "snapshot": snap, "folder": [], "password": pw}),
+        &mut prog,
+    )
+    .unwrap();
+    assert_eq!(l.data["entries"][0]["name"], "a.txt");
+    let v = go(
+        serde_json::json!({"op": "historyVersions", "repo": repo_s, "file": src.join("a.txt").to_str().unwrap()}),
+        &mut prog,
+    )
+    .unwrap();
+    assert_eq!(v.data["entries"][0]["number"], 1);
+    let to = base.path().join("restaurado");
+    prog.clear();
+    let r = go(
+        serde_json::json!({"op": "restore", "repo": repo_s, "snapshot": snap, "to": to.to_str().unwrap(), "password": pw}),
+        &mut prog,
+    )
+    .unwrap();
+    assert_eq!(r.data["files"], 1);
+    assert_eq!(std::fs::read(to.join("a.txt")).unwrap(), b"conteudo");
+    let last = prog.last().expect("houve progresso");
+    assert_eq!(
+        (&last["stage"], &last["finished"]),
+        (&Value::from("restore"), &Value::from(true))
+    );
+    // A pasta de destino já existe: recusado, nada sobrescrito.
+    let e = go(
+        serde_json::json!({"op": "restore", "repo": repo_s, "snapshot": snap, "to": to.to_str().unwrap(), "password": pw}),
+        &mut prog,
+    )
+    .unwrap_err();
+    assert!(
+        e.code.starts_with("restore.") || e.code.starts_with("cli."),
+        "{e:?}"
+    );
+    let to2 = base.path().join("versao");
+    go(
+        serde_json::json!({"op": "restoreVersion", "repo": repo_s, "file": src.join("a.txt").to_str().unwrap(), "version": 1, "to": to2.to_str().unwrap(), "password": pw}),
+        &mut prog,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(to2.join("a.txt")).unwrap(), b"conteudo");
+}
+
+fn out_id(r: &Result<CliOutput, BridgeError>) -> String {
+    r.as_ref().unwrap().data[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn history_explore_and_restore_arguments() {
+    let p =
+        req(serde_json::json!({"op": "historyTimeline", "repo": "C:\\R", "folder": "D:\\Docs"}))
+            .unwrap();
+    assert_eq!(
+        p.args,
+        ["history", "timeline", "--catalogo", "C:\\R", "D:\\Docs"]
+    );
+    assert!(p.stdin.is_empty());
+    let p = req(serde_json::json!({"op": "historyDeleted", "repo": "C:\\R"})).unwrap();
+    assert_eq!(p.args, ["history", "deleted", "--catalogo", "C:\\R"]);
+    let p = req(serde_json::json!({
+        "op": "snapshotExplore", "repo": "C:\\R", "snapshot": "ab-12",
+        "folder": ["Fotos", "-2024"], "password": "pw"
+    }))
+    .unwrap();
+    assert_eq!(
+        p.args,
+        [
+            "--senha-stdin",
+            "snapshot",
+            "explorar",
+            "C:\\R",
+            "ab-12",
+            "--pasta=Fotos\\-2024"
+        ]
+    );
+    assert_eq!(p.stdin.as_str(), "pw\n");
+    let p = req(serde_json::json!({
+        "op": "restore", "repo": "C:\\R", "snapshot": "ab-12", "to": "E:\\Novo",
+        "path": ["Fotos"], "copy": "cd34", "downloadTo": "E:\\Baixar"
+    }))
+    .unwrap();
+    assert_eq!(
+        p.args,
+        [
+            "--senha-stdin",
+            "restore",
+            "C:\\R",
+            "ab-12",
+            "--to",
+            "E:\\Novo",
+            "--path=Fotos",
+            "--copia",
+            "cd34",
+            "--baixar-em",
+            "E:\\Baixar"
+        ]
+    );
+    assert!(p.progress);
+    let p = req(serde_json::json!({
+        "op": "restoreVersion", "repo": "C:\\R", "file": "D:\\a.txt", "version": 3, "to": "E:\\N"
+    }))
+    .unwrap();
+    assert_eq!(
+        p.args,
+        [
+            "--senha-stdin",
+            "restore",
+            "C:\\R",
+            "--file",
+            "D:\\a.txt",
+            "--versao",
+            "3",
+            "--to",
+            "E:\\N"
+        ]
+    );
+}
+
+#[test]
+fn bad_inner_paths_and_targets_are_refused() {
+    for folder in [
+        serde_json::json!([".."]),
+        serde_json::json!(["a\\b"]),
+        serde_json::json!(["a/b"]),
+        serde_json::json!([""]),
+        serde_json::json!(["x\u{1}"]),
+    ] {
+        let e = req(serde_json::json!({
+            "op": "snapshotExplore", "repo": "C:\\R", "snapshot": "ab", "folder": folder
+        }));
+        assert!(e.is_err(), "{folder}");
+    }
+    // Destino relativo, cópia com id inválido, caminho vazio, versão 0.
+    for v in [
+        serde_json::json!({"op": "restore", "repo": "C:\\R", "snapshot": "ab", "to": "Novo"}),
+        serde_json::json!({"op": "restore", "repo": "C:\\R", "snapshot": "ab", "to": "E:\\N", "copy": "--x"}),
+        serde_json::json!({"op": "restore", "repo": "C:\\R", "snapshot": "ab", "to": "E:\\N", "path": []}),
+        serde_json::json!({"op": "restore", "repo": "C:\\R", "snapshot": "../x", "to": "E:\\N"}),
+        serde_json::json!({"op": "restoreVersion", "repo": "C:\\R", "file": "D:\\a", "version": 0, "to": "E:\\N"}),
+        serde_json::json!({"op": "historyVersions", "repo": "C:\\R", "file": "a.txt"}),
+    ] {
+        assert!(req(v.clone()).is_err(), "{v}");
+    }
 }
 
 #[test]

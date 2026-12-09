@@ -1,6 +1,6 @@
 //! Versões por arquivo e linha do tempo (Fase 5).
 
-use crate::repo_cmds::{open_catalog, open_repo};
+use crate::repo_cmds::{open_catalog, repo_id};
 use crate::{CmdResult, print_json};
 use clap::Subcommand;
 use panda_catalog::{Catalog, ChangeKind};
@@ -21,6 +21,11 @@ pub enum HistoryCmd {
     Versions {
         /// Pasta do repositório.
         repo: PathBuf,
+        /// Só o índice do catálogo, sem abrir o repositório (sem senha e
+        /// sem sincronizar). Para a interface; o repositório precisa estar
+        /// cadastrado.
+        #[arg(long)]
+        catalogo: bool,
         /// Caminho completo do arquivo na origem.
         arquivo: PathBuf,
     },
@@ -28,6 +33,11 @@ pub enum HistoryCmd {
     Timeline {
         /// Pasta do repositório.
         repo: PathBuf,
+        /// Só o índice do catálogo, sem abrir o repositório (sem senha e
+        /// sem sincronizar). Para a interface; o repositório precisa estar
+        /// cadastrado.
+        #[arg(long)]
+        catalogo: bool,
         /// Pasta da origem (ou uma subpasta dela).
         pasta: PathBuf,
         /// A partir deste dia (AAAA-MM-DD, hora local).
@@ -44,6 +54,11 @@ pub enum HistoryCmd {
     Deleted {
         /// Pasta do repositório.
         repo: PathBuf,
+        /// Só o índice do catálogo, sem abrir o repositório (sem senha e
+        /// sem sincronizar). Para a interface; o repositório precisa estar
+        /// cadastrado.
+        #[arg(long)]
+        catalogo: bool,
         /// Só dentro desta pasta da origem (padrão: todas as origens).
         pasta: Option<PathBuf>,
     },
@@ -52,6 +67,11 @@ pub enum HistoryCmd {
     Compare {
         /// Pasta do repositório.
         repo: PathBuf,
+        /// Só o índice do catálogo, sem abrir o repositório (sem senha e
+        /// sem sincronizar). Para a interface; o repositório precisa estar
+        /// cadastrado.
+        #[arg(long)]
+        catalogo: bool,
         /// Caminho completo do arquivo na origem.
         arquivo: PathBuf,
         /// Versão A.
@@ -175,9 +195,13 @@ fn size_text(size: Option<u64>) -> String {
 pub fn run(json: bool, dirs: &AppDirs, cmd: &HistoryCmd) -> CmdResult {
     let cat = open_catalog(dirs)?;
     match cmd {
-        HistoryCmd::Versions { repo, arquivo } => {
-            let opened = open_repo(json, &cat, repo)?;
-            let h = history_of(&cat, opened.repo.id(), arquivo)?;
+        HistoryCmd::Versions {
+            repo,
+            arquivo,
+            catalogo,
+        } => {
+            let repo_id = repo_id(json, &cat, repo, *catalogo)?;
+            let h = history_of(&cat, &repo_id, arquivo)?;
             if json {
                 print_json(&h);
                 return Ok(ExitCode::SUCCESS);
@@ -218,6 +242,7 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &HistoryCmd) -> CmdResult {
         }
         HistoryCmd::Timeline {
             repo,
+            catalogo,
             pasta,
             desde,
             ate,
@@ -228,8 +253,8 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &HistoryCmd) -> CmdResult {
                 .map(|d| day(d, false, "--desde"))
                 .transpose()?;
             let until = ate.as_deref().map(|d| day(d, true, "--ate")).transpose()?;
-            let opened = open_repo(json, &cat, repo)?;
-            let r = resolve(&cat, opened.repo.id(), pasta)?;
+            let repo_id = repo_id(json, &cat, repo, *catalogo)?;
+            let r = resolve(&cat, &repo_id, pasta)?;
             let t = folder_timeline(&cat, r, since.as_deref(), until.as_deref(), *limite)
                 .map_err(eng_err)?;
             if json {
@@ -287,12 +312,16 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &HistoryCmd) -> CmdResult {
             }
             Ok(ExitCode::SUCCESS)
         }
-        HistoryCmd::Deleted { repo, pasta } => {
-            let opened = open_repo(json, &cat, repo)?;
+        HistoryCmd::Deleted {
+            repo,
+            pasta,
+            catalogo,
+        } => {
+            let repo_id = repo_id(json, &cat, repo, *catalogo)?;
             let scopes: Vec<ResolvedPath> = match pasta {
-                Some(p) => vec![resolve(&cat, opened.repo.id(), p)?],
+                Some(p) => vec![resolve(&cat, &repo_id, p)?],
                 None => cat
-                    .history_lines(opened.repo.id())
+                    .history_lines(&repo_id)
                     .map_err(crate::cat_err)?
                     .into_iter()
                     .map(|line| ResolvedPath {
@@ -358,12 +387,13 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &HistoryCmd) -> CmdResult {
         }
         HistoryCmd::Compare {
             repo,
+            catalogo,
             arquivo,
             a,
             b,
         } => {
-            let opened = open_repo(json, &cat, repo)?;
-            let h = history_of(&cat, opened.repo.id(), arquivo)?;
+            let repo_id = repo_id(json, &cat, repo, *catalogo)?;
+            let h = history_of(&cat, &repo_id, arquivo)?;
             let get = |n: u32| {
                 h.version(n).ok_or((
                     "history.no_version",

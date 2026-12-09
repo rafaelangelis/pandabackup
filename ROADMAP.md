@@ -208,7 +208,12 @@ Dividida em três partes (plano aprovado em 2026-12-08):
     backup agora com progresso); Destinos (cadastrar pasta/SFTP/S3,
     enviar, conferir, remover); Aparência. Validada localmente (a CI da
     GitHub segue recusando jobs por cobrança da conta).
--   **12b:** linha do tempo, explorador, restauração.
+-   **12b (aprovada em 2026-12-09, ADR-029 aceito; CI verde):** tela
+    Restaurar com Linha do tempo (mudanças por backup), Explorar um
+    backup (pasta por pasta, restaurar item/pasta/tudo, versões de um
+    arquivo) e Arquivos excluídos; restaurar sempre em pasta nova, do
+    repositório ou de uma cópia, com progresso real; `history ...
+    --catalogo` e `snapshot explorar` na CLI.
 -   **12c:** segurança, relatórios, configurações (agenda, retenção,
     serviço, VSS; como pedir elevação decidido aqui), revisão de
     acessibilidade e animações.

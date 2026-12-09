@@ -13,6 +13,7 @@ mod agenda_cmds;
 mod agent_mode;
 mod agente_cmds;
 mod dest_cmds;
+mod explore;
 mod history_cmds;
 mod monitor_cmds;
 mod repo_cmds;

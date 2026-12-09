@@ -111,3 +111,12 @@ export const IconCheck = () => (
     <path d="m5 12.5 4.5 4.5L19 7.5" />
   </Svg>
 );
+
+/** Relógio com seta: voltar no tempo (restaurar). */
+export const IconRestore = () => (
+  <Svg>
+    <path d="M3.5 12a8.5 8.5 0 1 0 2.5-6" />
+    <path d="M3 4v4.5h4.5" />
+    <path d="M12 7.5V12l3 2" />
+  </Svg>
+);

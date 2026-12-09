@@ -4,4 +4,24 @@
  * O que a interface pode pedir. Nada fora desta lista roda. Sem `Debug`
  * automático: vários pedidos levam senha ([`CliRequest::name`] para logs).
  */
-export type CliRequest = { "op": "catalogStatus" } | { "op": "catalogInit" } | { "op": "serviceStatus" } | { "op": "summary" } | { "op": "repoList" } | { "op": "repoInit", path: string, password: string, remember: boolean, } | { "op": "repoStats", repo: string, password: string | null, } | { "op": "snapshotList", repo: string, } | { "op": "snapshotCreate", repo: string, dir: string, password: string | null, } | { "op": "monitorStatus" } | { "op": "monitorAdd", repo: string, dir: string, } | { "op": "monitorPause", folder: string, } | { "op": "monitorResume", folder: string, password: string | null, } | { "op": "monitorRemove", folder: string, } | { "op": "securityStatus" } | { "op": "destList" } | { "op": "destAddFolder", repo: string, path: string, } | { "op": "destAddSftp", repo: string, target: string, fingerprint: string, keyFile: string | null, secret: string | null, } | { "op": "destAddS3", repo: string, url: string, region: string, accessKey: string, addressing: string | null, immutableDays: number | null, secret: string, } | { "op": "destSend", id: string, } | { "op": "destVerify", id: string, full: boolean, password: string | null, } | { "op": "destRemove", id: string, };
+export type CliRequest = { "op": "catalogStatus" } | { "op": "catalogInit" } | { "op": "serviceStatus" } | { "op": "summary" } | { "op": "repoList" } | { "op": "repoInit", path: string, password: string, remember: boolean, } | { "op": "repoStats", repo: string, password: string | null, } | { "op": "snapshotList", repo: string, } | { "op": "snapshotCreate", repo: string, dir: string, password: string | null, } | { "op": "monitorStatus" } | { "op": "monitorAdd", repo: string, dir: string, } | { "op": "monitorPause", folder: string, } | { "op": "monitorResume", folder: string, password: string | null, } | { "op": "monitorRemove", folder: string, } | { "op": "securityStatus" } | { "op": "destList" } | { "op": "destAddFolder", repo: string, path: string, } | { "op": "destAddSftp", repo: string, target: string, fingerprint: string, keyFile: string | null, secret: string | null, } | { "op": "destAddS3", repo: string, url: string, region: string, accessKey: string, addressing: string | null, immutableDays: number | null, secret: string, } | { "op": "destSend", id: string, } | { "op": "destVerify", id: string, full: boolean, password: string | null, } | { "op": "destRemove", id: string, } | { "op": "historyTimeline", repo: string, folder: string, } | { "op": "historyVersions", repo: string, file: string, } | { "op": "historyDeleted", repo: string, } | { "op": "snapshotExplore", repo: string, snapshot: string, 
+/**
+ * Pasta dentro do snapshot, por partes (vazio = a raiz).
+ */
+folder: Array<string>, password: string | null, } | { "op": "restore", repo: string, snapshot: string, 
+/**
+ * Pasta nova (não pode existir).
+ */
+to: string, 
+/**
+ * Só este arquivo ou pasta do snapshot, por partes.
+ */
+path: Array<string> | null, 
+/**
+ * Restaurar da cópia (destino) em vez do repositório original.
+ */
+copy: string | null, 
+/**
+ * Cópia SFTP: pasta local onde baixar antes de restaurar.
+ */
+downloadTo: string | null, password: string | null, } | { "op": "restoreVersion", repo: string, file: string, version: number, to: string, password: string | null, };

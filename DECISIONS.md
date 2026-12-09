@@ -1847,3 +1847,56 @@ janela com o serviço (adiado: a CLI já faz isso).
 
 **Consequências.** O instalador (Fase 13) precisa pôr a CLI ao lado do
 app; sem ela a tela avisa e não faz nada. Riscos R108 e R109.
+
+## ADR-029 --- Restauração pela interface (Fase 12b, aceito)
+
+**Contexto.** A 12a ligou a janela ao motor pela CLI (ADR-028). Faltava o
+que dá sentido ao backup: achar a versão certa e trazer de volta. A CLI
+já restaura (pasta nova, conferindo cada arquivo) e já tem o histórico,
+mas o histórico abria o repositório (pedia senha só para ler o índice
+do catálogo) e não havia como listar **uma pasta** de um snapshot sem
+mandar o manifest inteiro (centenas de milhares de itens).
+
+**Decisões.**
+
+1.  `history versions|timeline|deleted|compare --catalogo`: só o índice
+    do catálogo, sem abrir o repositório (sem senha, sem sincronizar). O
+    repositório precisa estar cadastrado; o comportamento sem a opção não
+    muda.
+2.  `snapshot explorar <repo> <id> [--pasta P]`: um nível por vez (nome,
+    tipo, tamanho, data; nas pastas, arquivos e bytes dentro), pastas
+    primeiro, sem diferenciar maiúsculas (NTFS), e os itens não copiados
+    daquela pasta com o motivo. Abre o repositório (lê o manifest
+    cifrado): pede senha se a chave não está lembrada.
+3.  A ponte ganha `historyTimeline`, `historyVersions`, `historyDeleted`,
+    `snapshotExplore`, `restore` e `restoreVersion`. Caminho dentro do
+    snapshot vai **por partes** (cada parte sem barra, `.`, `..` nem
+    controle) e é passado junto da opção (`--pasta=`, `--path=`), então
+    um nome começando com `-` não vira opção. Restaurar da cópia aceita
+    só o identificador do destino; cópia SFTP exige a pasta de download.
+4.  Restaurar sempre cria uma **pasta nova** escolhida pelo usuário
+    (pasta-mãe pelo seletor + nome; nome inválido no Windows é recusado
+    na tela; pasta existente é recusada pela CLI). Nada é sobrescrito.
+5.  A senha digitada na tela Restaurar fica **na memória da janela só
+    enquanto a tela está aberta** (explorar pasta por pasta pediria a
+    senha a cada clique); é esquecida ao sair da tela. Nunca vai para
+    disco, log ou outra tela (R110).
+6.  Uma tela "Restaurar" com três abas: Linha do tempo (mudanças por
+    backup, da mais nova para a mais antiga, com "Explorar" e "Restaurar
+    tudo"), Explorar um backup (navegação por pastas, restaurar item ou
+    pasta, versões de um arquivo) e Arquivos excluídos (restaura a
+    última versão guardada).
+7.  Fora desta etapa: restaurar de bucket S3 numa data (`--em`), comparar
+    versões e abrir a pasta restaurada no Explorador (precisaria de
+    permissão nova da janela) ficam para depois, se pedidos.
+
+**Alternativas.** Mandar o manifest inteiro para a tela (rejeitada:
+memória e tempo com snapshots grandes); ler o índice do catálogo direto
+da janela (rejeitada: ADR-028, a janela não abre o catálogo); perguntar a
+senha a cada pasta (rejeitada: inutilizável); guardar a senha até fechar
+o app (rejeitada: mais tempo exposta do que o necessário).
+
+**Consequências.** Risco R110. O índice do catálogo mostra o que o
+catálogo sabe: um snapshot ainda não sincronizado com o repositório
+(feito por outro computador) só aparece depois de uma operação que abra
+o repositório.

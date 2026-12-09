@@ -289,3 +289,27 @@ fn diff_room_of_system_volume_is_bounded_by_free_space() {
         free >> 20
     );
 }
+
+/// Serviço fora do grupo Operadores de Backup: recusa antes de chamar o
+/// VSS (num runner da GitHub o VSS respondia 0x80042302, não "acesso
+/// negado", e a recusa saía como `vss.failed`). Este processo de teste não
+/// está no grupo (nem na CI): o caminho é exatamente o do serviço sem
+/// `agente vss ligar`, e nada é criado.
+#[test]
+fn service_outside_backup_operators_is_refused_before_vss() {
+    let everyone = crate::token::Sid::parse("S-1-1-0").unwrap();
+    let t = crate::token::process_token().unwrap();
+    assert!(t.is_member(&everyone).unwrap());
+    let group = crate::token::Sid::parse(crate::svc::BACKUP_OPERATORS_SID).unwrap();
+    if t.is_member(&group).unwrap() {
+        eprintln!("este usuário está em Operadores de Backup: teste não se aplica");
+        return;
+    }
+    assert!(process_outside_backup_operators());
+    let dir = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    let e = ShadowCopy::create_in_service(dir.path()).unwrap_err();
+    assert_eq!(e.code(), "vss.not_allowed", "{e}");
+    // Recusado antes do VSS (que levaria segundos).
+    assert!(started.elapsed() < Duration::from_secs(1));
+}

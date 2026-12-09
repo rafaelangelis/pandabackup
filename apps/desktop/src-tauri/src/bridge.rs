@@ -1,4 +1,4 @@
-//! Ponte da interface com o motor (Fase 12a): roda o `pandabackup-cli` que
+//! Ponte da interface com o motor (Fases 12a e 12b): roda o `pandabackup-cli` que
 //! está **na mesma pasta** deste executável, com `--json`, e devolve o JSON.
 //!
 //! Por quê: a CLI é o único caminho que funciona igual antes e depois da
@@ -99,6 +99,45 @@ pub enum CliRequest {
     DestRemove {
         id: String,
     },
+    // Fase 12b: linha do tempo, explorador e restauração.
+    HistoryTimeline {
+        repo: String,
+        folder: String,
+    },
+    HistoryVersions {
+        repo: String,
+        file: String,
+    },
+    HistoryDeleted {
+        repo: String,
+    },
+    SnapshotExplore {
+        repo: String,
+        snapshot: String,
+        /// Pasta dentro do snapshot, por partes (vazio = a raiz).
+        folder: Vec<String>,
+        password: Option<String>,
+    },
+    Restore {
+        repo: String,
+        snapshot: String,
+        /// Pasta nova (não pode existir).
+        to: String,
+        /// Só este arquivo ou pasta do snapshot, por partes.
+        path: Option<Vec<String>>,
+        /// Restaurar da cópia (destino) em vez do repositório original.
+        copy: Option<String>,
+        /// Cópia SFTP: pasta local onde baixar antes de restaurar.
+        download_to: Option<String>,
+        password: Option<String>,
+    },
+    RestoreVersion {
+        repo: String,
+        file: String,
+        version: u32,
+        to: String,
+        password: Option<String>,
+    },
 }
 
 impl CliRequest {
@@ -128,6 +167,12 @@ impl CliRequest {
             R::DestSend { .. } => "destSend",
             R::DestVerify { .. } => "destVerify",
             R::DestRemove { .. } => "destRemove",
+            R::HistoryTimeline { .. } => "historyTimeline",
+            R::HistoryVersions { .. } => "historyVersions",
+            R::HistoryDeleted { .. } => "historyDeleted",
+            R::SnapshotExplore { .. } => "snapshotExplore",
+            R::Restore { .. } => "restore",
+            R::RestoreVersion { .. } => "restoreVersion",
         }
     }
 }
@@ -186,6 +231,22 @@ fn ident(v: &str) -> Result<String, BridgeError> {
         return Err(bad("identificador inválido"));
     }
     Ok(v.to_owned())
+}
+
+/// Caminho dentro de um snapshot, por partes: cada parte é um nome (sem
+/// barras, sem `.`/`..`, sem controle); volta unido por barra invertida.
+fn inner_path(parts: &[String]) -> Result<String, BridgeError> {
+    for part in parts {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains(['\\', '/'])
+            || part.chars().any(char::is_control)
+        {
+            return Err(bad("caminho dentro do backup inválido"));
+        }
+    }
+    Ok(parts.join("\\"))
 }
 
 fn secret_line(s: &str) -> Result<(), BridgeError> {
@@ -394,6 +455,122 @@ impl CliRequest {
             R::DestRemove { id } => {
                 let id = ident(&id)?;
                 plan(&["destino", "remover", &id], false)
+            }
+            // Histórico: só o índice do catálogo, sem senha.
+            R::HistoryTimeline { repo, folder } => {
+                let repo = abs_path(&repo, "repositório")?;
+                let folder = abs_path(&folder, "pasta")?;
+                plan(
+                    &["history", "timeline", "--catalogo", &repo, &folder],
+                    false,
+                )
+            }
+            R::HistoryVersions { repo, file } => {
+                let repo = abs_path(&repo, "repositório")?;
+                let file = abs_path(&file, "arquivo")?;
+                plan(&["history", "versions", "--catalogo", &repo, &file], false)
+            }
+            R::HistoryDeleted { repo } => {
+                let repo = abs_path(&repo, "repositório")?;
+                plan(&["history", "deleted", "--catalogo", &repo], false)
+            }
+            R::SnapshotExplore {
+                repo,
+                snapshot,
+                folder,
+                password,
+            } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let snapshot = ident(&snapshot)?;
+                let mut a = vec![
+                    "--senha-stdin".to_owned(),
+                    "snapshot".into(),
+                    "explorar".into(),
+                    repo,
+                    snapshot,
+                ];
+                if !folder.is_empty() {
+                    // `--pasta=` junto: o valor nunca vira opção.
+                    a.push(format!("--pasta={}", inner_path(&folder)?));
+                }
+                let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+                with_secrets(
+                    plan(&refs, false),
+                    &password.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                )?
+            }
+            R::Restore {
+                repo,
+                snapshot,
+                to,
+                path,
+                copy,
+                download_to,
+                password,
+            } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let snapshot = ident(&snapshot)?;
+                let to = abs_path(&to, "pasta de destino")?;
+                let mut a = vec![
+                    "--senha-stdin".to_owned(),
+                    "restore".into(),
+                    repo,
+                    snapshot,
+                    "--to".into(),
+                    to,
+                ];
+                if let Some(parts) = path {
+                    if parts.is_empty() {
+                        return Err(bad("caminho dentro do backup vazio"));
+                    }
+                    a.push(format!("--path={}", inner_path(&parts)?));
+                }
+                if let Some(c) = copy {
+                    a.push("--copia".into());
+                    a.push(ident(&c)?);
+                }
+                if let Some(d) = download_to {
+                    a.push("--baixar-em".into());
+                    a.push(abs_path(&d, "pasta para baixar a cópia")?);
+                }
+                let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+                with_secrets(
+                    plan(&refs, true),
+                    &password.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                )?
+            }
+            R::RestoreVersion {
+                repo,
+                file,
+                version,
+                to,
+                password,
+            } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let file = abs_path(&file, "arquivo")?;
+                let to = abs_path(&to, "pasta de destino")?;
+                if version == 0 {
+                    return Err(bad("número da versão inválido"));
+                }
+                let v = version.to_string();
+                let p = plan(
+                    &[
+                        "--senha-stdin",
+                        "restore",
+                        &repo,
+                        "--file",
+                        &file,
+                        "--versao",
+                        &v,
+                        "--to",
+                        &to,
+                    ],
+                    true,
+                );
+                with_secrets(p, &password.iter().map(|s| s.as_str()).collect::<Vec<_>>())?
             }
         })
     }

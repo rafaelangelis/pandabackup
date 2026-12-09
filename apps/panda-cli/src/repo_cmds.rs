@@ -286,6 +286,18 @@ pub enum SnapshotCmd {
         /// Identificador do snapshot.
         id: String,
     },
+    /// Uma pasta de um snapshot por vez (para a interface): nome, tipo,
+    /// tamanho e data de cada item; nas pastas, quantos arquivos e bytes há
+    /// dentro; e o que não foi copiado ali. Abre o repositório (senha).
+    Explorar {
+        /// Pasta do repositório.
+        repo: PathBuf,
+        /// Identificador do snapshot.
+        id: String,
+        /// Pasta dentro do snapshot (ex.: "Fotos\2024"); padrão: a raiz.
+        #[arg(long)]
+        pasta: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -374,6 +386,21 @@ pub(crate) fn open_repo(
 fn same_location(a: &str, b: &str) -> bool {
     let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
     norm(a) == norm(b)
+}
+
+/// Id do repositório: só pelo cadastro (`catalog_only`: sem senha e sem
+/// sincronizar) ou abrindo o repositório.
+pub(crate) fn repo_id(
+    json: bool,
+    cat: &Catalog,
+    path: &Path,
+    catalog_only: bool,
+) -> Result<String, (&'static str, String)> {
+    if catalog_only {
+        registered_id(cat, path)
+    } else {
+        Ok(open_repo(json, cat, path)?.repo.id().to_owned())
+    }
 }
 
 /// Id do repositório cadastrado nesse caminho (sem abrir o repositório).
@@ -727,6 +754,33 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                 print_json(&list);
             } else {
                 print_list(&list);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        SnapshotCmd::Explorar { repo, id, pasta } => {
+            let opened = open_repo(json, &cat, repo)?;
+            let (commit, manifest) = opened
+                .repo
+                .read_snapshot(id)
+                .map_err(|e| (e.code(), e.to_string()))?;
+            let folder = crate::explore::split_path(pasta.as_deref().unwrap_or(""));
+            let l = crate::explore::list(&commit, &manifest, &folder)?;
+            if json {
+                print_json(&l);
+            } else {
+                for e in &l.entries {
+                    if e.kind == "directory" {
+                        println!(
+                            "  [pasta] {}  ({} arquivo(s), {} bytes)",
+                            e.name, e.files, e.bytes
+                        );
+                    } else {
+                        println!("  {}  {} bytes", e.name, e.size);
+                    }
+                }
+                for s in &l.skipped {
+                    println!("  NÃO copiado: {} ({})", s.name, s.reason_text);
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

@@ -207,6 +207,17 @@ expostos a provedores. Não usar nome de arquivo como object key.
     usuário confirmar que guardou.
 -   Riscos: R108, R109.
 
+**Restauração pela interface (Fase 12b, ADR-029).**
+
+-   Restaurar só cria pasta nova (escolhida pelo usuário); nada é
+    sobrescrito e cada arquivo é conferido pelo hash.
+-   Caminhos dentro do backup vão à ponte por partes conferidas (sem
+    barra, `.`, `..` ou controle) e junto da opção, sem virar opção.
+-   Histórico pelo índice do catálogo, sem senha; o explorador abre o
+    repositório e pede a senha se ela não está lembrada.
+-   A senha digitada na tela Restaurar fica só na memória da janela,
+    enquanto a tela está aberta (R110).
+
 ## 8. Ransomware e imutabilidade
 
 Detecção por anomalias é heurística, não antivírus. Permitir pausa,

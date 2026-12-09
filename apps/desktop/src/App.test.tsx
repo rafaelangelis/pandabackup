@@ -15,6 +15,7 @@ import {
   DEST,
   makeInvoke,
   REPO,
+  SNAP,
   type Handler,
 } from "./test/fakeBackend";
 
@@ -71,7 +72,13 @@ describe("App", () => {
     const items = within(nav)
       .getAllByRole("button")
       .map((b) => b.textContent);
-    expect(items).toEqual(["Painel", "Meus backups", "Destinos", "Aparência"]);
+    expect(items).toEqual([
+      "Painel",
+      "Meus backups",
+      "Restaurar",
+      "Destinos",
+      "Aparência",
+    ]);
     expect(
       within(nav)
         .getByRole("button", { name: "Painel" })
@@ -471,5 +478,309 @@ describe("Falha parcial", () => {
       await screen.findByText(/Versões não lidas: não está cadastrado/),
     ).toBeTruthy();
     expect(screen.getByText("Pastas monitoradas")).toBeTruthy();
+  });
+});
+
+describe("Restaurar", () => {
+  const OLD = "11111111-2222-3333-4444-555555555555";
+  const change = (
+    path: string,
+    kind: string,
+    snapshotId: string,
+    committedAt: string,
+    number: number | null = null,
+  ) => ({
+    number,
+    restorable: true,
+    path,
+    otherPath: null,
+    snapshotId,
+    committedAt,
+    status: "committed",
+    change: kind,
+    isDir: false,
+    size: 10,
+    reason: null,
+    detail: null,
+  });
+  const line = {
+    sourcePath: "C:/Docs",
+    sourceLabel: "Docs",
+    snapshots: 2,
+    firstAt: null,
+    lastAt: null,
+  };
+  const restored = (req: CliRequest) => ({
+    snapshotId: SNAP.id,
+    destination: req.op === "restore" || req.op === "restoreVersion" ? req.to : "",
+    files: 2,
+    directories: 1,
+    bytesVerified: 2048,
+    notInBackup: [],
+    previousVersion: [],
+    metadataWarnings: [{}],
+  });
+
+  function backend(extra: Parameters<typeof defaultHandler>[0] = {}) {
+    state.handler = defaultHandler({
+      historyTimeline: () => ({
+        resolved: { line, relText: "" },
+        changes: [
+          change("a.txt", "added", OLD, "2026-12-07T10:00:00Z"),
+          change("b.txt", "added", OLD, "2026-12-07T10:00:00Z"),
+          change("a.txt", "modified", SNAP.id, SNAP.committedAt),
+          change("b.txt", "deleted", SNAP.id, SNAP.committedAt),
+        ],
+        truncated: false,
+        gaps: [],
+        pending: ["c.txt"],
+      }),
+      restore: (req, progress) => {
+        progress({
+          stage: "restore",
+          done: 2,
+          total: 2,
+          bytes: 2048,
+          totalBytes: 2048,
+          finished: true,
+        });
+        return restored(req);
+      },
+      restoreVersion: (req) => restored(req),
+      ...extra,
+    });
+  }
+
+  async function open() {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Restaurar" }));
+    await screen.findByRole("heading", { name: "Restaurar" });
+    return user;
+  }
+
+  it("linha do tempo agrupa por backup e restaura tudo numa pasta nova", async () => {
+    backend();
+    pick.mockResolvedValue("D:\\");
+    const user = await open();
+    const summary = await screen.findByText("1 alterado · 1 excluído");
+    const first = summary.closest("li");
+    expect(screen.getByText(/1 alteração\(ões\) detectada\(s\) e ainda sem backup/))
+      .toBeTruthy();
+    if (!first) throw new Error("sem item");
+    await user.click(
+      within(first).getByRole("button", { name: "Restaurar tudo" }),
+    );
+    const dlg = await screen.findByRole("dialog", { name: "Restaurar" });
+    const go = within(dlg).getByRole("button", { name: "Restaurar" });
+    expect(disabled(go)).toBe(true);
+    await user.click(within(dlg).getByRole("button", { name: "Escolher…" }));
+    const name = within(dlg).getByLabelText("Nome da pasta nova");
+    await user.clear(name);
+    await user.type(name, "ruim?");
+    expect(text(dlg)).toContain("O nome não pode ter");
+    expect(disabled(go)).toBe(true);
+    await user.clear(name);
+    await user.type(name, "Volta");
+    expect(text(dlg)).toContain("D:\\Volta");
+    await user.click(go);
+    expect(await within(dlg).findByText(/Pronto:/)).toBeTruthy();
+    expect(text(dlg)).toContain("2 arquivo(s) e 1 pasta(s) restaurados e conferidos");
+    expect(text(dlg)).toContain("sem as datas ou atributos originais");
+    const req = state.calls.find((c) => c.op === "restore");
+    expect(req).toEqual({
+      op: "restore",
+      repo: REPO.location,
+      snapshot: SNAP.id,
+      to: "D:\\Volta",
+      path: null,
+      copy: null,
+      downloadTo: null,
+      password: null,
+    });
+  });
+
+  it("explorar pede a senha uma vez, navega e restaura um item", async () => {
+    const seen: (string | null)[] = [];
+    backend({
+      snapshotExplore: (req) => {
+        if (req.op !== "snapshotExplore") return null;
+        seen.push(req.password);
+        if (req.password !== "senha-certa-123")
+          throw new CliFailure("cli.secret_missing", "faltou a senha");
+        const inSub = req.folder.length > 0;
+        return {
+          snapshotId: SNAP.id,
+          committedAt: SNAP.committedAt,
+          sourceLabel: "Docs",
+          path: req.folder,
+          entries: inSub
+            ? [
+                {
+                  name: "foto.jpg",
+                  kind: "file",
+                  size: 2048,
+                  modified: null,
+                  files: 0,
+                  bytes: 0,
+                },
+              ]
+            : [
+                {
+                  name: "Fotos",
+                  kind: "directory",
+                  size: 0,
+                  modified: null,
+                  files: 3,
+                  bytes: 4096,
+                },
+              ],
+          skipped: inSub
+            ? []
+            : [
+                {
+                  name: "aberto.pst",
+                  reason: "inUse",
+                  reasonText: "em uso por outro programa",
+                  detail: null,
+                },
+              ],
+        };
+      },
+    });
+    pick.mockResolvedValue("D:\\Volta");
+    const user = await open();
+    await user.click(screen.getByRole("tab", { name: "Explorar um backup" }));
+    const dlg = await screen.findByRole("dialog", {
+      name: "Senha do repositório",
+    });
+    await user.type(within(dlg).getByLabelText("Senha"), "senha-certa-123");
+    await user.click(within(dlg).getByRole("button", { name: "Continuar" }));
+    const table = await screen.findByRole("table");
+    expect(text(table)).toContain("3 arquivo(s) · 4 KB");
+    expect(screen.getByText(/aberto.pst/)).toBeTruthy();
+    await user.click(within(table).getByRole("button", { name: "Fotos" }));
+    // Mesma senha, sem perguntar de novo.
+    const inner = await screen.findByText("foto.jpg");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(seen.slice(-1)).toEqual(["senha-certa-123"]);
+    const row = inner.closest("tr");
+    if (!row) throw new Error("sem linha");
+    await user.click(
+      within(row).getByRole("button", { name: "Restaurar foto.jpg" }),
+    );
+    const r = await screen.findByRole("dialog", { name: "Restaurar" });
+    expect(text(r)).toContain("Fotos\\foto.jpg");
+    await user.click(within(r).getByRole("button", { name: "Escolher…" }));
+    await user.click(within(r).getByRole("button", { name: "Restaurar" }));
+    await within(r).findByText(/Pronto:/);
+    const req = state.calls.find((c) => c.op === "restore");
+    expect(req).toMatchObject({
+      path: ["Fotos", "foto.jpg"],
+      password: "senha-certa-123",
+    });
+  });
+
+  it("versões de um arquivo restauram a versão escolhida", async () => {
+    backend({
+      snapshotExplore: () => ({
+        snapshotId: SNAP.id,
+        committedAt: SNAP.committedAt,
+        sourceLabel: "Docs",
+        path: [],
+        entries: [
+          {
+            name: "a.txt",
+            kind: "file",
+            size: 10,
+            modified: null,
+            files: 0,
+            bytes: 0,
+          },
+        ],
+        skipped: [],
+      }),
+      historyVersions: () => ({
+        resolved: { line, relText: "a.txt" },
+        entries: [
+          change("a.txt", "added", OLD, "2026-12-07T10:00:00Z", 1),
+          change("a.txt", "modified", SNAP.id, SNAP.committedAt, 2),
+        ],
+      }),
+    });
+    pick.mockResolvedValue("D:\\Volta");
+    const user = await open();
+    await user.click(screen.getByRole("tab", { name: "Explorar um backup" }));
+    await user.click(await screen.findByRole("button", { name: "Versões" }));
+    const v = await screen.findByRole("dialog", { name: "Versões do arquivo" });
+    expect(text(v)).toContain("C:\\Docs\\a.txt");
+    const one = (await within(v).findByText("Versão 1")).closest("li");
+    if (!one) throw new Error("sem versão");
+    await user.click(
+      within(one).getByRole("button", { name: "Restaurar esta versão" }),
+    );
+    const r = await screen.findByRole("dialog", { name: "Restaurar" });
+    await user.click(within(r).getByRole("button", { name: "Escolher…" }));
+    await user.click(within(r).getByRole("button", { name: "Restaurar" }));
+    await within(r).findByText(/Pronto:/);
+    expect(state.calls.find((c) => c.op === "restoreVersion")).toMatchObject({
+      file: "C:\\Docs\\a.txt",
+      version: 1,
+    });
+    expect(
+      state.calls.find((c) => c.op === "historyVersions"),
+    ).toMatchObject({ file: "C:\\Docs\\a.txt" });
+  });
+
+  it("excluídos restauram a última versão; cópia SFTP pede onde baixar", async () => {
+    backend({
+      destList: () => [
+        { ...DEST, id: "abcd", kind: "sftp", location: "srv:/backup" },
+      ],
+      historyDeleted: () => [
+        {
+          origin: { line, relText: "" },
+          deleted: [
+            {
+              path: "sub\\velho.txt",
+              deletedAt: SNAP.committedAt,
+              deletedInSnapshot: SNAP.id,
+              lastVersion: change(
+                "sub\\velho.txt",
+                "added",
+                OLD,
+                "2026-12-07T10:00:00Z",
+              ),
+            },
+          ],
+        },
+      ],
+    });
+    pick.mockResolvedValue("D:\\Volta");
+    const user = await open();
+    await user.click(screen.getByRole("tab", { name: "Arquivos excluídos" }));
+    const item = (await screen.findByText("sub\\velho.txt")).closest("li");
+    if (!item) throw new Error("sem item");
+    await user.click(within(item).getByRole("button", { name: "Restaurar" }));
+    const r = await screen.findByRole("dialog", { name: "Restaurar" });
+    const [where] = within(r).getAllByRole("button", { name: "Escolher…" });
+    if (!where) throw new Error("sem botão");
+    await user.click(where);
+    await user.selectOptions(within(r).getByLabelText("Restaurar de"), "abcd");
+    const go = within(r).getByRole("button", { name: "Restaurar" });
+    expect(disabled(go)).toBe(true);
+    const picks = within(r).getAllByRole("button", { name: "Escolher…" });
+    const download = picks[1];
+    if (!download) throw new Error("sem botão");
+    await user.click(download);
+    expect(disabled(go)).toBe(false);
+    await user.click(go);
+    await within(r).findByText(/Pronto:/);
+    expect(state.calls.find((c) => c.op === "restore")).toMatchObject({
+      snapshot: OLD,
+      path: ["sub", "velho.txt"],
+      copy: "abcd",
+      downloadTo: "D:\\Volta",
+    });
   });
 });

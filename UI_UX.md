@@ -92,3 +92,23 @@ preparada para internacionalização.
 -   Ações destrutivas (parar de monitorar, remover destino) pedem
     confirmação e dizem o que **não** é apagado.
 
+
+## 10. Restaurar (Fase 12b, ADR-029)
+
+-   Menu: Painel, Meus backups, **Restaurar**, Destinos, Aparência.
+-   Três abas: Linha do tempo (cada backup com o resumo "3 novos · 1
+    alterado", lista das mudanças, "Explorar" e "Restaurar tudo"; aviso
+    de alterações ainda sem backup), Explorar um backup (escolher o
+    backup pela data, navegar pelas pastas com trilha clicável, tamanho e
+    data; nas pastas, quantos arquivos e bytes há dentro; o que não foi
+    copiado naquela pasta e por quê; "Versões" de cada arquivo) e
+    Arquivos excluídos (última versão guardada de cada um).
+-   Janela Restaurar: onde criar a pasta nova (seletor) e o nome
+    (sugestão "Restaurado AAAA-MM-DD HHhMM"; nome inválido no Windows
+    explicado na hora), de onde restaurar (repositório ou uma cópia;
+    SFTP pede onde baixar), o caminho final mostrado antes de confirmar,
+    progresso real e resultado (arquivos, pastas e bytes conferidos;
+    avisos de itens não copiados, de versão anterior e de datas ou
+    atributos que não voltaram).
+-   A senha é pedida uma vez por repositório enquanto a tela está
+    aberta.
