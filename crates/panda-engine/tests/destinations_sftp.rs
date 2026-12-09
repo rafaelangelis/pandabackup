@@ -142,6 +142,7 @@ fn restore_from(
             snapshot_id: snap,
             destination: to,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();

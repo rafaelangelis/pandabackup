@@ -8,8 +8,12 @@
 //! 3. cada arquivo é montado a partir dos objetos (cada objeto conferido pelo
 //!    envelope e pelo identificador), gravado, recebe flush, é **relido do
 //!    disco** e comparado com o BLAKE3 do manifest;
-//! 4. datas e atributos suportados são aplicados (pastas por último);
-//! 5. só então a pasta parcial é renomeada para o destino (sem sobrescrever).
+//! 4. manifest v4: fluxos alternativos (conferidos como o conteúdo) e
+//!    hard links entre os itens restaurados juntos;
+//! 5. datas e atributos suportados são aplicados (pastas por último);
+//! 6. só se pedido, as permissões gravadas (só as explícitas; as herdadas
+//!    vêm do destino), das pastas mais rasas para as mais fundas;
+//! 7. só então a pasta parcial é renomeada para o destino (sem sobrescrever).
 //!
 //! O destino só aparece com tudo conferido. Se algo falhar, a pasta parcial
 //! fica no disco (nunca é apagada automaticamente) e o erro informa onde.
@@ -17,11 +21,13 @@
 //! é criado com `create_new`.
 
 use panda_fs_windows::FsError;
+use panda_fs_windows::ntfs::{self, SecurityApplied};
 use panda_fs_windows::token::{as_client, as_client_io};
+use panda_repository::format::Segment;
 use panda_repository::format::{self, display_path, path_key};
 use panda_repository::{Entry, Id, Name, RepoError, Repository, SkipReason, Times, VerifyLevel};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -109,6 +115,11 @@ pub struct RestoreRequest<'a> {
     /// Só este arquivo/pasta do snapshot (com o que houver dentro). O item
     /// vai para dentro do destino com o próprio nome.
     pub selection: Option<Vec<Name>>,
+    /// Manifest v4: aplicar também as permissões gravadas (só as entradas
+    /// explícitas da DACL e o dono, quando o Windows deixa). Desligado por
+    /// padrão: permissões de outra máquina ou de outro usuário podem
+    /// trancar quem restaurou fora dos arquivos (ADR-032).
+    pub permissions: bool,
 }
 
 /// Item que estava na origem mas não entrou no backup.
@@ -136,8 +147,22 @@ pub struct RestoreReport {
     /// Arquivos que não puderam ser lidos naquele backup (ex.: em uso) e
     /// por isso guardam a versão anterior; restaurados com essa versão.
     pub previous_version: Vec<NotInBackup>,
-    /// Datas/atributos que não puderam ser aplicados (o conteúdo está certo).
+    /// Manifest v4: itens restaurados cujas permissões ou fluxos não
+    /// puderam ser lidos naquele backup.
+    pub metadata_missing: Vec<NotInBackup>,
+    /// Datas/atributos/fluxos/permissões que não puderam ser aplicados (o
+    /// conteúdo está certo).
     pub metadata_warnings: Vec<String>,
+    /// Manifest v4: fluxos alternativos gravados e conferidos.
+    pub streams: u64,
+    /// Manifest v4: nomes recriados como hard link do arquivo já restaurado.
+    pub hard_links: u64,
+    /// O backup tem permissões gravadas para os itens restaurados.
+    pub permissions_available: bool,
+    /// Itens com as permissões aplicadas (só com o pedido).
+    pub permissions_applied: u64,
+    /// Desses, com o dono de quem restaurou (o Windows não deixou trocar).
+    pub permissions_owner_kept: u64,
 }
 
 /// Pontos de falha da restauração (testes).
@@ -293,9 +318,24 @@ fn run(
     let (selected, strip, prefix) = select(&manifest.entries, req.selection.as_deref())?;
     let in_manifest: HashSet<Vec<Vec<u16>>> =
         manifest.entries.iter().map(|e| path_key(&e.path)).collect();
+    // Manifest v4: permissões ou fluxos que não puderam ser lidos (o
+    // conteúdo está no backup e é restaurado).
+    let metadata_missing: Vec<NotInBackup> = manifest
+        .skipped
+        .iter()
+        .filter(|s| s.reason == SkipReason::MetadataUnreadable)
+        .filter(|s| path_key(&s.path).starts_with(&prefix))
+        .map(|s| NotInBackup {
+            path: s.display_path(),
+            reason: s.reason,
+            reason_text: s.reason.describe(),
+            detail: s.detail.clone(),
+        })
+        .collect();
     let (previous_version, not_in_backup): (Vec<_>, Vec<_>) = manifest
         .skipped
         .iter()
+        .filter(|s| s.reason != SkipReason::MetadataUnreadable)
         .filter(|s| path_key(&s.path).starts_with(&prefix))
         .map(|s| {
             (
@@ -327,9 +367,16 @@ fn run(
             bytes_verified: 0,
             not_in_backup,
             previous_version,
+            metadata_missing,
             metadata_warnings: Vec::new(),
+            streams: 0,
+            hard_links: 0,
+            permissions_available: selected.iter().any(|e| e.security.is_some()),
+            permissions_applied: 0,
+            permissions_owner_kept: 0,
         },
         faults: &mut faults,
+        restored: HashMap::new(),
     };
     let fail = |error: RestoreError| RestoreFailure {
         error,
@@ -347,13 +394,20 @@ fn run(
         .filter(|e| !e.is_dir())
         .map(|e| e.size)
         .sum();
+    // Itens criados como hard link (dividem permissões e fluxos com o alvo).
+    let mut linked: HashSet<Vec<Vec<u16>>> = HashSet::new();
     for entry in &selected {
         let rel = &entry.path[strip..];
         let target = job.ensure_parents(rel).map_err(fail)?;
         if entry.is_dir() {
             job.create_dir(&target, rel).map_err(fail)?;
+            job.write_streams(&target, entry).map_err(fail)?;
             dirs.push((target, entry));
         } else {
+            if job.link(&target, entry) {
+                linked.insert(path_key(&entry.path));
+                continue;
+            }
             job.write_file(&target, entry).map_err(fail)?;
             job.faults.hit(RestorePoint::FileWritten).map_err(fail)?;
             panda_repository::progress::report(
@@ -376,6 +430,23 @@ fn run(
     //    das mais fundas para as mais rasas.
     for (path, entry) in dirs.iter().rev() {
         job.apply_metadata(path, entry);
+    }
+    // 6. Permissões, só com o pedido: das pastas mais rasas para as mais
+    //    fundas (o manifest lista cada pasta antes do que está dentro), para
+    //    a herança de cada item sair da pasta já pronta.
+    if req.permissions {
+        for entry in &selected {
+            if linked.contains(&path_key(&entry.path)) {
+                continue;
+            }
+            if let Some(sddl) = entry
+                .security
+                .and_then(|i| manifest.security_descriptors.get(i as usize))
+            {
+                let path = job.path_of(&entry.path[strip..]);
+                job.apply_security(&path, entry, sddl);
+            }
+        }
     }
 
     // 6. Publicação.
@@ -487,6 +558,9 @@ struct Job<'a> {
     created_dirs: HashSet<Vec<Vec<u16>>>,
     report: RestoreReport,
     faults: &'a mut Faults,
+    /// Arquivos já gravados (caminho do manifest, sem maiúsculas → onde
+    /// ficaram), para recriar os hard links.
+    restored: HashMap<Vec<Vec<u16>>, PathBuf>,
 }
 
 /// Tamanho do buffer da releitura de conferência.
@@ -571,10 +645,154 @@ impl Job<'_> {
         if size != entry.size || hasher.finalize().to_hex().as_str() != expected {
             return Err(RestoreError::ContentMismatch(display));
         }
+        // Fluxos antes das datas: gravar um fluxo muda a data de modificação.
+        self.write_streams(path, entry)?;
         self.apply_metadata(path, entry);
         self.report.files += 1;
         self.report.bytes_verified += size;
+        self.restored
+            .insert(path_key(&entry.path), path.to_path_buf());
         Ok(())
+    }
+
+    /// Hard link (manifest v4): se o outro nome já foi restaurado agora,
+    /// cria este como mais um nome dele. Devolve `false` quando não dá (o
+    /// alvo ficou fora da seleção ou o Windows recusou): o arquivo é
+    /// gravado normalmente.
+    fn link(&mut self, path: &Path, entry: &Entry) -> bool {
+        let Some(target) = entry
+            .hard_link
+            .as_ref()
+            .and_then(|t| self.restored.get(&path_key(t)))
+            .cloned()
+        else {
+            return false;
+        };
+        match as_client(
+            |e| FsError::Io {
+                op: "agir como o usuário",
+                source: e,
+            },
+            || ntfs::create_hard_link(path, &target),
+        ) {
+            Ok(()) => {
+                self.report.files += 1;
+                self.report.hard_links += 1;
+                self.restored
+                    .insert(path_key(&entry.path), path.to_path_buf());
+                true
+            }
+            Err(e) => {
+                self.report.metadata_warnings.push(format!(
+                    "{}: hard link não recriado, gravado como arquivo separado ({e})",
+                    entry.display_path()
+                ));
+                false
+            }
+        }
+    }
+
+    /// Fluxos alternativos (manifest v4): cada um criado sem sobrescrever,
+    /// gravado, relido e conferido como o conteúdo. Destino que não aceita
+    /// fluxos (FAT, exFAT) vira aviso; conteúdo que não confere é erro.
+    fn write_streams(&mut self, path: &Path, entry: &Entry) -> Result<(), RestoreError> {
+        for st in &entry.streams {
+            let shown = format!("{}:{}", entry.display_path(), st.name.display());
+            let sp = ntfs::stream_path(path, &st.name.units());
+            let created = as_client_io(|| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&sp)
+            });
+            let f = match created {
+                Ok(f) => f,
+                Err(e) => {
+                    self.report
+                        .metadata_warnings
+                        .push(format!("{shown}: fluxo não restaurado ({e})"));
+                    continue;
+                }
+            };
+            self.write_verified(f, &sp, &st.segments, st.size, &st.content_hash, &shown)?;
+            self.report.streams += 1;
+        }
+        Ok(())
+    }
+
+    /// Grava os pedaços num arquivo já criado, confere, faz flush e relê do
+    /// disco conferindo de novo.
+    fn write_verified(
+        &self,
+        mut f: std::fs::File,
+        path: &Path,
+        segments: &[Segment],
+        expected_size: u64,
+        expected: &str,
+        shown: &str,
+    ) -> Result<(), RestoreError> {
+        let mut hasher = blake3::Hasher::new();
+        let mut size: u64 = 0;
+        for seg in segments {
+            let id = Id::parse(&seg.object_id)
+                .ok_or_else(|| RestoreError::ContentMismatch(shown.to_owned()))?;
+            let data = self.repo.read_object(id, seg.len)?;
+            hasher.update(&data);
+            size += data.len() as u64;
+            f.write_all(&data)
+                .map_err(|e| RestoreError::io("gravar fluxo", e))?;
+        }
+        f.sync_all()
+            .map_err(|e| RestoreError::io("flush do fluxo", e))?;
+        drop(f);
+        if size != expected_size || hasher.finalize().to_hex().as_str() != expected {
+            return Err(RestoreError::ContentMismatch(shown.to_owned()));
+        }
+        let mut f = as_client_io(|| std::fs::File::open(path))
+            .map_err(|e| RestoreError::io("reler fluxo", e))?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; REREAD_BUF];
+        let mut size: u64 = 0;
+        loop {
+            let n = match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(RestoreError::io("reler fluxo", e)),
+            };
+            hasher.update(&buf[..n]);
+            size += n as u64;
+        }
+        if size != expected_size || hasher.finalize().to_hex().as_str() != expected {
+            return Err(RestoreError::ContentMismatch(shown.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Permissões gravadas (só com o pedido). Falha vira aviso: o conteúdo
+    /// já foi conferido.
+    fn apply_security(&mut self, path: &Path, entry: &Entry, sddl: &str) {
+        match as_client(
+            |e| FsError::Io {
+                op: "agir como o usuário",
+                source: e,
+            },
+            || ntfs::apply_security(path, sddl),
+        ) {
+            Ok(SecurityApplied::Full) => self.report.permissions_applied += 1,
+            Ok(SecurityApplied::OwnerKept) => {
+                self.report.permissions_applied += 1;
+                self.report.permissions_owner_kept += 1;
+            }
+            Ok(SecurityApplied::NullDaclSkipped) => self.report.metadata_warnings.push(format!(
+                "{}: permissões não aplicadas (no backup, todos podiam tudo; ficou a da pasta de destino)",
+                entry.display_path()
+            )),
+            Err(e) => self.report.metadata_warnings.push(format!(
+                "{}: permissões não aplicadas ({e})",
+                entry.display_path()
+            )),
+        }
     }
 
     /// Datas e atributos. Falha aqui não invalida o conteúdo (já

@@ -668,7 +668,7 @@ pub fn create_snapshot_from_files(
         for src in &sources {
             let result =
                 match backup::capture(&mut writer, &src.path, vec![src.name.clone()], src.attrs) {
-                    Ok(Ok((a, _, _, _))) => {
+                    Ok(Ok(a)) => {
                         entries.push(a);
                         continue;
                     }

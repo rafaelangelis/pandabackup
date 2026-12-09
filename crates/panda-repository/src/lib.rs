@@ -48,7 +48,7 @@ pub use fault::FaultPoint;
 pub use fault::{CRASH_EXIT_CODE, FaultAction, FaultPlan};
 pub use format::{
     CommitRecord, Entry, EntryKind, InvalidRecord, Manifest, Name, RepoHeader, SkipReason, Skipped,
-    Times,
+    StreamEntry, Times,
 };
 pub use gc::GcRun;
 pub use panda_crypto::{KdfParams, RecoveryKey, SecretKey};
@@ -56,7 +56,7 @@ pub use verify::{
     GcItem, GcPlan, NonceAudit, Problem, SnapshotCheck, SnapshotState, UNREADABLE_NOW, VerifyLevel,
     VerifyReport,
 };
-pub use writer::{AddedEntry, CapturedFile, CommitOutcome, SnapshotWriter};
+pub use writer::{AddedEntry, CapturedFile, CommitOutcome, EntryMeta, SnapshotWriter};
 
 use envelope::Kind;
 use fault::Faults;

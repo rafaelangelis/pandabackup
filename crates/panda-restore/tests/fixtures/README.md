@@ -25,3 +25,20 @@ lendo, verificando e restaurando o formato v1. As pastas vazias
 
 Prova que versões novas continuam lendo, verificando, restaurando e
 indexando (linha do tempo da Fase 5) o formato v2. **Nunca altere.**
+
+`repo-v3-fase12/`: repositório **cifrado** (formato 3, senha
+`senha-fixture-fase12`, KDF mínimo de teste) criado pelo binário da Fase
+12c2 (commit `bfaff1e`, manifest versão 3) com `snapshot create --dir` de
+uma pasta `Documentos` que tinha, de propósito, o que o manifest v3 **não**
+guarda (R24):
+
+| Item | Na origem | No snapshot v3 |
+|---|---|---|
+| `relatório.txt` | `versão da Fase 12\r\n` + fluxo `Zone.Identifier` (`[ZoneTransfer]\r\nZoneId=3\r\n`) | só o conteúdo |
+| `original.txt` e `link.txt` | o mesmo arquivo (hard link), `mesmo arquivo` | dois arquivos comuns (um objeto) |
+| `privado.txt` | `só para mim` + permissão explícita de leitura para Usuários | só o conteúdo |
+| `Sub\nota.txt` | `nota` | conteúdo |
+
+Snapshot `fbda6eb3-7cb8-46bd-a916-4fa6d7acecef`. Prova que versões novas
+(manifest v4) continuam verificando e restaurando o v3 (só conteúdo, datas e
+atributos, mesmo pedindo as permissões). **Nunca altere.**

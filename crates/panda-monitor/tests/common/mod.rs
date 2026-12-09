@@ -194,6 +194,7 @@ pub fn restored(base: &Path, snapshot: &str, dest: &Path) -> BTreeMap<PathBuf, O
             snapshot_id: snapshot,
             destination: dest,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();

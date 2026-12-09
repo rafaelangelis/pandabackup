@@ -315,6 +315,83 @@ indexados na linha do tempo (`snapshots_from_earlier_phases_are_indexed`).
 - Não há migração de dados no repositório: snapshots antigos continuam
   na versão em que foram gravados.
 
+### 10.11 Manifest versão 4 (Fase USN + R24, parte A, ADR-032)
+
+Só o manifest mudou (`formatVersion = 4`; `preservation =
+"content-times-attributes-security-streams-hardlinks"`). Cabeçalho,
+envelope, objetos, commit e journal são os mesmos; vale nos formatos de
+repositório 1, 2 e 3 (no 3 o manifest é cifrado).
+
+| Campo | Onde | Conteúdo |
+|---|---|---|
+| `securityDescriptors` | manifest, opcional | tabela sem repetição de permissões em SDDL: dono, grupo e DACL, **sem SACL**; ASCII imprimível (espaço incluído), até 64 KiB cada |
+| `security` | entrada, opcional | índice na tabela (ausente = não lida; o item vai para `skipped` com `metadataUnreadable`) |
+| `streams` | entrada (arquivo ou pasta), opcional | fluxos alternativos `$DATA`: `name` (validado como nome de arquivo, sem repetição ignorando maiúsculas), `size`, `contentHash` (BLAKE3) e `segments` (mesmas regras de divisão do conteúdo); até 256 |
+| `hardLink` | entrada (só arquivo), opcional | caminho de outro nome do mesmo arquivo (mesmo File ID), que **vem antes** no manifest com o mesmo hash e tamanho |
+| `times.changed` | entrada, opcional | data de mudança NTFS (`ChangeTime`, 100 ns desde 1601) |
+| motivo `metadataUnreadable` | `skipped` | o conteúdo **foi** copiado (o item está em `entries`); permissões ou fluxos não foram lidos, com o motivo em `detail` |
+
+Todos são **recusados** em manifests v1–v3. Os objetos dos fluxos contam
+no `objectCount` do commit, são relidos pela verificação completa (o
+problema aparece como `caminho:fluxo`), entram no conjunto usado pela
+coleta de lixo e na lista de pedaços do catálogo; as cópias levam a
+pasta `objects` inteira, então os levam também.
+
+**Leitura na origem.** Cada item é aberto com `FILE_READ_ATTRIBUTES |
+READ_CONTROL` (sem seguir ponto de reanálise) para a data de mudança, o
+número de nomes e a SDDL; os fluxos são listados por `FileStreamInfo` e
+cada um é aberto como `item:nome` com o mesmo compartilhamento do
+conteúdo e conferido antes e depois (tamanho); sob o serviço, só se o
+dono da pasta pode ler o arquivo. Incremental: arquivo com tamanho,
+criação e modificação iguais e não marcado pelo vigia tem o conteúdo
+reaproveitado; se a data de mudança também é igual, permissões e fluxos
+vêm do snapshot anterior, senão são relidos (o conteúdo não). Base v3 →
+o primeiro v4 relê permissões e fluxos de tudo (sem reler conteúdo
+igual).
+
+**Restauração.** Fluxos depois do conteúdo e antes das datas, criados
+sem sobrescrever, relidos e conferidos; hard link com `CreateHardLinkW`
+se o alvo foi restaurado na mesma operação; permissões só com
+`--permissoes` (só ACEs explícitas, proteção contra herança do
+original, das pastas rasas para as fundas, como o usuário, antes de
+publicar; dono só se o Windows deixar). Detalhes: RESTORE_AND_RETENTION.md
+§7.
+
+**Compatibilidade.** Esta versão lê v1–v4. Gabarito novo
+`fixtures/repo-v3-fase12` (cifrado, gravado pelo binário da Fase 12c2 de
+uma pasta com fluxo, hard link e permissão explícita):
+`phase_12_repository_v3_still_verifies_and_restores_content_only`
+verifica e restaura só o conteúdo (com e sem o pedido de permissões).
+
+**Rollback** (conferido com o binário `bfaff1e` em 2026-12-09):
+- O aplicativo antigo mostra o snapshot v4 como `DEGRADADO`
+  (`manifest.unsupported_version`, "atualize o aplicativo"), recusa
+  restaurá-lo (`restore.snapshot_degraded`) e **não altera nada** (MD5
+  dos 11 arquivos do repositório igual antes e depois).
+- `repo gc` antigo (simulado e de verdade, numa cópia) **recusa**: "não
+  se sabe o que ele usa"; nada apagado. A verificação antiga lista os
+  objetos do v4 como "não referenciados (não são apagados)".
+- Backup pelo aplicativo antigo num repositório que já tem v4 grava um
+  snapshot v3; o aplicativo atual lista os dois e `repo verify --full`
+  dá `Resultado: OK`.
+- Catálogo: nada mudou (sem migração).
+
+**Medições** (2026-12-09, release, mesma máquina, pasta de 5.000
+arquivos de 2–4 KB em 100 pastas, sem fluxos nem permissões explícitas,
+manifest cifrado; código `bfaff1e` × parte A, pelo mesmo teste do motor
+`backup_folder`):
+
+| | v3 (`bfaff1e`) | v4 | diferença |
+|---|---|---|---|
+| Incremental sem mudança (média de 5) | 469 ms | 485 ms | +3,5% (uma abertura a mais por arquivo, para a data de mudança) |
+| Manifest do snapshot | 1.883.164 bytes | 2.097.783 bytes | +11% (data de mudança e índice de permissão por item; a tabela tem poucas linhas) |
+| Backup completo | 30,6 s | 26,0 s | dentro do ruído do disco (o v4 não é mais rápido) |
+| Restauração completa (CLI release, 2 rodadas cada) | 31,4 / 26,3 s sem `--permissoes` | 28,4 / 28,0 s com `--permissoes` | aplicar permissões em 5.100 itens fica dentro do ruído |
+
+Depois de restaurar com permissões numa pasta do usuário, os arquivos
+ficam com o usuário como dono, sem entradas explícitas novas e com as
+herdadas da pasta de destino (conferido).
+
 ## 11. Formato 2 (Fase 6) — pedaços por conteúdo e identificador HMAC
 
 > Continua **experimental e sem criptografia**

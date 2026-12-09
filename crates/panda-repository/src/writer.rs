@@ -4,7 +4,7 @@ use crate::envelope::{self, Id, Kind};
 use crate::fault::FaultPoint;
 use crate::format::{
     self, CommitRecord, Entry, EntryKind, JournalRecord, Manifest, Name, Segment, SkipReason,
-    Skipped, Times,
+    Skipped, StreamEntry, Times,
 };
 use crate::{Chunker, Published, RepoError, Repository, StagePoints, now_utc, read_file, to_json};
 use serde::Serialize;
@@ -54,7 +54,43 @@ pub struct SnapshotWriter<'r> {
     /// Formato 2: divisor de pedaços (cópia do do repositório).
     chunker: Option<Chunker>,
     buf: Vec<u8>,
+    /// Manifest v4: descritores de segurança (SDDL), cada um uma vez.
+    security: Vec<String>,
+    security_index: HashMap<String, u32>,
 }
+
+/// Metadados de uma entrada do manifest. Os campos do manifest v4
+/// (permissões, fluxos, hard link e a data de mudança em `times`) são
+/// opcionais: ausentes, o item é restaurado só com conteúdo, datas e
+/// atributos.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryMeta {
+    pub times: Option<Times>,
+    /// Só os bits de [`format::ATTRIBUTE_MASK`] são guardados.
+    pub attributes: Option<u32>,
+    pub file_id: Option<u128>,
+    /// Dono, grupo e DACL em SDDL ([`format::sddl_ok`]).
+    pub security: Option<String>,
+    pub streams: Vec<StreamEntry>,
+    /// Outro nome do mesmo arquivo, já adicionado a este snapshot com o
+    /// mesmo conteúdo.
+    pub hard_link: Option<Vec<Name>>,
+}
+
+impl EntryMeta {
+    /// Só datas, atributos e ID (o que os manifests v2/v3 guardam).
+    pub fn basic(times: Option<Times>, attributes: Option<u32>, file_id: Option<u128>) -> Self {
+        Self {
+            times,
+            attributes,
+            file_id,
+            ..Self::default()
+        }
+    }
+}
+
+/// Conteúdo gravado: tamanho, BLAKE3 e pedaços.
+type Content = (u64, String, Vec<Segment>);
 
 /// Contagens medidas durante a gravação (nunca estimadas).
 #[derive(Debug, Default, Clone, Copy)]
@@ -179,6 +215,8 @@ impl Repository {
             started: std::time::Instant::now(),
             chunker,
             buf: Vec::new(),
+            security: Vec::new(),
+            security_index: HashMap::new(),
         })
     }
 
@@ -328,26 +366,118 @@ impl SnapshotWriter<'_> {
 
     /// Adiciona uma pasta (vazia ou não). As pastas precisam vir antes do
     /// que está dentro delas.
-    pub fn add_directory(
-        &mut self,
-        path: Vec<Name>,
-        times: Option<Times>,
-        attributes: Option<u32>,
-        file_id: Option<u128>,
-    ) -> Result<(), RepoError> {
+    pub fn add_directory(&mut self, path: Vec<Name>, meta: EntryMeta) -> Result<(), RepoError> {
         let key = self.check_new_path(&path)?;
+        if meta.hard_link.is_some() {
+            return Err(RepoError::InvalidEntryPath(format!(
+                "{}: pasta não tem hard link",
+                format::display_path(&path)
+            )));
+        }
+        self.claim_streams(&path, &meta.streams)?;
+        let security = self.intern_security(&path, meta.security)?;
         self.entries.push(Entry {
             path,
             kind: EntryKind::Directory,
             size: 0,
             content_hash: None,
             segments: Vec::new(),
-            times,
-            attributes: attributes.map(|a| a & format::ATTRIBUTE_MASK),
-            file_id: file_id.map(format::file_id_text),
+            times: meta.times,
+            attributes: meta.attributes.map(|a| a & format::ATTRIBUTE_MASK),
+            file_id: meta.file_id.map(format::file_id_text),
+            security,
+            streams: meta.streams,
+            hard_link: None,
         });
         self.seen.insert(key, true);
         Ok(())
+    }
+
+    /// Guarda o SDDL na tabela do manifest (uma vez) e devolve o índice.
+    fn intern_security(
+        &mut self,
+        path: &[Name],
+        sddl: Option<String>,
+    ) -> Result<Option<u32>, RepoError> {
+        let Some(sddl) = sddl else {
+            return Ok(None);
+        };
+        if !format::sddl_ok(&sddl) {
+            return Err(RepoError::InvalidEntryPath(format!(
+                "{}: permissões em formato inválido",
+                format::display_path(path)
+            )));
+        }
+        if let Some(&i) = self.security_index.get(&sddl) {
+            return Ok(Some(i));
+        }
+        let i = u32::try_from(self.security.len())
+            .map_err(|_| RepoError::InvalidEntryPath("permissões demais".into()))?;
+        self.security.push(sddl.clone());
+        self.security_index.insert(sddl, i);
+        Ok(Some(i))
+    }
+
+    /// Confere os fluxos de uma entrada: limites do formato e cada pedaço
+    /// presente no repositório (capturado agora ou trazido do snapshot
+    /// anterior, conferido por existência).
+    fn claim_streams(&mut self, path: &[Name], streams: &[StreamEntry]) -> Result<(), RepoError> {
+        let bad = |why: &str| {
+            RepoError::InvalidEntryPath(format!("{}: {why}", format::display_path(path)))
+        };
+        if streams.len() > format::MAX_STREAMS {
+            return Err(bad("fluxos alternativos demais"));
+        }
+        let mut names = HashSet::new();
+        let mut ids = Vec::new();
+        for st in streams {
+            st.name.validate().map_err(|r| bad(&r))?;
+            if !names.insert(st.name.collision_key()) {
+                return Err(bad("fluxo repetido"));
+            }
+            for seg in &st.segments {
+                let id = Id::parse(&seg.object_id).ok_or_else(|| bad("pedaço inválido"))?;
+                if !self.objects.contains(&id) && !self.repo.paths.object(id).is_file() {
+                    return Err(RepoError::ObjectMissing(id.to_hex()));
+                }
+                ids.push((id, seg.len));
+            }
+        }
+        for (id, len) in ids {
+            self.tally.chunk(&mut self.objects, id, false, len);
+        }
+        Ok(())
+    }
+
+    /// Hard link: o alvo precisa ser um arquivo já adicionado, com o mesmo
+    /// conteúdo.
+    fn check_hard_link(&self, target: &[Name], hash: &str, size: u64) -> Result<(), RepoError> {
+        let key = format::path_key(target);
+        let ok = self.seen.get(&key) == Some(&false)
+            && self.entries.iter().rev().any(|e| {
+                !e.is_dir()
+                    && e.size == size
+                    && e.content_hash.as_deref() == Some(hash)
+                    && format::path_key(&e.path) == key
+            });
+        if ok {
+            Ok(())
+        } else {
+            Err(RepoError::InvalidEntryPath(format!(
+                "{}: hard link para um arquivo que não está no snapshot com o mesmo conteúdo",
+                format::display_path(target)
+            )))
+        }
+    }
+
+    /// Entrada já adicionada a este snapshot (arquivo ou pasta).
+    pub fn entry(&self, path: &[Name]) -> Option<&Entry> {
+        let key = format::path_key(path);
+        self.seen.get(&key)?;
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| format::path_key(&e.path) == key)
     }
 
     /// Registra um item da origem que não foi copiado, com o motivo.
@@ -377,10 +507,44 @@ impl SnapshotWriter<'_> {
         reader: &mut dyn Read,
     ) -> Result<Result<CapturedFile, std::io::Error>, RepoError> {
         self.check_new_path(&path)?;
+        Ok(self
+            .capture_content(reader)?
+            .map(|(size, content_hash, segments)| CapturedFile {
+                path,
+                size,
+                content_hash,
+                segments,
+            }))
+    }
+
+    /// Manifest v4: lê um fluxo alternativo até o fim e grava o conteúdo
+    /// como o de um arquivo. Vai para o manifest junto com a entrada do
+    /// arquivo ou pasta ([`EntryMeta::streams`]).
+    pub fn capture_stream(
+        &mut self,
+        name: Name,
+        reader: &mut dyn Read,
+    ) -> Result<Result<StreamEntry, std::io::Error>, RepoError> {
+        name.validate().map_err(RepoError::InvalidEntryPath)?;
+        Ok(self
+            .capture_content(reader)?
+            .map(|(size, content_hash, segments)| StreamEntry {
+                name,
+                size,
+                content_hash,
+                segments,
+            }))
+    }
+
+    /// Conteúdo em pedaços: tamanho, hash e pedaços.
+    fn capture_content(
+        &mut self,
+        reader: &mut dyn Read,
+    ) -> Result<Result<Content, std::io::Error>, RepoError> {
         if self.chunker.is_some() {
-            return self.capture_cdc(path, reader);
+            return self.capture_cdc(reader);
         }
-        let display = format::display_path(&path);
+        let display = "conteúdo".to_owned();
         let seg_size = self.repo.segment_rule().max() as usize;
         if self.buf.len() != seg_size {
             self.buf = vec![0u8; seg_size];
@@ -411,21 +575,15 @@ impl SnapshotWriter<'_> {
                 break;
             }
         }
-        Ok(Ok(CapturedFile {
-            path,
-            size,
-            content_hash: hasher.finalize().to_hex().to_string(),
-            segments,
-        }))
+        Ok(Ok((size, hasher.finalize().to_hex().to_string(), segments)))
     }
 
     /// Formato 2: pedaços definidos pelo conteúdo (FastCDC), um por vez na
     /// memória (buffer do tamanho máximo do pedaço).
     fn capture_cdc(
         &mut self,
-        path: Vec<Name>,
         reader: &mut dyn Read,
-    ) -> Result<Result<CapturedFile, std::io::Error>, RepoError> {
+    ) -> Result<Result<Content, std::io::Error>, RepoError> {
         let Self {
             repo,
             objects,
@@ -456,23 +614,21 @@ impl SnapshotWriter<'_> {
             Ok(n) => n,
             Err(e) => return Ok(Err(e)),
         };
-        Ok(Ok(CapturedFile {
-            path,
-            size,
-            content_hash: hasher.finalize().to_hex().to_string(),
-            segments,
-        }))
+        Ok(Ok((size, hasher.finalize().to_hex().to_string(), segments)))
     }
 
     /// Põe no manifest um arquivo capturado, com seus metadados.
     pub fn push_file(
         &mut self,
         file: CapturedFile,
-        times: Option<Times>,
-        attributes: Option<u32>,
-        file_id: Option<u128>,
+        meta: EntryMeta,
     ) -> Result<AddedEntry, RepoError> {
         let key = self.check_new_path(&file.path)?;
+        if let Some(t) = &meta.hard_link {
+            self.check_hard_link(t, &file.content_hash, file.size)?;
+        }
+        self.claim_streams(&file.path, &meta.streams)?;
+        let security = self.intern_security(&file.path, meta.security)?;
         let added = AddedEntry {
             path: format::display_path(&file.path),
             size: file.size,
@@ -485,9 +641,12 @@ impl SnapshotWriter<'_> {
             size: file.size,
             content_hash: Some(file.content_hash),
             segments: file.segments,
-            times,
-            attributes: attributes.map(|a| a & format::ATTRIBUTE_MASK),
-            file_id: file_id.map(format::file_id_text),
+            times: meta.times,
+            attributes: meta.attributes.map(|a| a & format::ATTRIBUTE_MASK),
+            file_id: meta.file_id.map(format::file_id_text),
+            security,
+            streams: meta.streams,
+            hard_link: meta.hard_link,
         });
         self.seen.insert(key, false);
         Ok(added)
@@ -496,14 +655,13 @@ impl SnapshotWriter<'_> {
     /// Põe no manifest um arquivo de um snapshot anterior **sem reler a
     /// origem** (backup incremental). Cada pedaço precisa existir no
     /// repositório; nenhum objeto é apagado nesta fase, então um objeto que
-    /// existe continua existindo. Datas, atributos e ID são os de agora
-    /// (`file_id` nulo mantém o do snapshot anterior, se houver).
+    /// existe continua existindo. Os metadados são os de agora (`file_id`
+    /// nulo mantém o do snapshot anterior, se houver); fluxos e permissões
+    /// vêm de `meta` (o chamador decide se são os de antes ou relidos).
     pub fn push_existing(
         &mut self,
         entry: &Entry,
-        times: Option<Times>,
-        attributes: Option<u32>,
-        file_id: Option<u128>,
+        meta: EntryMeta,
     ) -> Result<AddedEntry, RepoError> {
         if entry.kind != EntryKind::File {
             return Err(RepoError::InvalidEntryPath(format!(
@@ -525,6 +683,11 @@ impl SnapshotWriter<'_> {
             }
             ids.push((id, s.len));
         }
+        if let Some(t) = &meta.hard_link {
+            self.check_hard_link(t, &hash, entry.size)?;
+        }
+        self.claim_streams(&entry.path, &meta.streams)?;
+        let security = self.intern_security(&entry.path, meta.security)?;
         for (id, len) in ids {
             self.tally.chunk(&mut self.objects, id, false, len);
         }
@@ -541,11 +704,15 @@ impl SnapshotWriter<'_> {
             size: entry.size,
             content_hash: Some(hash),
             segments: entry.segments.clone(),
-            times,
-            attributes: attributes.map(|a| a & format::ATTRIBUTE_MASK),
-            file_id: file_id
+            times: meta.times,
+            attributes: meta.attributes.map(|a| a & format::ATTRIBUTE_MASK),
+            file_id: meta
+                .file_id
                 .map(format::file_id_text)
                 .or_else(|| entry.file_id.clone()),
+            security,
+            streams: meta.streams,
+            hard_link: meta.hard_link,
         });
         self.seen.insert(key, false);
         Ok(added)
@@ -561,7 +728,7 @@ impl SnapshotWriter<'_> {
         let captured = self
             .capture_file(path, reader)?
             .map_err(|e| RepoError::io("ler arquivo de origem", e))?;
-        self.push_file(captured, None, None, None)
+        self.push_file(captured, EntryMeta::default())
     }
 
     /// Publica o manifest e o registro de commit. Só retorna `Ok` com o
@@ -573,7 +740,8 @@ impl SnapshotWriter<'_> {
             repository_id: repo.id().to_owned(),
             snapshot_id: self.snapshot_id.clone(),
             created_at: now_utc(),
-            preservation: format::PRESERVATION_V2.into(),
+            preservation: format::preservation_for(format::MANIFEST_VERSION).into(),
+            security_descriptors: self.security,
             source_label: self.source_label,
             source_identity: self.source_identity,
             entries: self.entries,
@@ -608,7 +776,7 @@ impl SnapshotWriter<'_> {
             object_count: manifest
                 .entries
                 .iter()
-                .flat_map(|e| e.segments.iter().map(|s| s.object_id.as_str()))
+                .flat_map(|e| e.all_segments().map(|s| s.object_id.as_str()))
                 .collect::<HashSet<_>>()
                 .len() as u64,
         };

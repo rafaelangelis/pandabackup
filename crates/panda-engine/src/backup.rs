@@ -42,11 +42,13 @@ use crate::activity::{
 use crate::{EngineError, finish_snapshot, source_err};
 use panda_catalog::Catalog;
 use panda_fs_windows::identity::{FileIdentity, identity_of, identity_of_file};
+use panda_fs_windows::ntfs;
 use panda_fs_windows::reparse::{FILE_ATTRIBUTE_REPARSE_POINT, is_name_surrogate, reparse_tag};
 use panda_fs_windows::vss::{ShadowCopy, VssError};
 use panda_repository::format::{self, ATTRIBUTE_MASK, Entry, Manifest};
 use panda_repository::{
-    AddedEntry, CommitOutcome, Name, RepoError, Repository, SkipReason, SnapshotWriter, Times,
+    AddedEntry, CapturedFile, CommitOutcome, EntryMeta, Name, RepoError, Repository, SkipReason,
+    SnapshotWriter, StreamEntry, Times,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -354,6 +356,7 @@ pub fn backup_folder(
             dirty: req.dirty,
             stop: req.stop,
             seen_keys: HashSet::new(),
+            links: HashMap::new(),
             observer,
             out: Walked {
                 files: 0,
@@ -720,6 +723,13 @@ impl<'m> BaseIndex<'m> {
         self.by_key.get(key).map(|&i| &self.manifest.entries[i])
     }
 
+    /// Permissões (SDDL) gravadas para uma entrada do snapshot-base.
+    fn security_of(&self, e: &Entry) -> Option<String> {
+        e.security
+            .and_then(|i| self.manifest.security_descriptors.get(i as usize))
+            .cloned()
+    }
+
     /// Extensões (minúsculas) dos arquivos do snapshot-base.
     fn extensions(&self) -> HashSet<String> {
         self.manifest
@@ -811,6 +821,9 @@ struct Walk<'w, 'r, 'm> {
     stop: Option<&'m AtomicBool>,
     /// Caminhos que entraram no manifest.
     seen_keys: HashSet<Vec<Vec<u16>>>,
+    /// Arquivos com mais de um nome já vistos neste snapshot (ID → primeiro
+    /// caminho), para gravar os outros nomes como hard links.
+    links: HashMap<u128, Vec<Name>>,
     /// Sinais de atividade suspeita (Fase 11).
     observer: Option<ActivityObserver>,
     out: Walked,
@@ -833,11 +846,158 @@ pub(crate) fn changed_during_read(before: (u64, u64), after: (u64, u64), bytes_r
     before != after || bytes_read != before.0
 }
 
+/// Datas da listagem; a de mudança vem do item aberto ([`read_info`]).
 fn times_of(meta: &Metadata) -> Times {
     Times {
         created: meta.creation_time(),
         modified: meta.last_write_time(),
+        changed: None,
     }
+}
+
+/// Metadados do NTFS lidos de um item aberto (manifest v4, R24).
+#[derive(Debug, Default)]
+pub(crate) struct NtfsMeta {
+    pub change_time: Option<u64>,
+    pub links: u32,
+    pub file_id: Option<u128>,
+    pub security: Option<String>,
+    pub streams: Vec<StreamEntry>,
+    /// O que não pôde ser lido: vira `metadataUnreadable` (o conteúdo foi
+    /// copiado), nunca some calado.
+    pub gaps: Vec<String>,
+}
+
+/// Data de mudança, número de nomes e ID do item aberto.
+fn read_info(file: &std::fs::File, m: &mut NtfsMeta) {
+    if let Ok(i) = ntfs::info(file) {
+        m.change_time = Some(i.change_time).filter(|&c| c != 0);
+        m.links = i.links;
+    }
+    m.file_id = identity_of_file(file).ok().map(|i| i.file_id);
+}
+
+/// Dono, grupo e DACL do item aberto.
+fn read_security(file: &std::fs::File, m: &mut NtfsMeta) {
+    match ntfs::security_sddl(file) {
+        Ok(s) if format::sddl_ok(&s) => m.security = Some(s),
+        Ok(_) => m.gaps.push("permissões em formato não suportado".into()),
+        Err(e) => m.gaps.push(format!("permissões: {e}")),
+    }
+}
+
+/// Lê e grava os fluxos alternativos do item aberto (`path` é o caminho
+/// pelo qual ele foi aberto). Erro externo = falha do repositório.
+fn read_streams(
+    writer: &mut SnapshotWriter<'_>,
+    file: &std::fs::File,
+    path: &Path,
+    m: &mut NtfsMeta,
+) -> Result<(), EngineError> {
+    let (list, other) = match ntfs::streams(file) {
+        Ok(x) => x,
+        Err(e) => {
+            m.gaps.push(format!("fluxos alternativos: {e}"));
+            return Ok(());
+        }
+    };
+    for kind in other {
+        m.gaps.push(format!("fluxo do tipo {kind} não guardado"));
+    }
+    if list.len() > format::MAX_STREAMS {
+        m.gaps.push(format!(
+            "{} fluxos alternativos (o limite é {}); nenhum guardado",
+            list.len(),
+            format::MAX_STREAMS
+        ));
+        return Ok(());
+    }
+    for st in list {
+        let name = Name::from_utf16(&st.name);
+        let shown = name.display();
+        if let Err(r) = name.validate() {
+            m.gaps.push(format!("fluxo {shown}: {r}"));
+            continue;
+        }
+        let mut f = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(ntfs::stream_path(path, &st.name))
+        {
+            Ok(f) => f,
+            Err(e) => {
+                m.gaps.push(format!("fluxo {shown}: {e}"));
+                continue;
+            }
+        };
+        // No serviço: só o que o dono da pasta pode ler (o fluxo tem as
+        // permissões do arquivo).
+        match panda_fs_windows::authz::owner_may_read_file(&f) {
+            Ok(true) => {}
+            Ok(false) => {
+                m.gaps.push(format!(
+                    "fluxo {shown}: o dono da pasta não tem permissão de leitura"
+                ));
+                continue;
+            }
+            Err(e) => {
+                m.gaps.push(format!("fluxo {shown}: {e}"));
+                continue;
+            }
+        }
+        let before = f.metadata().map(|x| x.len()).ok();
+        let captured = match writer.capture_stream(name, &mut f)? {
+            Ok(c) => c,
+            Err(e) => {
+                m.gaps.push(format!("fluxo {shown}: {e}"));
+                continue;
+            }
+        };
+        let after = f.metadata().map(|x| x.len()).ok();
+        if before != Some(captured.size) || after != Some(captured.size) {
+            m.gaps
+                .push(format!("fluxo {shown}: mudou durante a leitura"));
+            continue;
+        }
+        m.streams.push(captured);
+    }
+    Ok(())
+}
+
+/// Mesmos fluxos (nome, tamanho e conteúdo), em qualquer ordem.
+fn same_streams(a: &[StreamEntry], b: &[StreamEntry]) -> bool {
+    let key = |v: &[StreamEntry]| {
+        let mut k: Vec<_> = v
+            .iter()
+            .map(|s| (s.name.collision_key(), s.size, s.content_hash.clone()))
+            .collect();
+        k.sort();
+        k
+    };
+    a.len() == b.len() && key(a) == key(b)
+}
+
+/// Metadados de uma entrada do snapshot-base, para mantê-la como estava.
+fn base_meta(base: Option<&BaseIndex<'_>>, e: &Entry) -> EntryMeta {
+    EntryMeta {
+        times: e.times,
+        attributes: e.attributes,
+        file_id: base_id(e),
+        security: base.and_then(|b| b.security_of(e)),
+        streams: e.streams.clone(),
+        hard_link: None,
+    }
+}
+
+/// Permissões e fluxos iguais aos do snapshot-base?
+fn same_extras(
+    base: Option<&BaseIndex<'_>>,
+    b: &Entry,
+    security: Option<&String>,
+    streams: &[StreamEntry],
+) -> bool {
+    base.and_then(|x| x.security_of(b)).as_ref() == security && same_streams(&b.streams, streams)
 }
 
 impl Walk<'_, '_, '_> {
@@ -869,6 +1029,38 @@ impl Walk<'_, '_, '_> {
 
     fn stopping(&self) -> bool {
         self.stop.is_some_and(|s| s.load(Ordering::SeqCst))
+    }
+
+    /// Permissões ou fluxos que não puderam ser lidos (conteúdo copiado).
+    fn gaps(&mut self, rel: &[Name], gaps: &[String]) {
+        if !gaps.is_empty() {
+            self.skip(
+                rel.to_vec(),
+                SkipReason::MetadataUnreadable,
+                Some(gaps.join("; ")),
+            );
+        }
+    }
+
+    /// Outro nome de um arquivo já gravado neste snapshot com o mesmo
+    /// conteúdo (hard link)? O primeiro nome visto fica como alvo.
+    fn hard_link_for(
+        &mut self,
+        rel: &[Name],
+        id: Option<u128>,
+        links: u32,
+        hash: &str,
+        size: u64,
+    ) -> Option<Vec<Name>> {
+        let id = id.filter(|_| links > 1)?;
+        if let Some(target) = self.links.get(&id) {
+            let same = self.writer.entry(target).is_some_and(|e| {
+                !e.is_dir() && e.size == size && e.content_hash.as_deref() == Some(hash)
+            });
+            return same.then(|| target.clone());
+        }
+        self.links.insert(id, rel.to_vec());
+        None
     }
 
     fn run(&mut self, root_children: Vec<Child>) -> Result<(), EngineError> {
@@ -911,17 +1103,17 @@ impl Walk<'_, '_, '_> {
         // snapshot-base já acusa o problema).
         let inside = base.inside(key);
         self.writer
-            .add_directory(rel.to_vec(), dir.times, dir.attributes, base_id(dir))?;
+            .add_directory(rel.to_vec(), base_meta(Some(base), dir))?;
         self.seen_keys.insert(key.to_vec());
         self.out.directories += 1;
         for e in inside {
             let k = format::path_key(&e.path);
             if e.is_dir() {
                 self.writer
-                    .add_directory(e.path.clone(), e.times, e.attributes, base_id(e))?;
+                    .add_directory(e.path.clone(), base_meta(Some(base), e))?;
                 self.out.directories += 1;
             } else {
-                match self.writer.push_existing(e, e.times, e.attributes, None) {
+                match self.writer.push_existing(e, base_meta(Some(base), e)) {
                     Ok(a) => {
                         self.out.files += 1;
                         self.out.bytes += a.size;
@@ -1023,17 +1215,69 @@ impl Walk<'_, '_, '_> {
                     return self.unreadable(rel, &key, reason, e.to_string());
                 }
             };
-            let times = times_of(&meta);
             let a = attrs & ATTRIBUTE_MASK;
-            let same = self
-                .base_entry(&key)
-                .is_some_and(|b| b.is_dir() && b.times == Some(times) && b.attributes == Some(a));
+            let base_dir = self.base_entry(&key).filter(|b| b.is_dir()).cloned();
+            let mut nt = NtfsMeta::default();
+            let mut reused = false;
+            match ntfs::open_for_metadata(&child.path) {
+                Ok(h) => {
+                    read_info(&h, &mut nt);
+                    read_security(&h, &mut nt);
+                    // Data de mudança igual à do snapshot-base: os fluxos são
+                    // os mesmos (gravar um fluxo muda essa data).
+                    match &base_dir {
+                        Some(b)
+                            if nt.change_time.is_some()
+                                && b.times.and_then(|t| t.changed) == nt.change_time =>
+                        {
+                            nt.streams = b.streams.clone();
+                            reused = true;
+                        }
+                        _ => read_streams(self.writer, &h, &child.path, &mut nt)?,
+                    }
+                }
+                Err(e) => {
+                    nt.file_id = identity_of(&child.path).ok().map(|i| i.file_id);
+                    nt.gaps.push(format!("permissões e fluxos: {e}"));
+                }
+            }
+            let times = Times {
+                changed: nt.change_time,
+                ..times_of(&meta)
+            };
+            let same = base_dir.as_ref().is_some_and(|b| {
+                b.times.is_some_and(|t| t.same_content_times(&times))
+                    && b.attributes == Some(a)
+                    && same_extras(self.base, b, nt.security.as_ref(), &nt.streams)
+            });
             if !same {
                 self.out.changed = true;
             }
-            let id = identity_of(&child.path).ok().map(|i| i.file_id);
-            self.writer
-                .add_directory(rel.clone(), Some(times), Some(a), id)?;
+            let gaps = std::mem::take(&mut nt.gaps);
+            let mut meta = EntryMeta {
+                times: Some(times),
+                attributes: Some(a),
+                file_id: nt.file_id,
+                security: nt.security,
+                streams: nt.streams,
+                hard_link: None,
+            };
+            match self.writer.add_directory(rel.clone(), meta.clone()) {
+                Ok(()) => {}
+                // Objeto de um fluxo do snapshot-base sumiu: relê os fluxos.
+                Err(RepoError::ObjectMissing(_)) if reused => {
+                    let mut fresh = NtfsMeta::default();
+                    if let Ok(h) = ntfs::open_for_metadata(&child.path) {
+                        read_streams(self.writer, &h, &child.path, &mut fresh)?;
+                    }
+                    meta.streams = fresh.streams;
+                    self.out.changed = true;
+                    self.writer.add_directory(rel.clone(), meta)?;
+                    self.gaps(&rel, &fresh.gaps);
+                }
+                Err(e) => return Err(e.into()),
+            }
+            self.gaps(&rel, &gaps);
             self.seen_keys.insert(key);
             self.out.directories += 1;
             return Ok(Some(Frame { rel, children }));
@@ -1051,20 +1295,48 @@ impl Walk<'_, '_, '_> {
             self.skip(rel, SkipReason::CloudOnly, None);
             return Ok(None);
         }
-        let times = times_of(&meta);
+        let listed = times_of(&meta);
         let a = attrs & ATTRIBUTE_MASK;
-        // Incremental: mesmo tamanho e datas, e o vigia não viu mudança.
+        // Incremental: mesmo tamanho e datas, e o vigia não viu mudança. O
+        // conteúdo é reaproveitado; com a data de mudança também igual,
+        // permissões e fluxos também (senão são relidos, sem reler o
+        // conteúdo).
         if let Some(b) = self.base_entry(&key).cloned()
             && !b.is_dir()
             && b.size == meta.len()
-            && b.times == Some(times)
+            && b.times.is_some_and(|t| t.same_content_times(&listed))
             && !self.dirty.contains(&key)
+            && let Ok(h) = ntfs::open_for_metadata(&child.path)
         {
-            // Só o ID (abertura sem ler conteúdo); sem ele, fica o anterior.
-            let id = identity_of(&child.path).ok().map(|i| i.file_id);
-            match self.writer.push_existing(&b, Some(times), Some(a), id) {
+            let mut nt = NtfsMeta::default();
+            read_info(&h, &mut nt);
+            if nt.change_time.is_some() && b.times.and_then(|t| t.changed) == nt.change_time {
+                nt.security = self.base.and_then(|x| x.security_of(&b));
+                nt.streams = b.streams.clone();
+            } else {
+                read_security(&h, &mut nt);
+                read_streams(self.writer, &h, &child.path, &mut nt)?;
+            }
+            drop(h);
+            let hash = b.content_hash.clone().unwrap_or_default();
+            let hard_link = self.hard_link_for(&rel, nt.file_id, nt.links, &hash, b.size);
+            let same = b.attributes == Some(a)
+                && same_extras(self.base, &b, nt.security.as_ref(), &nt.streams);
+            let gaps = std::mem::take(&mut nt.gaps);
+            let entry_meta = EntryMeta {
+                times: Some(Times {
+                    changed: nt.change_time,
+                    ..listed
+                }),
+                attributes: Some(a),
+                file_id: nt.file_id,
+                security: nt.security,
+                streams: nt.streams,
+                hard_link,
+            };
+            match self.writer.push_existing(&b, entry_meta) {
                 Ok(added) => {
-                    if b.attributes != Some(a) {
+                    if !same {
                         self.out.changed = true;
                     }
                     self.out.files += 1;
@@ -1072,6 +1344,7 @@ impl Walk<'_, '_, '_> {
                     self.progress();
                     self.out.unchanged += 1;
                     self.seen_keys.insert(key);
+                    self.gaps(&rel, &gaps);
                     return Ok(None);
                 }
                 // Objeto do snapshot-base ausente: relê a origem.
@@ -1079,12 +1352,13 @@ impl Walk<'_, '_, '_> {
                 Err(e) => return Err(e.into()),
             }
         }
-        match capture(self.writer, &child.path, rel.clone(), attrs)? {
-            Ok((added, times, a, sample)) => {
+        match capture_read(self.writer, &child.path, rel.clone(), attrs)? {
+            Ok(mut c) => {
+                let (added_hash, added_size) = (c.captured.content_hash.clone(), c.captured.size);
                 // Conteúdo igual ao do snapshot-base (só as datas mudaram):
                 // nada a medir.
                 let same_content = self.base_entry(&key).is_some_and(|b| {
-                    !b.is_dir() && b.content_hash.as_deref() == Some(added.content_hash.as_str())
+                    !b.is_dir() && b.content_hash.as_deref() == Some(added_hash.as_str())
                 });
                 if let Some(o) = &mut self.observer
                     && !same_content
@@ -1094,20 +1368,27 @@ impl Walk<'_, '_, '_> {
                         path: &rel,
                         is_new: base.and_then(|b| b.get(&key)).is_none(),
                         stem_existed: base.is_some_and(|b| b.stem_existed(&rel)),
-                        size: added.size,
-                        content_hash: &added.content_hash,
-                        sample: &sample,
+                        size: added_size,
+                        content_hash: &added_hash,
+                        sample: &c.sample,
                     });
                 }
                 let same = self.base_entry(&key).is_some_and(|b| {
                     !b.is_dir()
-                        && b.content_hash.as_deref() == Some(added.content_hash.as_str())
-                        && b.times == Some(times)
-                        && b.attributes == Some(a)
+                        && b.content_hash.as_deref() == Some(added_hash.as_str())
+                        && b.times.is_some_and(|t| t.same_content_times(&c.times))
+                        && b.attributes == Some(c.attrs)
+                        && same_extras(self.base, b, c.ntfs.security.as_ref(), &c.ntfs.streams)
                 });
                 if !same {
                     self.out.changed = true;
                 }
+                let hard_link =
+                    self.hard_link_for(&rel, c.ntfs.file_id, c.ntfs.links, &added_hash, added_size);
+                let gaps = std::mem::take(&mut c.ntfs.gaps);
+                let entry_meta = c.meta(hard_link);
+                let added = self.writer.push_file(c.captured, entry_meta)?;
+                self.gaps(&rel, &gaps);
                 self.out.files += 1;
                 self.out.bytes += added.size;
                 self.progress();
@@ -1144,7 +1425,7 @@ impl Walk<'_, '_, '_> {
             let kept = if b.is_dir() {
                 self.keep_previous_tree(&rel, key)?
             } else {
-                match self.writer.push_existing(&b, b.times, b.attributes, None) {
+                match self.writer.push_existing(&b, base_meta(self.base, &b)) {
                     Ok(a) => {
                         self.out.files += 1;
                         self.out.bytes += a.size;
@@ -1180,14 +1461,59 @@ fn base_id(e: &Entry) -> Option<u128> {
         .and_then(|s| u128::from_str_radix(s, 16).ok())
 }
 
-/// Resultado da captura de um arquivo: entrada adicionada (com as datas e
-/// atributos gravados), ou motivo para não copiar (o conteúdo eventualmente
-/// lido é descartado).
-pub(crate) type Captured =
-    Result<(AddedEntry, Times, u32, ContentSample), (SkipReason, Option<String>)>;
+/// Arquivo lido para o snapshot, ainda fora do manifest.
+pub(crate) struct CaptureOk {
+    pub captured: CapturedFile,
+    pub times: Times,
+    pub attrs: u32,
+    pub sample: ContentSample,
+    pub ntfs: NtfsMeta,
+}
 
-/// Lê um arquivo para o snapshot. Erro externo = falha do repositório.
+impl CaptureOk {
+    /// Metadados da entrada (o chamador decide o hard link).
+    fn meta(&self, hard_link: Option<Vec<Name>>) -> EntryMeta {
+        EntryMeta {
+            times: Some(self.times),
+            attributes: Some(self.attrs),
+            file_id: self.ntfs.file_id,
+            security: self.ntfs.security.clone(),
+            streams: self.ntfs.streams.clone(),
+            hard_link,
+        }
+    }
+}
+
+/// Resultado da leitura de um arquivo, ou motivo para não copiar (o
+/// conteúdo eventualmente lido é descartado).
+pub(crate) type Captured = Result<CaptureOk, (SkipReason, Option<String>)>;
+
+/// Lê um arquivo e o põe no snapshot (backup de arquivos avulsos).
+/// Permissões ou fluxos ilegíveis ficam registrados como
+/// `metadataUnreadable`.
 pub(crate) fn capture(
+    writer: &mut SnapshotWriter<'_>,
+    path: &Path,
+    rel: Vec<Name>,
+    listed_attrs: u32,
+) -> Result<Result<AddedEntry, (SkipReason, Option<String>)>, EngineError> {
+    match capture_read(writer, path, rel.clone(), listed_attrs)? {
+        Err(x) => Ok(Err(x)),
+        Ok(mut c) => {
+            let gaps = std::mem::take(&mut c.ntfs.gaps);
+            let meta = c.meta(None);
+            let added = writer.push_file(c.captured, meta)?;
+            if !gaps.is_empty() {
+                writer.add_skipped(rel, SkipReason::MetadataUnreadable, Some(gaps.join("; ")));
+            }
+            Ok(Ok(added))
+        }
+    }
+}
+
+/// Lê um arquivo (conteúdo, permissões e fluxos) sem pô-lo no manifest.
+/// Erro externo = falha do repositório.
+pub(crate) fn capture_read(
     writer: &mut SnapshotWriter<'_>,
     path: &Path,
     rel: Vec<Name>,
@@ -1234,6 +1560,10 @@ pub(crate) fn capture(
             Some("virou link durante o backup".into()),
         )));
     }
+    // Data de mudança antes da leitura: o que mudar durante a leitura fica
+    // com data mais nova e é relido no próximo backup.
+    let mut nt = NtfsMeta::default();
+    read_info(&file, &mut nt);
     // As amostras da detecção (Fase 11) saem desta mesma leitura.
     let mut sampler = Sampler::new(&mut file, before.len());
     let captured = match writer.capture_file(rel, &mut sampler)? {
@@ -1261,10 +1591,19 @@ pub(crate) fn capture(
         )));
     }
     let attrs = before.file_attributes() & ATTRIBUTE_MASK;
-    let times = times_of(&before);
-    let id = identity_of_file(&file).ok().map(|i| i.file_id);
-    let added = writer.push_file(captured, Some(times), Some(attrs), id)?;
-    Ok(Ok((added, times, attrs, sample)))
+    let times = Times {
+        changed: nt.change_time,
+        ..times_of(&before)
+    };
+    read_security(&file, &mut nt);
+    read_streams(writer, &file, path, &mut nt)?;
+    Ok(Ok(CaptureOk {
+        captured,
+        times,
+        attrs,
+        sample,
+        ntfs: nt,
+    }))
 }
 
 #[cfg(test)]

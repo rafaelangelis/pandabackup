@@ -68,6 +68,7 @@ fn restore_to(cat: &panda_catalog::Catalog, repo: &Repository, id: &str, dest: &
             snapshot_id: id,
             destination: dest,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();
@@ -223,6 +224,7 @@ fn file_in_use_keeps_the_previous_version_and_says_so() {
             snapshot_id: &second.snapshot_id,
             destination: &dest,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();

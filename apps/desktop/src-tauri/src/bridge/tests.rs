@@ -244,7 +244,7 @@ fn history_explore_and_restore_arguments() {
     assert_eq!(p.stdin.as_str(), "pw\n");
     let p = req(serde_json::json!({
         "op": "restore", "repo": "C:\\R", "snapshot": "ab-12", "to": "E:\\Novo",
-        "path": ["Fotos"], "copy": "cd34", "downloadTo": "E:\\Baixar"
+        "path": ["Fotos"], "copy": "cd34", "downloadTo": "E:\\Baixar", "permissions": true
     }))
     .unwrap();
     assert_eq!(
@@ -260,7 +260,8 @@ fn history_explore_and_restore_arguments() {
             "--copia",
             "cd34",
             "--baixar-em",
-            "E:\\Baixar"
+            "E:\\Baixar",
+            "--permissoes"
         ]
     );
     assert!(p.progress);

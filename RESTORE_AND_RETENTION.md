@@ -69,10 +69,20 @@ commit.
   (manter ambos / renomear / substituir com confirmação) fica para a
   interface (Fase 12).
 - Metadados aplicados: datas de criação/modificação e atributos somente
-  leitura, oculto e sistema. ACLs, dono, streams alternativos e hard
-  links: fase própria (adiados na Fase 8, ADR-018).
-- O relatório lista os itens que não estavam no backup (com o motivo) e
-  qualquer metadado que não pôde ser aplicado. A auditoria registra
+  leitura, oculto e sistema. Desde o manifest v4 (ADR-032): fluxos
+  alternativos e hard links **sempre** (fluxo conferido pelo BLAKE3 como
+  o conteúdo; hard link só quando o outro nome é restaurado junto, senão
+  arquivo comum) e permissões **só a pedido** (`--permissoes` / caixa
+  "Restaurar também as permissões"): só as explícitas, das pastas mais
+  rasas para as mais fundas, como o usuário; o dono só se o Windows
+  deixar (R115). Restaurar uma versão de arquivo pela linha do tempo não
+  aplica permissões.
+- O relatório lista os itens que não estavam no backup (com o motivo),
+  os restaurados sem permissões ou fluxos que não puderam ser lidos
+  naquele backup (`metadataMissing`), quantos fluxos e hard links
+  voltaram, as permissões aplicadas (e em quantos o dono ficou o de quem
+  restaurou), se o backup tinha permissões não aplicadas, e qualquer
+  metadado que não pôde ser aplicado. A auditoria registra
   `restore.completed` / `restore.failed` com contagens, sem caminhos.
 - Verificação da restauração: releitura do arquivo gravado. A releitura
   pode vir do cache do Windows (não prova que o setor físico está bom);

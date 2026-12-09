@@ -34,6 +34,9 @@ fn entry(path: &[&str], dir: bool) -> Entry {
         times: None,
         attributes: None,
         file_id: None,
+        security: None,
+        streams: Vec::new(),
+        hard_link: None,
     }
 }
 

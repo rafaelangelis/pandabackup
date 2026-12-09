@@ -222,121 +222,152 @@ impl Repository {
         check: &mut SnapshotCheck,
     ) {
         for entry in &manifest.entries {
-            if entry.is_dir() {
-                continue;
-            }
             let path = entry.display_path();
-            let mut hasher = blake3::Hasher::new();
-            let mut complete = true;
-            let mut size: u64 = 0;
-            for seg in &entry.segments {
-                // Ids já validados pelo manifest.
-                let Some(id) = Id::parse(&seg.object_id) else {
-                    complete = false;
-                    continue;
-                };
-                referenced.insert(id);
-                sizes.insert(id, seg.len);
-                check.objects_checked += 1;
-                let file = self.paths.object(id);
-                let expected_len = self.object_file_limit(seg.len);
-                // Formato 3: o tamanho no disco varia com a compressão.
-                let size_ok = |n: u64| {
-                    if self.format_version() >= crate::format::REPO_FORMAT_V3 {
-                        n > envelope::ENC_OVERHEAD && n <= expected_len
-                    } else {
-                        n == expected_len
+            if !entry.is_dir() {
+                self.check_content(
+                    &path,
+                    (&entry.segments, entry.size, entry.content_hash.as_deref()),
+                    level,
+                    referenced,
+                    sizes,
+                    check,
+                );
+            }
+            // Manifest v4: fluxos alternativos (de arquivos e de pastas).
+            for st in &entry.streams {
+                self.check_content(
+                    &format!("{path}:{}", st.name.display()),
+                    (&st.segments, st.size, Some(st.content_hash.as_str())),
+                    level,
+                    referenced,
+                    sizes,
+                    check,
+                );
+            }
+        }
+    }
+
+    /// Confere um conteúdo (arquivo ou fluxo): objetos presentes (rápida) ou
+    /// relidos, decifrados e comparados com o hash (completa).
+    fn check_content(
+        &self,
+        path: &str,
+        (segments, expected_size, expected_hash): (&[crate::format::Segment], u64, Option<&str>),
+        level: VerifyLevel,
+        referenced: &mut HashSet<Id>,
+        sizes: &mut HashMap<Id, u32>,
+        check: &mut SnapshotCheck,
+    ) {
+        let mut hasher = blake3::Hasher::new();
+        let mut complete = true;
+        let mut size: u64 = 0;
+        for seg in segments {
+            // Ids já validados pelo manifest.
+            let Some(id) = Id::parse(&seg.object_id) else {
+                complete = false;
+                continue;
+            };
+            referenced.insert(id);
+            sizes.insert(id, seg.len);
+            check.objects_checked += 1;
+            let file = self.paths.object(id);
+            let expected_len = self.object_file_limit(seg.len);
+            // Formato 3: o tamanho no disco varia com a compressão.
+            let size_ok = |n: u64| {
+                if self.format_version() >= crate::format::REPO_FORMAT_V3 {
+                    n > envelope::ENC_OVERHEAD && n <= expected_len
+                } else {
+                    n == expected_len
+                }
+            };
+            match level {
+                VerifyLevel::Quick => match std::fs::metadata(&file) {
+                    Ok(m) if size_ok(m.len()) => {}
+                    Ok(_) => {
+                        complete = false;
+                        check.problems.push(Problem::new(
+                            "object.size_mismatch",
+                            format!("{path}: objeto {id} com tamanho errado"),
+                        ));
                     }
-                };
-                match level {
-                    VerifyLevel::Quick => match std::fs::metadata(&file) {
-                        Ok(m) if size_ok(m.len()) => {}
-                        Ok(_) => {
-                            complete = false;
-                            check.problems.push(Problem::new(
-                                "object.size_mismatch",
-                                format!("{path}: objeto {id} com tamanho errado"),
-                            ));
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        complete = false;
+                        check.problems.push(Problem::new(
+                            "object.missing",
+                            format!("{path}: objeto {id} ausente"),
+                        ));
+                    }
+                    // Outro erro (pasta de rede caiu, acesso negado por
+                    // um instante): "ilegível agora", não "ausente".
+                    Err(e) => {
+                        complete = false;
+                        check.problems.push(Problem::new(
+                            UNREADABLE_NOW,
+                            format!("{path}: objeto {id} ilegível agora: {e}"),
+                        ));
+                    }
+                },
+                VerifyLevel::Full => {
+                    let bytes = match read_file(&file, expected_len, "objeto") {
+                        Ok(b) => b,
+                        Err(RepoError::FileMissing(_)) => {
                             complete = false;
                             check.problems.push(Problem::new(
                                 "object.missing",
                                 format!("{path}: objeto {id} ausente"),
                             ));
+                            continue;
                         }
-                        // Outro erro (pasta de rede caiu, acesso negado por
-                        // um instante): "ilegível agora", não "ausente".
-                        Err(e) => {
+                        Err(e @ (RepoError::Io { .. } | RepoError::Fs(_))) => {
                             complete = false;
                             check.problems.push(Problem::new(
                                 UNREADABLE_NOW,
                                 format!("{path}: objeto {id} ilegível agora: {e}"),
                             ));
+                            continue;
                         }
-                    },
-                    VerifyLevel::Full => {
-                        let bytes = match read_file(&file, expected_len, "objeto") {
-                            Ok(b) => b,
-                            Err(RepoError::FileMissing(_)) => {
-                                complete = false;
-                                check.problems.push(Problem::new(
-                                    "object.missing",
-                                    format!("{path}: objeto {id} ausente"),
-                                ));
-                                continue;
-                            }
-                            Err(e @ (RepoError::Io { .. } | RepoError::Fs(_))) => {
-                                complete = false;
-                                check.problems.push(Problem::new(
-                                    UNREADABLE_NOW,
-                                    format!("{path}: objeto {id} ilegível agora: {e}"),
-                                ));
-                                continue;
-                            }
-                            Err(e) => {
-                                complete = false;
-                                check.problems.push(Problem::new(
-                                    "object.corrupt",
-                                    format!("{path}: objeto {id}: {e}"),
-                                ));
-                                continue;
-                            }
-                        };
-                        match self.decode_object(id, seg.len, &bytes) {
-                            Ok(payload) => {
-                                hasher.update(&payload);
-                                size += payload.len() as u64;
-                            }
-                            Err(RepoError::ObjectCorrupt(_)) => {
-                                complete = false;
-                                check.problems.push(Problem::new(
-                                    "object.corrupt",
-                                    format!("{path}: objeto {id} não confere com o nome"),
-                                ));
-                            }
-                            Err(e) => {
-                                complete = false;
-                                check.problems.push(Problem::new(
-                                    "object.corrupt",
-                                    format!("{path}: objeto {id}: {e}"),
-                                ));
-                            }
+                        Err(e) => {
+                            complete = false;
+                            check.problems.push(Problem::new(
+                                "object.corrupt",
+                                format!("{path}: objeto {id}: {e}"),
+                            ));
+                            continue;
+                        }
+                    };
+                    match self.decode_object(id, seg.len, &bytes) {
+                        Ok(payload) => {
+                            hasher.update(&payload);
+                            size += payload.len() as u64;
+                        }
+                        Err(RepoError::ObjectCorrupt(_)) => {
+                            complete = false;
+                            check.problems.push(Problem::new(
+                                "object.corrupt",
+                                format!("{path}: objeto {id} não confere com o nome"),
+                            ));
+                        }
+                        Err(e) => {
+                            complete = false;
+                            check.problems.push(Problem::new(
+                                "object.corrupt",
+                                format!("{path}: objeto {id}: {e}"),
+                            ));
                         }
                     }
                 }
             }
-            if level == VerifyLevel::Full && complete {
-                let hash = hasher.finalize().to_hex().to_string();
-                if size != entry.size || entry.content_hash.as_deref() != Some(hash.as_str()) {
-                    check.problems.push(Problem::new(
-                        "content.hash_mismatch",
-                        format!("{path}: conteúdo reconstruído não confere"),
-                    ));
-                } else {
-                    check.content_bytes_verified += size;
-                    crate::progress::add_bytes(crate::progress::Stage::Verify, size);
-                }
+        }
+        if level == VerifyLevel::Full && complete {
+            let hash = hasher.finalize().to_hex().to_string();
+            if size != expected_size || expected_hash != Some(hash.as_str()) {
+                check.problems.push(Problem::new(
+                    "content.hash_mismatch",
+                    format!("{path}: conteúdo reconstruído não confere"),
+                ));
+            } else {
+                check.content_bytes_verified += size;
+                crate::progress::add_bytes(crate::progress::Stage::Verify, size);
             }
         }
     }

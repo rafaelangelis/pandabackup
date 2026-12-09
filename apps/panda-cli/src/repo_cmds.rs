@@ -6,8 +6,8 @@ use panda_catalog::{Catalog, CatalogPaths, SnapshotRecord, SnapshotStatus};
 use panda_engine::{EngineError, OpenedRepository, warning_for};
 use panda_fs_windows::AppDirs;
 use panda_repository::{
-    CommitOutcome, Credentials, GcPlan, KdfParams, Name, RecoveryReport, RepoHeader, SnapshotState,
-    VerifyLevel, VerifyReport,
+    CommitOutcome, Credentials, GcPlan, KdfParams, Name, RecoveryReport, RepoHeader, SkipReason,
+    SnapshotState, VerifyLevel, VerifyReport,
 };
 use panda_restore::{RestoreReport, RestoreRequest};
 use serde::Serialize;
@@ -341,6 +341,13 @@ pub struct RestoreArgs {
     /// `destino historico`), por ex. antes de um ataque.
     #[arg(long, value_name = "DATA", requires = "copia")]
     em: Option<String>,
+    /// Aplica também as permissões gravadas no backup (backups a partir da
+    /// versão com permissões): só as definidas no próprio item (as herdadas
+    /// vêm da pasta de destino) e o dono, quando o Windows deixa.
+    /// Desligado por padrão: permissões de outro computador ou de outro
+    /// usuário podem impedir você de abrir os arquivos restaurados.
+    #[arg(long, requires = "snapshot")]
+    permissoes: bool,
 }
 
 fn eng_err(e: EngineError) -> (&'static str, String) {
@@ -814,6 +821,15 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                     "Manifest:   {} (versão {})",
                     commit.manifest_id, manifest.format_version
                 );
+                println!(
+                    "Preserva:   {}",
+                    match manifest.format_version {
+                        1 => "só o conteúdo",
+                        2 | 3 => "conteúdo, datas e atributos",
+                        _ =>
+                            "conteúdo, datas, atributos, permissões, fluxos alternativos e hard links",
+                    }
+                );
                 let dirs = manifest.entries.len() as u64 - manifest.file_count();
                 println!(
                     "Conteúdo:   {} arquivo(s), {} pasta(s), {} bytes",
@@ -836,11 +852,21 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                     ),
                 }
                 for e in &manifest.entries {
+                    let mut extra = String::new();
+                    if !e.streams.is_empty() {
+                        extra.push_str(&format!("  +{} fluxo(s)", e.streams.len()));
+                    }
+                    if let Some(t) = &e.hard_link {
+                        extra.push_str(&format!(
+                            "  hard link de {}",
+                            panda_repository::format::display_path(t)
+                        ));
+                    }
                     if e.is_dir() {
-                        println!("  [pasta] {}", e.display_path());
+                        println!("  [pasta] {}{extra}", e.display_path());
                     } else {
                         println!(
-                            "  {}  {} bytes  {} pedaço(s)  BLAKE3 {}",
+                            "  {}  {} bytes  {} pedaço(s)  BLAKE3 {}{extra}",
                             e.display_path(),
                             e.size,
                             e.segments.len(),
@@ -848,12 +874,21 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                         );
                     }
                 }
+                let (partial, skipped): (Vec<_>, Vec<_>) = manifest
+                    .skipped
+                    .iter()
+                    .partition(|s| s.reason == SkipReason::MetadataUnreadable);
                 print_skipped(
-                    manifest
-                        .skipped
+                    skipped
                         .iter()
                         .map(|s| (s.display_path(), s.reason.describe(), s.detail.as_deref())),
                     "Itens da origem NÃO copiados",
+                );
+                print_skipped(
+                    partial
+                        .iter()
+                        .map(|s| (s.display_path(), s.reason.describe(), s.detail.as_deref())),
+                    "Copiados sem permissões ou fluxos (não puderam ser lidos)",
                 );
             }
             Ok(ExitCode::SUCCESS)
@@ -1237,6 +1272,7 @@ pub fn run_restore(json: bool, dirs: &AppDirs, args: &RestoreArgs) -> CmdResult 
                 snapshot_id: snapshot,
                 destination: &args.to,
                 selection,
+                permissions: args.permissoes,
             },
         ),
         (None, Some(file), Some(n)) => {
@@ -1322,6 +1358,42 @@ fn print_restore(r: &RestoreReport) {
             .map(|s| (s.path.clone(), s.reason_text, s.detail.as_deref())),
         "Arquivos restaurados com a versão ANTERIOR (não puderam ser lidos naquele backup)",
     );
+    print_skipped(
+        r.metadata_missing
+            .iter()
+            .map(|s| (s.path.clone(), s.reason_text, s.detail.as_deref())),
+        "Restaurados sem permissões ou fluxos que não puderam ser lidos naquele backup",
+    );
+    if r.streams > 0 {
+        println!(
+            "{} fluxo(s) alternativo(s) restaurado(s) e conferido(s) (ex.: a marca \"baixado da internet\").",
+            r.streams
+        );
+    }
+    if r.hard_links > 0 {
+        println!(
+            "{} nome(s) recriado(s) como hard link do mesmo arquivo.",
+            r.hard_links
+        );
+    }
+    if r.permissions_applied > 0 {
+        println!(
+            "Permissões aplicadas em {} item(ns){}.",
+            r.permissions_applied,
+            if r.permissions_owner_kept > 0 {
+                format!(
+                    "; em {} o dono ficou sendo você (o Windows só deixa trocar o dono como administrador)",
+                    r.permissions_owner_kept
+                )
+            } else {
+                String::new()
+            }
+        );
+    } else if r.permissions_available {
+        println!(
+            "Este backup tem as permissões dos arquivos; elas NÃO foram aplicadas (use --permissoes para aplicá-las)."
+        );
+    }
     for w in &r.metadata_warnings {
         println!("Aviso: {w}");
     }

@@ -42,6 +42,7 @@ fn restore(cat: &Catalog, repo: &Repository, snap: &str, dest: &Path) {
             snapshot_id: snap,
             destination: dest,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();

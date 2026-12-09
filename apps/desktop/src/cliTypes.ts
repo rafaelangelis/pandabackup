@@ -309,7 +309,17 @@ export interface RestoreResult {
   bytesVerified: number;
   notInBackup: unknown[];
   previousVersion: unknown[];
+  /** Restaurados sem permissões/fluxos que não puderam ser lidos (v4). */
+  metadataMissing: unknown[];
   metadataWarnings: unknown[];
+  /** Fluxos alternativos restaurados e conferidos (v4). */
+  streams: number;
+  /** Nomes recriados como hard link (v4). */
+  hardLinks: number;
+  /** O backup tem as permissões dos itens restaurados. */
+  permissionsAvailable: boolean;
+  permissionsApplied: number;
+  permissionsOwnerKept: number;
 }
 
 // Fase 12c1: configurações.

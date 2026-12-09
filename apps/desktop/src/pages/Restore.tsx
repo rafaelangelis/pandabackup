@@ -915,6 +915,7 @@ export function RestoreDialog({
   const [name, setName] = useState(defaultFolderName);
   const [source, setSource] = useState("");
   const [download, setDownload] = useState<string | null>(null);
+  const [permissions, setPermissions] = useState(false);
   const [result, setResult] = useState<RestoreResult | null>(null);
   const copy = destinations.find((d) => d.id === source) ?? null;
   const nameProblem = folderNameProblem(name);
@@ -941,6 +942,7 @@ export function RestoreDialog({
             path: target.path ?? null,
             copy: copy ? copy.id : null,
             downloadTo: needsDownload ? download : null,
+            permissions,
             password: used,
           }
         : {
@@ -962,6 +964,7 @@ export function RestoreDialog({
   const warnings = result
     ? result.notInBackup.length +
       result.previousVersion.length +
+      result.metadataMissing.length +
       result.metadataWarnings.length
     : 0;
 
@@ -982,6 +985,41 @@ export function RestoreDialog({
               <p>
                 Estão em <span className="mono path">{result.destination}</span>
               </p>
+              {(result.streams > 0 ||
+                result.hardLinks > 0 ||
+                result.permissionsApplied > 0) && (
+                <ul className="small">
+                  {result.streams > 0 && (
+                    <li>
+                      {result.streams} informação(ões) extra dos arquivos
+                      (fluxos alternativos, como a marca “baixado da internet”)
+                      também voltaram.
+                    </li>
+                  )}
+                  {result.hardLinks > 0 && (
+                    <li>
+                      {result.hardLinks} nome(s) voltaram como outro nome do
+                      mesmo arquivo (hard link), como era no original.
+                    </li>
+                  )}
+                  {result.permissionsApplied > 0 && (
+                    <li>
+                      Permissões aplicadas em {result.permissionsApplied}{" "}
+                      item(ns)
+                      {result.permissionsOwnerKept > 0 &&
+                        `; em ${String(result.permissionsOwnerKept)} o dono ficou sendo você (só um administrador pode trocar o dono)`}
+                      .
+                    </li>
+                  )}
+                </ul>
+              )}
+              {result.permissionsAvailable &&
+                result.permissionsApplied === 0 && (
+                  <p className="small muted">
+                    As permissões originais não foram aplicadas: os arquivos
+                    ficaram com as permissões da pasta onde foram criados.
+                  </p>
+                )}
               {warnings > 0 && (
                 <div className="alert alert-warn small" role="status">
                   <p>Atenção:</p>
@@ -998,10 +1036,18 @@ export function RestoreDialog({
                         versão anterior.
                       </li>
                     )}
+                    {result.metadataMissing.length > 0 && (
+                      <li>
+                        {result.metadataMissing.length} item(ns) sem as
+                        permissões ou informações extra, que não puderam ser
+                        lidas naquele backup (o conteúdo está certo).
+                      </li>
+                    )}
                     {result.metadataWarnings.length > 0 && (
                       <li>
-                        {result.metadataWarnings.length} item(ns) sem as datas
-                        ou atributos originais (o conteúdo está certo).
+                        {result.metadataWarnings.length} item(ns) sem as datas,
+                        atributos, permissões ou informações extra originais (o
+                        conteúdo está certo).
                       </li>
                     )}
                   </ul>
@@ -1108,6 +1154,26 @@ export function RestoreDialog({
                     </button>
                   </div>
                 </div>
+              )}
+              {target.kind === "snapshot" && (
+                <>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={permissions}
+                      disabled={op.running}
+                      onChange={(e) => {
+                        setPermissions(e.target.checked);
+                      }}
+                    />
+                    <span>Restaurar também as permissões</span>
+                  </label>
+                  <p className="small muted">
+                    {permissions
+                      ? "Cada arquivo volta com quem podia abrir e alterar, como no backup. Cuidado: se o backup veio de outro computador ou de outro usuário, você pode ficar sem acesso aos arquivos restaurados."
+                      : "Recomendado deixar desmarcado: os arquivos ficam com as permissões da pasta onde forem criados, e você consegue abri-los."}
+                  </p>
+                </>
               )}
               {parent && !nameProblem && (
                 <p className="small muted">

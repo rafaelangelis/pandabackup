@@ -522,7 +522,13 @@ describe("Restaurar", () => {
     bytesVerified: 2048,
     notInBackup: [],
     previousVersion: [],
+    metadataMissing: [],
     metadataWarnings: [{}],
+    streams: 1,
+    hardLinks: 0,
+    permissionsAvailable: true,
+    permissionsApplied: req.op === "restore" && req.permissions ? 3 : 0,
+    permissionsOwnerKept: 0,
   });
 
   function backend(extra: Parameters<typeof defaultHandler>[0] = {}) {
@@ -588,12 +594,25 @@ describe("Restaurar", () => {
     await user.clear(name);
     await user.type(name, "Volta");
     expect(text(dlg)).toContain("D:\\Volta");
+    // Permissões: desmarcado por padrão; marcar mostra o cuidado.
+    const perms = within(dlg).getByRole("checkbox", {
+      name: "Restaurar também as permissões",
+    });
+    expect((perms as HTMLInputElement).checked).toBe(false);
+    expect(text(dlg)).toContain("Recomendado deixar desmarcado");
+    await user.click(perms);
+    expect(text(dlg)).toContain("você pode ficar sem acesso");
+    await user.click(perms);
     await user.click(go);
     expect(await within(dlg).findByText(/Pronto:/)).toBeTruthy();
     expect(text(dlg)).toContain(
       "2 arquivo(s) e 1 pasta(s) restaurados e conferidos",
     );
-    expect(text(dlg)).toContain("sem as datas ou atributos originais");
+    expect(text(dlg)).toContain(
+      "sem as datas, atributos, permissões ou informações extra originais",
+    );
+    expect(text(dlg)).toContain("1 informação(ões) extra dos arquivos");
+    expect(text(dlg)).toContain("As permissões originais não foram aplicadas");
     const req = state.calls.find((c) => c.op === "restore");
     expect(req).toEqual({
       op: "restore",
@@ -603,6 +622,7 @@ describe("Restaurar", () => {
       path: null,
       copy: null,
       downloadTo: null,
+      permissions: false,
       password: null,
     });
   });

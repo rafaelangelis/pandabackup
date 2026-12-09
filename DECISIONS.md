@@ -2047,3 +2047,91 @@ basta).
 **Consequências.** Riscos R113 e R114. Contraste de cor não dá para
 medir no jsdom (o axe não calcula cores sem layout): fica com o teste
 do CSS, que cobre os pares de cor usados, não cada elemento.
+
+## ADR-032 --- Permissões, fluxos alternativos e hard links no manifest v4 (Fase "USN + R24", parte A, aceito)
+
+**Contexto.** Até o manifest v3 o backup guardava conteúdo, datas
+(criação/modificação) e atributos básicos (R24). Ficavam de fora as
+permissões (ACL), os fluxos alternativos do NTFS (por exemplo
+`Zone.Identifier`, a marca "baixado da internet", que o Windows usa no
+SmartScreen e no modo protegido do Office) e os hard links (dois nomes
+do mesmo arquivo viravam duas cópias na restauração). A parte B (USN
+Journal) vem depois, em aprovação separada.
+
+**Decisões.**
+
+1.  **Manifest v4** (`preservation =
+    "content-times-attributes-security-streams-hardlinks"`). Cabeçalho,
+    envelope, objetos, commit e journal não mudam; snapshots antigos
+    continuam na versão em que foram gravados (sem migração no
+    repositório; nada no catálogo).
+2.  **Permissões**: dono + grupo + DACL em SDDL (texto do próprio
+    Windows), **sem a SACL** (auditoria, exige privilégio e não é do
+    usuário). Uma tabela por manifest (`securityDescriptors`) sem
+    repetição; cada entrada guarda o índice. Aceito só ASCII imprimível
+    até 64 KiB (espaço incluído: ACEs condicionais); fora disso, o
+    item é registrado como `metadataUnreadable`.
+3.  **Fluxos alternativos** de arquivos **e pastas**, guardados como
+    objetos (mesma divisão, cifra e reaproveitamento do conteúdo), no
+    máximo 256 por item; nome validado como nome de arquivo. Tipos que
+    não são `$DATA` (raros) e nomes que o formato não aceita viram
+    `metadataUnreadable` com o motivo, nunca somem calados.
+4.  **Hard links** reconhecidos pelo File ID quando o arquivo tem mais
+    de um nome, **dentro do snapshot**: o primeiro nome encontrado é o
+    alvo; os outros guardam `hardLink` (caminho do alvo, que vem antes,
+    com o mesmo hash e tamanho — o leitor confere).
+5.  **Data de mudança** (`ChangeTime`) entra em `times.changed`: mudar
+    permissão ou fluxo não mexe na data de modificação; com ela, o
+    incremental percebe sem reler o conteúdo. Se só ela andou, o
+    conteúdo é reaproveitado e só permissões e fluxos são relidos. Ler
+    conteúdo, fluxos ou permissões **não** muda a data de mudança
+    (medido), então o backup não gera snapshots por conta própria. O
+    vigia passa a pedir também `FILE_NOTIFY_CHANGE_SECURITY`.
+6.  **Motivo novo** `metadataUnreadable` ("permissões ou fluxos
+    alternativos não lidos (o conteúdo foi copiado)"): o item **está**
+    no backup; a restauração o lista à parte e a linha do tempo não o
+    trata como "não copiado". Só existe no v4.
+7.  **Restauração**: fluxos e hard links **sempre** voltam (fluxo criado
+    sem sobrescrever, gravado, relido e conferido pelo BLAKE3 como o
+    conteúdo; antes das datas, porque gravar fluxo muda a data de
+    modificação). Hard link só quando o alvo foi restaurado na mesma
+    operação; senão (seleção parcial, Windows recusou) vira arquivo
+    comum completo, com aviso. Destino que não aceita fluxos (FAT,
+    exFAT) gera aviso, não erro.
+8.  **Permissões só a pedido** (`restore --permissoes`; caixa
+    "Restaurar também as permissões", desmarcada, na tela Restaurar).
+    Só as entradas **explícitas** da DACL (as herdadas vêm da pasta de
+    destino), com a proteção contra herança do original; das pastas
+    mais rasas para as mais fundas, depois das datas e antes de
+    publicar; feito **como o usuário** (sob o serviço, personificando).
+    Dono: só se o Windows deixar; trocar o dono para o próprio usuário é
+    pulado; recusado (sem privilégio) fica o de quem restaurou
+    (`permissionsOwnerKept`). DACL nula (todos podem tudo) não é
+    aplicada. Falha vira aviso (o conteúdo já foi conferido). A
+    restauração de uma versão de arquivo (linha do tempo) não aplica
+    permissões.
+9.  **Linha do tempo**: "metadados mudaram" compara criação,
+    modificação e atributos e, quando os dois snapshots são v4, as
+    permissões e os fluxos de fato; a data de mudança sozinha não conta
+    (evita marcar tudo na primeira cópia depois da atualização).
+10. Sem dependências novas (APIs do Windows pelo `windows-sys` que já
+    estava).
+
+**Alternativas.** Descritor binário em vez de SDDL (rejeitada: SDDL é
+legível na depuração e o Windows converte nos dois sentidos); guardar a
+SACL (rejeitada: exige `SeSecurityPrivilege`, não é do usuário);
+aplicar permissões sempre (rejeitada: permissões de outro computador ou
+usuário podem trancar quem restaurou fora dos arquivos); aplicar também
+as herdadas como explícitas (rejeitada: congela a herança e diverge da
+pasta de destino); ler fluxos com `BackupRead` (rejeitada: mistura tudo
+num fluxo só; `FileStreamInfo` + abrir `arquivo:fluxo` reaproveita o
+caminho do conteúdo); hard link entre snapshots (rejeitada: não há o
+que ligar fora da restauração).
+
+**Consequências.** Riscos R115–R117; R24 resolvido. Um binário anterior
+mostra snapshots v4 como `DEGRADADO` (`manifest.unsupported_version`),
+recusa restaurá-los, não altera nada, a coleta de lixo antiga se recusa
+a apagar ("não se sabe o que ele usa") e ele continua gravando
+snapshots v3 que o binário novo lê (conferido, REPOSITORY_FORMAT.md
+§10.11). Cada arquivo sem mudança custa uma abertura a mais no
+incremental (para ler a data de mudança) — medido em §10.11.

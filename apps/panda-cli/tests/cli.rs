@@ -380,7 +380,12 @@ fn folder_backup_and_verified_restore_end_to_end() {
     let id = list[0]["id"].as_str().unwrap().to_owned();
     let o = cli(base.path(), &["snapshot", "show", repo_s, &id]);
     assert!(stdout(&o).contains(r"[pasta] Fotos\2024"), "{}", stdout(&o));
-    assert!(stdout(&o).contains("(versão 3)"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("(versão 4)"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("Preserva:   conteúdo, datas, atributos, permissões"),
+        "{}",
+        stdout(&o)
+    );
 
     let dest = base.path().join("restaurado");
     let dest_s = dest.to_str().unwrap();
@@ -388,6 +393,31 @@ fn folder_backup_and_verified_restore_end_to_end() {
     assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
     assert!(stdout(&o).contains("Restauração concluída e conferida"));
     assert_eq!(tree_bytes(&dest), tree_bytes(&src));
+    assert!(
+        stdout(&o).contains("elas NÃO foram aplicadas (use --permissoes"),
+        "{}",
+        stdout(&o)
+    );
+    // Com --permissoes: aplicadas e contadas (manifest v4, ADR-032).
+    let dest2 = base.path().join("com permissoes");
+    let o = cli(
+        base.path(),
+        &[
+            "restore",
+            repo_s,
+            &id,
+            "--to",
+            dest2.to_str().unwrap(),
+            "--permissoes",
+        ],
+    );
+    assert!(o.status.success(), "{}{}", stdout(&o), stderr(&o));
+    assert!(
+        stdout(&o).contains("Permissões aplicadas em 6 item(ns)"),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(tree_bytes(&dest2), tree_bytes(&src));
 
     // Nunca sobrescreve: o destino já existe.
     std::fs::write(dest.join("relatório.txt"), b"editado pelo usuario").unwrap();

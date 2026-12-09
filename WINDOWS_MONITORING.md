@@ -117,7 +117,10 @@ para os ciclos do monitor (§10). O que não é copiado vai para a lista
 | Arquivo que muda durante a leitura | conteúdo descartado; `changedDuringRead` |
 | Nome inválido / repetido só em maiúsculas (pasta com diferenciação de maiúsculas) | `invalidName` / `nameCollision` |
 | A pasta do próprio repositório dentro da origem | `repository` |
-| Streams alternativos, ACLs, hard links | não preservados nesta fase (cada hard link vira um arquivo comum) |
+| Permissões (dono, grupo, DACL; sem SACL) | guardadas em SDDL desde o manifest v4 (ADR-032); não lidas → `metadataUnreadable` (o conteúdo é copiado) |
+| Fluxos alternativos (`$DATA`) de arquivos e pastas, ex.: `Zone.Identifier` | guardados como objetos desde o v4 (até 256 por item); outros tipos, nomes recusados ou acima do limite → `metadataUnreadable` |
+| Hard links (mais de um nome) | desde o v4, reconhecidos pelo File ID dentro do snapshot: o primeiro nome tem o conteúdo, os outros apontam para ele; v1–v3: cada nome vira um arquivo comum |
+| Data de mudança (`ChangeTime`) | guardada desde o v4: permissão ou fluxo mudados são percebidos no incremental sem reler o conteúdo; o vigia pede também `FILE_NOTIFY_CHANGE_SECURITY` (um fluxo gravado chega como mudança do próprio arquivo) |
 | Arquivos esparsos | lidos como conteúdo completo; restaurados não esparsos |
 
 Leitura: cada arquivo é aberto com compartilhamento só de leitura e

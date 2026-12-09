@@ -1,6 +1,6 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
-use panda_repository::{Name, Repository, Times};
+use panda_repository::{EntryMeta, Name, Repository, Times};
 use std::path::{Path, PathBuf};
 
 pub const APP: &str = "0.1.0-test";
@@ -19,10 +19,12 @@ pub fn new_repo(base: &Path) -> PathBuf {
 pub const T_DIR: Times = Times {
     created: 130_000_000_000_000_000,
     modified: 131_000_000_000_000_007,
+    changed: None,
 };
 pub const T_FILE: Times = Times {
     created: 132_000_000_000_000_000,
     modified: 133_000_000_000_001_234,
+    changed: None,
 };
 
 pub fn pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -46,28 +48,40 @@ pub fn sample_snapshot(repo: &mut Repository) -> String {
     let mut w = repo.begin_snapshot(&id, APP).unwrap();
     w.set_source_label(Some(Name::Text("Origem".into())))
         .unwrap();
-    w.add_directory(names(&["docs"]), Some(T_DIR), Some(0x2), None)
-        .unwrap();
+    w.add_directory(
+        names(&["docs"]),
+        EntryMeta::basic(Some(T_DIR), Some(0x2), None),
+    )
+    .unwrap();
     let c = w
         .capture_file(names(&["docs", "a.txt"]), &mut &b"alfa"[..])
         .unwrap()
         .unwrap();
-    w.push_file(c, Some(T_FILE), Some(0x1), None).unwrap();
-    w.add_directory(names(&["docs", "sub"]), Some(T_DIR), Some(0), None)
+    w.push_file(c, EntryMeta::basic(Some(T_FILE), Some(0x1), None))
         .unwrap();
+    w.add_directory(
+        names(&["docs", "sub"]),
+        EntryMeta::basic(Some(T_DIR), Some(0), None),
+    )
+    .unwrap();
     let big = pattern(9 * 1024 * 1024 + 5, 3);
     let c = w
         .capture_file(names(&["docs", "sub", "grande.bin"]), &mut &big[..])
         .unwrap()
         .unwrap();
-    w.push_file(c, Some(T_FILE), Some(0), None).unwrap();
-    w.add_directory(names(&["vazia"]), Some(T_DIR), Some(0), None)
+    w.push_file(c, EntryMeta::basic(Some(T_FILE), Some(0), None))
         .unwrap();
+    w.add_directory(
+        names(&["vazia"]),
+        EntryMeta::basic(Some(T_DIR), Some(0), None),
+    )
+    .unwrap();
     let c = w
         .capture_file(names(&["raiz.txt"]), &mut &b""[..])
         .unwrap()
         .unwrap();
-    w.push_file(c, Some(T_FILE), Some(0), None).unwrap();
+    w.push_file(c, EntryMeta::basic(Some(T_FILE), Some(0), None))
+        .unwrap();
     w.add_skipped(
         names(&["docs", "link"]),
         panda_repository::SkipReason::Link,

@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use panda_repository::{FaultAction, Repository, SkipReason, VerifyLevel};
+use panda_repository::{EntryMeta, FaultAction, Repository, SkipReason, VerifyLevel};
 use panda_restore::*;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
@@ -14,6 +14,7 @@ fn req<'a>(id: &'a str, dest: &'a Path) -> RestoreRequest<'a> {
         snapshot_id: id,
         destination: dest,
         selection: None,
+        permissions: false,
     }
 }
 
@@ -103,6 +104,7 @@ fn selection_restores_a_folder_or_a_file_with_its_own_name() {
         &repo,
         &RestoreRequest {
             selection: Some(names(&["DOCS", "sub"])),
+            permissions: false,
             ..req(&id, &dest)
         },
     )
@@ -116,6 +118,7 @@ fn selection_restores_a_folder_or_a_file_with_its_own_name() {
         &repo,
         &RestoreRequest {
             selection: Some(names(&["docs", "a.txt"])),
+            permissions: false,
             ..req(&id, &dest)
         },
     )
@@ -131,6 +134,7 @@ fn selection_restores_a_folder_or_a_file_with_its_own_name() {
         &repo,
         &RestoreRequest {
             selection: Some(names(&["inexistente"])),
+            permissions: false,
             ..req(&id, &dest)
         },
     )
@@ -287,7 +291,8 @@ fn unicode_long_names_and_long_paths_roundtrip() {
             "{i}-{}",
             "ç".repeat(60)
         )));
-        w.add_directory(path.clone(), None, None, None).unwrap();
+        w.add_directory(path.clone(), EntryMeta::basic(None, None, None))
+            .unwrap();
     }
     let long_name = format!("{}.txt", "x".repeat(251));
     let tricky = [
@@ -326,6 +331,56 @@ fn unicode_long_names_and_long_paths_roundtrip() {
     }
     let lone = panda_repository::Name::from_utf16(&[0x61, 0xD800, 0x62]).to_os();
     assert_eq!(std::fs::read(deep.join(lone)).unwrap(), b"wtf16");
+}
+
+#[test]
+fn phase_12_repository_v3_still_verifies_and_restores_content_only() {
+    // Gravado pelo binário da Fase 12c2 (commit bfaff1e, manifest v3, formato
+    // 3 cifrado) de uma pasta COM fluxo alternativo, hard link e permissão
+    // explícita: o v3 guardava só conteúdo, datas e atributos, e é isso que
+    // volta (R24, ADR-032). Ver tests/fixtures/README.md.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    copy_named_fixture("repo-v3-fase12", &root);
+    let creds = panda_repository::Credentials::password("senha-fixture-fase12");
+    let (repo, _) = Repository::open_with(&root, &creds).unwrap();
+    let v = repo.verify(VerifyLevel::Full).unwrap();
+    assert!(v.is_ok(), "{v:?}");
+    assert_eq!(v.snapshots.len(), 1);
+    assert_eq!(v.snapshots[0].manifest_version, Some(3));
+    let id = "fbda6eb3-7cb8-46bd-a916-4fa6d7acecef";
+    for permissions in [false, true] {
+        let dest = dir.path().join(format!("r-{permissions}"));
+        let r = restore(
+            &repo,
+            &RestoreRequest {
+                permissions,
+                ..req(id, &dest)
+            },
+        )
+        .unwrap();
+        assert_eq!(r.manifest_version, 3);
+        assert_eq!((r.files, r.directories), (5, 1));
+        assert_eq!((r.streams, r.hard_links, r.permissions_applied), (0, 0, 0));
+        assert!(!r.permissions_available);
+        assert!(r.metadata_warnings.is_empty(), "{:?}", r.metadata_warnings);
+        assert_eq!(
+            std::fs::read(dest.join("relatório.txt")).unwrap(),
+            "versão da Fase 12\r\n".as_bytes()
+        );
+        // Sem o fluxo e sem o hard link: o v3 não os guardava.
+        assert!(std::fs::metadata(dest.join("relatório.txt:Zone.Identifier")).is_err());
+        let h = panda_fs_windows::ntfs::open_for_metadata(&dest.join("link.txt")).unwrap();
+        assert_eq!(panda_fs_windows::ntfs::info(&h).unwrap().links, 1);
+        assert_eq!(
+            std::fs::read(dest.join("link.txt")).unwrap(),
+            b"mesmo arquivo"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("Sub").join("nota.txt")).unwrap(),
+            b"nota"
+        );
+    }
 }
 
 #[test]

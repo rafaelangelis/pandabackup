@@ -59,7 +59,7 @@ pub fn index_chunks(catalog: &Catalog, repo: &Repository) -> Result<ChunkIndexRe
         let chunks: Vec<(String, u32)> = manifest
             .entries
             .iter()
-            .flat_map(|e| e.segments.iter())
+            .flat_map(|e| e.all_segments())
             .filter(|seg| seen.insert(seg.object_id.clone()))
             .map(|seg| (seg.object_id.clone(), seg.len))
             .collect();

@@ -119,6 +119,38 @@ fn absent(
     }
 }
 
+/// Criação e modificação iguais. A data de mudança (manifest v4) fica de
+/// fora: ela mexe também em renomeação, e um snapshot v3 não a tem (a
+/// primeira cópia depois da atualização não pode marcar tudo como mudado).
+fn same_times(a: &Entry, b: &Entry) -> bool {
+    match (a.times, b.times) {
+        (Some(x), Some(y)) => x.same_content_times(&y),
+        (x, y) => x == y,
+    }
+}
+
+/// Permissões ou fluxos alternativos diferentes, só quando os dois
+/// snapshots os guardam (v4): o que mudou de fato, não a data de mudança.
+fn extras_differ(pm: &Manifest, p: &Entry, cm: &Manifest, c: &Entry) -> bool {
+    if pm.format_version < format::MANIFEST_V4 || cm.format_version < format::MANIFEST_V4 {
+        return false;
+    }
+    let sd = |m: &'_ Manifest, e: &Entry| {
+        e.security
+            .and_then(|i| m.security_descriptors.get(i as usize).cloned())
+    };
+    let streams = |e: &Entry| {
+        let mut v: Vec<(Vec<u16>, u64, String)> = e
+            .streams
+            .iter()
+            .map(|s| (s.name.units(), s.size, s.content_hash.clone()))
+            .collect();
+        v.sort();
+        v
+    };
+    sd(pm, p) != sd(cm, c) || streams(p) != streams(c)
+}
+
 /// Mudanças de `cur` em relação a `prev` (o snapshot anterior da mesma
 /// linha; `None` = primeiro snapshot da linha).
 pub fn diff(prev: Option<&Manifest>, cur: &Manifest) -> Vec<FileChange> {
@@ -167,7 +199,10 @@ pub fn diff(prev: Option<&Manifest>, cur: &Manifest) -> Vec<FileChange> {
                 None
             } else if p.content_hash != e.content_hash {
                 Some(ChangeKind::Modified)
-            } else if p.times != e.times || p.attributes != e.attributes {
+            } else if !same_times(p, e)
+                || p.attributes != e.attributes
+                || prev.is_some_and(|pm| extras_differ(pm, p, cur, e))
+            {
                 Some(ChangeKind::Metadata)
             } else {
                 None
@@ -851,6 +886,7 @@ pub fn restore_version(
             snapshot_id: &entry.row.snapshot_id,
             destination,
             selection: Some(selection),
+            permissions: false,
         },
     )
 }
@@ -875,9 +911,13 @@ mod tests {
             times: Some(Times {
                 created: 1,
                 modified: 2,
+                changed: None,
             }),
             attributes: Some(0),
             file_id: id.map(format::file_id_text),
+            security: None,
+            streams: Vec::new(),
+            hard_link: None,
         }
     }
 
@@ -891,10 +931,63 @@ mod tests {
             times: Some(Times {
                 created: 1,
                 modified,
+                changed: None,
             }),
             attributes: Some(0),
             file_id: id.map(format::file_id_text),
+            security: None,
+            streams: Vec::new(),
+            hard_link: None,
         }
+    }
+
+    #[test]
+    fn version_4_metadata_changes_without_noise_after_the_upgrade() {
+        let v4 = |mut e: Entry, sd: &str| {
+            e.times = e.times.map(|t| Times {
+                changed: Some(t.modified + 7),
+                ..t
+            });
+            e.security = Some(0);
+            let mut m = m(vec![e], vec![]);
+            m.format_version = format::MANIFEST_V4;
+            m.preservation = format::PRESERVATION_V4.into();
+            m.security_descriptors = vec![sd.into()];
+            m
+        };
+        let old = m(vec![file("a", '1', None)], vec![]);
+        // v3 → v4 com o mesmo conteúdo e datas: nada mudou.
+        let first = v4(file("a", '1', None), "D:(A;;FA;;;SY)");
+        assert!(diff(Some(&old), &first).is_empty());
+        // Só a data de mudança andou (ex.: renomeação ida e volta): nada.
+        let mut again = first.clone();
+        again.entries[0].times.as_mut().unwrap().changed = Some(99);
+        assert!(diff(Some(&first), &again).is_empty());
+        // Permissão mudou: metadados.
+        let acl = v4(file("a", '1', None), "D:(A;;FA;;;SY)(A;;FR;;;BU)");
+        let d = diff(Some(&first), &acl);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].change, ChangeKind::Metadata);
+        // Fluxo novo: metadados.
+        let mut ads = first.clone();
+        ads.entries[0].streams = vec![panda_repository::StreamEntry {
+            name: Name::Text("Zone.Identifier".into()),
+            size: 0,
+            content_hash: "0".repeat(64),
+            segments: Vec::new(),
+        }];
+        let d = diff(Some(&first), &ads);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].change, ChangeKind::Metadata);
+        // Conteúdo copiado com as permissões não lidas: continua presente
+        // (não vira "não copiado").
+        let mut gap = first.clone();
+        gap.skipped.push(Skipped {
+            path: n("a"),
+            reason: SkipReason::MetadataUnreadable,
+            detail: None,
+        });
+        assert!(diff(Some(&first), &gap).is_empty());
     }
 
     fn m(entries: Vec<Entry>, skipped: Vec<(&str, SkipReason)>) -> Manifest {
@@ -904,6 +997,7 @@ mod tests {
             snapshot_id: String::new(),
             created_at: String::new(),
             preservation: PRESERVATION_V2.into(),
+            security_descriptors: Vec::new(),
             source_label: None,
             source_identity: None,
             entries,

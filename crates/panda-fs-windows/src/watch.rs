@@ -20,8 +20,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    ReadDirectoryChangesW,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY,
+    FILE_NOTIFY_CHANGE_SIZE, ReadDirectoryChangesW,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{
@@ -36,7 +36,9 @@ const FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
     | FILE_NOTIFY_CHANGE_ATTRIBUTES
     | FILE_NOTIFY_CHANGE_SIZE
     | FILE_NOTIFY_CHANGE_LAST_WRITE
-    | FILE_NOTIFY_CHANGE_CREATION;
+    | FILE_NOTIFY_CHANGE_CREATION
+    // Manifest v4 (R24): permissões mudadas também marcam o item.
+    | FILE_NOTIFY_CHANGE_SECURITY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchAction {
@@ -385,6 +387,24 @@ mod tests {
         assert!(has(&m, WatchAction::Removed, r"sub\b.txt"));
         assert!(has(&m, WatchAction::Added, "novo.txt"));
         drop(m);
+        w.stop();
+    }
+
+    #[test]
+    fn permission_and_stream_changes_mark_the_item() {
+        // R24: só a permissão mudou (nem tamanho nem data) e um fluxo
+        // alternativo gravado: os dois marcam o arquivo.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("acl.txt"), b"1").unwrap();
+        std::fs::write(root.join("ads.txt"), b"1").unwrap();
+        let (w, log) = start(root, DEFAULT_BUFFER_BYTES);
+        crate::ntfs::apply_security(&root.join("acl.txt"), "D:(A;;FR;;;BU)").unwrap();
+        assert!(wait_for(&log, |m| has(m, WatchAction::Modified, "acl.txt")));
+        let name: Vec<u16> = "Zone.Identifier".encode_utf16().collect();
+        std::fs::write(crate::ntfs::stream_path(&root.join("ads.txt"), &name), b"z").unwrap();
+        // O Windows informa o próprio arquivo (não "ads.txt:Zone.Identifier").
+        assert!(wait_for(&log, |m| has(m, WatchAction::Modified, "ads.txt")));
         w.stop();
     }
 

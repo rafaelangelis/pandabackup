@@ -64,6 +64,7 @@ fn restore(
             snapshot_id: id,
             destination: dest,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();

@@ -64,6 +64,7 @@ fn restore_to(cat: &panda_catalog::Catalog, repo: &Repository, snap: &str, to: &
             snapshot_id: snap,
             destination: to,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();

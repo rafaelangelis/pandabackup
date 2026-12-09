@@ -174,6 +174,7 @@ fn folder_backup_restores_identical_content_names_dates_and_attributes() {
             snapshot_id: &out.snapshot_id,
             destination: &dest,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();
@@ -263,6 +264,7 @@ fn special_items_are_listed_as_not_copied_never_silently_dropped() {
             snapshot_id: &out.snapshot_id,
             destination: &dest,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();

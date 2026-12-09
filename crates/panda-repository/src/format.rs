@@ -14,7 +14,7 @@
 
 use crate::envelope::Id;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const FORMAT_NAME: &str = "panda-backup-repository";
 /// Formato 1 (Fases 2–5): pedaços fixos de 8 MiB, id = BLAKE3 do envelope.
@@ -48,17 +48,43 @@ pub const SEGMENT_SIZE: u32 = 8 * 1024 * 1024;
 pub const PRESERVATION_CONTENT_ONLY: &str = "content-only";
 /// Conteúdo + datas de criação/modificação + atributos de [`ATTRIBUTE_MASK`].
 pub const PRESERVATION_V2: &str = "content-times-basic-attributes";
+/// Manifest v4 (R24, ADR-032): também dono, grupo e DACL (SDDL), fluxos
+/// alternativos de dados, hard links dentro do snapshot e data de mudança.
+pub const PRESERVATION_V4: &str = "content-times-attributes-security-streams-hardlinks";
 
 /// Versões de manifest que esta build lê.
 pub const MANIFEST_V1: u16 = 1;
 pub const MANIFEST_V2: u16 = 2;
 pub const MANIFEST_V3: u16 = 3;
+pub const MANIFEST_V4: u16 = 4;
 /// Versão de manifest que esta build grava.
-pub const MANIFEST_VERSION: u16 = MANIFEST_V3;
+pub const MANIFEST_VERSION: u16 = MANIFEST_V4;
 
 /// O manifest desta versão é lido por esta build?
 pub const fn manifest_version_supported(v: u16) -> bool {
-    v == MANIFEST_V1 || v == MANIFEST_V2 || v == MANIFEST_V3
+    v == MANIFEST_V1 || v == MANIFEST_V2 || v == MANIFEST_V3 || v == MANIFEST_V4
+}
+
+/// Política de preservação esperada para cada versão de manifest.
+pub const fn preservation_for(v: u16) -> &'static str {
+    match v {
+        MANIFEST_V1 => PRESERVATION_CONTENT_ONLY,
+        MANIFEST_V2 | MANIFEST_V3 => PRESERVATION_V2,
+        _ => PRESERVATION_V4,
+    }
+}
+
+/// Limite de um descritor de segurança em SDDL (manifest v4).
+pub const MAX_SDDL_BYTES: usize = 64 * 1024;
+/// Limite de fluxos alternativos por arquivo ou pasta (manifest v4).
+pub const MAX_STREAMS: usize = 256;
+
+/// SDDL aceito no manifest: ASCII imprimível (espaço incluído: as ACEs
+/// condicionais do Controle de Acesso Dinâmico têm expressões com espaços),
+/// até [`MAX_SDDL_BYTES`]. A forma completa é conferida pelo Windows na
+/// restauração. Fora disso, o backup registra `metadataUnreadable`.
+pub fn sddl_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_SDDL_BYTES && s.bytes().all(|b| (b' '..=b'~').contains(&b))
 }
 
 /// ID de arquivo/pasta no volume (128 bits) em hexadecimal minúsculo.
@@ -484,6 +510,18 @@ pub enum EntryKind {
 pub struct Times {
     pub created: u64,
     pub modified: u64,
+    /// Manifest v4: data da última mudança do registro do NTFS (muda com
+    /// permissões, fluxos, atributos e nomes, mesmo sem mudar a de
+    /// modificação).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<u64>,
+}
+
+impl Times {
+    /// Mesmas datas de criação e de modificação (a de mudança não conta).
+    pub fn same_content_times(&self, other: &Times) -> bool {
+        self.created == other.created && self.modified == other.modified
+    }
 }
 
 /// Por que um item da origem não foi copiado (manifest v2).
@@ -512,10 +550,13 @@ pub enum SkipReason {
     /// Tipo que não é arquivo nem pasta.
     Unsupported,
     ReadError,
+    /// Manifest v4: o conteúdo **foi** copiado, mas permissões ou fluxos
+    /// alternativos não puderam ser lidos (o item está em `entries`).
+    MetadataUnreadable,
 }
 
 impl SkipReason {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Link,
         Self::CloudOnly,
         Self::InUse,
@@ -528,6 +569,7 @@ impl SkipReason {
         Self::Repository,
         Self::Unsupported,
         Self::ReadError,
+        Self::MetadataUnreadable,
     ];
 
     /// Nome estável (o mesmo do manifest).
@@ -545,6 +587,7 @@ impl SkipReason {
             Self::Repository => "repository",
             Self::Unsupported => "unsupported",
             Self::ReadError => "readError",
+            Self::MetadataUnreadable => "metadataUnreadable",
         }
     }
 
@@ -567,6 +610,9 @@ impl SkipReason {
             Self::Repository => "é o próprio repositório de backup",
             Self::Unsupported => "tipo de item não suportado",
             Self::ReadError => "erro de leitura",
+            Self::MetadataUnreadable => {
+                "permissões ou fluxos alternativos não lidos (o conteúdo foi copiado)"
+            }
         }
     }
 }
@@ -633,6 +679,54 @@ pub struct Segment {
     pub len: u32,
 }
 
+/// Manifest v4: fluxo alternativo de dados de um arquivo ou pasta
+/// (`arquivo:nome`), guardado como qualquer conteúdo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct StreamEntry {
+    /// Nome sem `:` e sem o tipo (`Zone.Identifier`).
+    pub name: Name,
+    pub size: u64,
+    pub content_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<Segment>,
+}
+
+impl StreamEntry {
+    fn validate(&self, rule: SegmentRule) -> Result<(), String> {
+        self.name.validate().map_err(|r| format!("fluxo: {r}"))?;
+        check_content(self.content_hash.as_str(), &self.segments, self.size, rule)
+            .map_err(|r| format!("fluxo {}: {r}", self.name.display()))
+    }
+}
+
+/// Hash, pedaços e tamanho coerentes (arquivo ou fluxo).
+fn check_content(
+    hash: &str,
+    segments: &[Segment],
+    size: u64,
+    rule: SegmentRule,
+) -> Result<(), String> {
+    if Id::parse(hash).is_none() {
+        return Err("hash de conteúdo inválido".into());
+    }
+    let mut total: u64 = 0;
+    let count = segments.len();
+    for (i, s) in segments.iter().enumerate() {
+        if Id::parse(&s.object_id).is_none() {
+            return Err("identificador de objeto inválido".into());
+        }
+        rule.check(i, count, s.len)?;
+        total = total
+            .checked_add(u64::from(s.len))
+            .ok_or("soma dos pedaços estoura")?;
+    }
+    if total != size {
+        return Err("soma dos pedaços difere do tamanho".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Entry {
@@ -655,6 +749,18 @@ pub struct Entry {
     /// ([`file_id_text`]); ausente quando não pôde ser lido.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_id: Option<String>,
+    /// Manifest v4: índice em [`Manifest::security_descriptors`] (dono,
+    /// grupo e DACL); ausente quando não pôde ser lido.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<u32>,
+    /// Manifest v4: fluxos alternativos de dados.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streams: Vec<StreamEntry>,
+    /// Manifest v4: outro nome do mesmo arquivo (hard link) que vem antes
+    /// no manifest. A entrada continua completa (restaurada sozinha, vira
+    /// um arquivo comum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_link: Option<Vec<Name>>,
 }
 
 impl Entry {
@@ -667,7 +773,15 @@ impl Entry {
     }
 
     pub fn object_ids(&self) -> impl Iterator<Item = Option<Id>> + '_ {
-        self.segments.iter().map(|s| Id::parse(&s.object_id))
+        self.all_segments().map(|s| Id::parse(&s.object_id))
+    }
+
+    /// Pedaços do conteúdo **e** dos fluxos alternativos: tudo o que a
+    /// entrada referencia no repositório (verificação, coleta, cópias).
+    pub fn all_segments(&self) -> impl Iterator<Item = &Segment> + '_ {
+        self.segments
+            .iter()
+            .chain(self.streams.iter().flat_map(|s| s.segments.iter()))
     }
 
     fn validate(&self, rule: SegmentRule, version: u16) -> Result<(), String> {
@@ -693,30 +807,36 @@ impl Entry {
         if self.attributes.is_some_and(|a| a & !ATTRIBUTE_MASK != 0) {
             return Err("atributos fora do conjunto suportado".into());
         }
+        let v4_fields = self.security.is_some()
+            || !self.streams.is_empty()
+            || self.hard_link.is_some()
+            || self.times.is_some_and(|t| t.changed.is_some());
+        if v4_fields && version < MANIFEST_V4 {
+            return Err(
+                "permissões, fluxos, hard link e data de mudança só existem na versão 4".into(),
+            );
+        }
+        if self.streams.len() > MAX_STREAMS {
+            return Err("fluxos alternativos demais".into());
+        }
+        let mut stream_names = HashSet::new();
+        for s in &self.streams {
+            s.validate(rule)?;
+            if !stream_names.insert(s.name.collision_key()) {
+                return Err("fluxo repetido".into());
+            }
+        }
         if self.kind == EntryKind::Directory {
             if self.size != 0 || !self.segments.is_empty() || self.content_hash.is_some() {
                 return Err("pasta com conteúdo".into());
             }
+            if self.hard_link.is_some() {
+                return Err("pasta não tem hard link".into());
+            }
             return Ok(());
         }
-        if self.content_hash.as_deref().and_then(Id::parse).is_none() {
-            return Err("hash de conteúdo inválido".into());
-        }
-        let mut total: u64 = 0;
-        let count = self.segments.len();
-        for (i, s) in self.segments.iter().enumerate() {
-            if Id::parse(&s.object_id).is_none() {
-                return Err("identificador de objeto inválido".into());
-            }
-            rule.check(i, count, s.len)?;
-            total = total
-                .checked_add(u64::from(s.len))
-                .ok_or("soma dos pedaços estoura")?;
-        }
-        if total != self.size {
-            return Err("soma dos pedaços difere do tamanho do arquivo".into());
-        }
-        Ok(())
+        let hash = self.content_hash.as_deref().unwrap_or_default();
+        check_content(hash, &self.segments, self.size, rule)
     }
 }
 
@@ -730,6 +850,10 @@ pub struct Manifest {
     pub created_at: String,
     /// O que é preservado na restauração.
     pub preservation: String,
+    /// Manifest v4: descritores de segurança (SDDL) usados pelas entradas,
+    /// cada um uma vez (muitas pastas repetem as mesmas permissões).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub security_descriptors: Vec<String>,
     /// Manifest v2: nome da pasta de origem (o caminho completo fica só no
     /// catálogo cifrado).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -764,12 +888,7 @@ impl Manifest {
         if self.snapshot_id != snapshot_id || !is_canonical_uuid(&self.snapshot_id) {
             return Err(invalid(R, "snapshot não confere"));
         }
-        let expected_preservation = if v == MANIFEST_V1 {
-            PRESERVATION_CONTENT_ONLY
-        } else {
-            PRESERVATION_V2
-        };
-        if self.preservation != expected_preservation {
+        if self.preservation != preservation_for(v) {
             return Err(invalid(R, "política de preservação desconhecida"));
         }
         if v == MANIFEST_V1 && (self.source_label.is_some() || !self.skipped.is_empty()) {
@@ -791,17 +910,50 @@ impl Manifest {
                 .validate()
                 .map_err(|r| invalid(R, format!("nome da origem: {r}")))?;
         }
+        if !self.security_descriptors.is_empty() && v < MANIFEST_V4 {
+            return Err(invalid(R, "permissões só existem na versão 4"));
+        }
+        if self.security_descriptors.iter().any(|s| !sddl_ok(s)) {
+            return Err(invalid(R, "descritor de segurança inválido"));
+        }
+        let descriptors = self.security_descriptors.len();
+        // Arquivos já vistos (caminho sem maiúsculas → hash e tamanho), para
+        // conferir os hard links.
+        let mut files: HashMap<Vec<Vec<u16>>, (&str, u64)> = HashMap::new();
         // Caminho (sem maiúsculas) → é pasta?
         let mut seen: HashMap<Vec<Vec<u16>>, bool> = HashMap::new();
         for (i, e) in self.entries.iter().enumerate() {
             e.validate(rule, v)
                 .map_err(|r| invalid(R, format!("entrada {i}: {r}")))?;
+            if e.security.is_some_and(|s| s as usize >= descriptors) {
+                return Err(invalid(R, format!("entrada {i}: permissões inexistentes")));
+            }
+            if let Some(target) = &e.hard_link {
+                let ok = target.iter().all(|n| n.validate().is_ok())
+                    && files.get(&path_key(target)).is_some_and(|&(h, size)| {
+                        Some(h) == e.content_hash.as_deref() && size == e.size
+                    });
+                if !ok {
+                    return Err(invalid(
+                        R,
+                        format!(
+                            "entrada {i}: hard link para um arquivo que não vem antes ou tem outro conteúdo"
+                        ),
+                    ));
+                }
+            }
             let key = path_key(&e.path);
             if v >= MANIFEST_V2 && key.len() > 1 && seen.get(&key[..key.len() - 1]) != Some(&true) {
                 return Err(invalid(
                     R,
                     format!("entrada {i}: a pasta que a contém não vem antes"),
                 ));
+            }
+            if !e.is_dir() {
+                files.insert(
+                    key.clone(),
+                    (e.content_hash.as_deref().unwrap_or_default(), e.size),
+                );
             }
             if seen.insert(key, e.is_dir()).is_some() {
                 return Err(invalid(R, format!("entrada {i}: caminho repetido")));
@@ -810,6 +962,12 @@ impl Manifest {
         for (i, s) in self.skipped.iter().enumerate() {
             s.validate()
                 .map_err(|r| invalid(R, format!("item não copiado {i}: {r}")))?;
+            if s.reason == SkipReason::MetadataUnreadable && v < MANIFEST_V4 {
+                return Err(invalid(
+                    R,
+                    format!("item não copiado {i}: motivo da versão 4"),
+                ));
+            }
         }
         Ok(())
     }
@@ -929,6 +1087,9 @@ mod tests {
             times: None,
             attributes: None,
             file_id: None,
+            security: None,
+            streams: Vec::new(),
+            hard_link: None,
         }
     }
 
@@ -942,9 +1103,13 @@ mod tests {
             times: Some(Times {
                 created: 1,
                 modified: 2,
+                changed: None,
             }),
             attributes: Some(0),
             file_id: None,
+            security: None,
+            streams: Vec::new(),
+            hard_link: None,
         }
     }
 
@@ -957,11 +1122,8 @@ mod tests {
             repository_id: REPO.into(),
             snapshot_id: SNAP.into(),
             created_at: "t".into(),
-            preservation: if version == MANIFEST_V1 {
-                PRESERVATION_CONTENT_ONLY.into()
-            } else {
-                PRESERVATION_V2.into()
-            },
+            security_descriptors: Vec::new(),
+            preservation: preservation_for(version).into(),
             source_label: None,
             source_identity: None,
             entries,
@@ -993,6 +1155,135 @@ mod tests {
         let mut bad_attr = entry(0, &[]);
         bad_attr.attributes = Some(0x20);
         assert!(bad_attr.validate(FIXED10, MANIFEST_V2).is_err());
+    }
+
+    fn named(name: &str, hash: char) -> Entry {
+        Entry {
+            path: vec![Name::Text(name.into())],
+            content_hash: Some(hash.to_string().repeat(64)),
+            ..entry(5, &[5])
+        }
+    }
+
+    fn stream(name: &str, size: u64, lens: &[u32]) -> StreamEntry {
+        StreamEntry {
+            name: Name::Text(name.into()),
+            size,
+            content_hash: "3".repeat(64),
+            segments: lens
+                .iter()
+                .map(|&len| Segment {
+                    object_id: "4".repeat(64),
+                    len,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn version_4_fields_and_their_limits() {
+        let ok = |m: &Manifest| m.validate(REPO, SNAP, FIXED10);
+        // Um manifest v4 completo passa.
+        let mut a = named("a", '1');
+        a.security = Some(0);
+        a.streams = vec![stream("Zone.Identifier", 26, &[10, 10, 6])];
+        a.times = Some(Times {
+            created: 1,
+            modified: 2,
+            changed: Some(3),
+        });
+        let mut b = named("b", '1');
+        b.hard_link = Some(vec![Name::Text("A".into())]);
+        b.security = Some(0);
+        let mut m = manifest(MANIFEST_V4, vec![a.clone(), b.clone()]);
+        m.security_descriptors = vec!["O:BAG:SYD:(A;;FA;;;SY)".into()];
+        m.skipped.push(Skipped {
+            path: vec![Name::Text("c".into())],
+            reason: SkipReason::MetadataUnreadable,
+            detail: Some("permissões".into()),
+        });
+        ok(&m).unwrap();
+        assert_eq!(m.entries[0].all_segments().count(), 4);
+
+        // Nada disso existe antes da versão 4.
+        for v in [MANIFEST_V2, MANIFEST_V3] {
+            assert!(a.validate(FIXED10, v).is_err());
+            assert!(b.validate(FIXED10, v).is_err());
+            let mut m3 = m.clone();
+            m3.format_version = v;
+            m3.preservation = preservation_for(v).into();
+            assert!(ok(&m3).is_err(), "versão {v}");
+            let mut only_skip = manifest(v, vec![]);
+            only_skip.skipped = m.skipped.clone();
+            assert!(ok(&only_skip).is_err(), "motivo novo na versão {v}");
+            let mut only_table = manifest(v, vec![]);
+            only_table.security_descriptors = m.security_descriptors.clone();
+            assert!(ok(&only_table).is_err(), "tabela na versão {v}");
+            let mut changed = manifest(v, vec![named("x", '1')]);
+            changed.entries[0].times = a.times;
+            assert!(ok(&changed).is_err(), "data de mudança na versão {v}");
+        }
+        // A preservação tem de ser a da versão.
+        let mut wrong = m.clone();
+        wrong.preservation = PRESERVATION_V2.into();
+        assert!(ok(&wrong).is_err());
+
+        // Permissões: índice fora da tabela e descritores ruins.
+        let mut conditional = m.clone();
+        conditional.security_descriptors =
+            vec![r#"D:(XA;;FX;;;S-1-1-0;(@User.Title == "PM"))"#.into()];
+        ok(&conditional).unwrap();
+        let mut out = m.clone();
+        out.entries[0].security = Some(1);
+        assert!(ok(&out).is_err());
+        for bad in [
+            String::new(),
+            "O:BA\nD:".into(),
+            "D:(A;;FA;;;Usuário)".into(),
+            "D:".repeat(MAX_SDDL_BYTES),
+        ] {
+            let mut t = m.clone();
+            t.security_descriptors = vec![bad.clone()];
+            assert!(ok(&t).is_err(), "{bad:.20}");
+        }
+
+        // Fluxos: repetidos (sem maiúsculas), nome perigoso, pedaços que
+        // não fecham, demais.
+        for streams in [
+            vec![stream("x", 1, &[1]), stream("X", 1, &[1])],
+            vec![stream("a:b", 1, &[1])],
+            vec![stream("x", 2, &[1])],
+            vec![stream("x", 11, &[11])],
+            (0..=MAX_STREAMS)
+                .map(|i| stream(&format!("s{i}"), 1, &[1]))
+                .collect(),
+        ] {
+            let mut t = m.clone();
+            t.entries[0].streams = streams;
+            assert!(ok(&t).is_err());
+        }
+        // Pasta pode ter fluxo, mas não hard link.
+        let mut d = dir(&["p"]);
+        d.streams = vec![stream("x", 1, &[1])];
+        manifest(MANIFEST_V4, vec![d.clone()])
+            .validate(REPO, SNAP, FIXED10)
+            .unwrap();
+        d.hard_link = Some(vec![Name::Text("a".into())]);
+        assert!(ok(&manifest(MANIFEST_V4, vec![named("a", '1'), d])).is_err());
+
+        // Hard link: o alvo vem antes e tem o mesmo conteúdo.
+        let mut after = m.clone();
+        after.entries.swap(0, 1);
+        assert!(ok(&after).is_err(), "alvo depois");
+        let mut other = m.clone();
+        other.entries[1].content_hash = Some("2".repeat(64));
+        assert!(ok(&other).is_err(), "outro conteúdo");
+        let mut missing = m.clone();
+        missing.entries[1].hard_link = Some(vec![Name::Text("z".into())]);
+        assert!(ok(&missing).is_err(), "alvo inexistente");
+        let mut to_self = m.clone();
+        to_self.entries[1].hard_link = Some(vec![Name::Text("b".into())]);
+        assert!(ok(&to_self).is_err(), "para si mesmo");
     }
 
     #[test]
@@ -1076,7 +1367,7 @@ mod tests {
         let mut m = manifest(MANIFEST_V1, vec![]);
         m.preservation = PRESERVATION_V2.into();
         assert!(m.validate(REPO, SNAP, FIXED10).is_err());
-        for v in [0, 4] {
+        for v in [0, 5] {
             assert!(manifest(v, vec![]).validate(REPO, SNAP, FIXED10).is_err());
         }
     }

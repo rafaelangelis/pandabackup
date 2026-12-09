@@ -112,6 +112,14 @@ preparada para internacionalização.
     atributos que não voltaram).
 -   A senha é pedida uma vez por repositório enquanto a tela está
     aberta.
+-   Manifest v4 (ADR-032): caixa "Restaurar também as permissões"
+    (só ao restaurar de um backup, não numa versão de arquivo),
+    **desmarcada**; o texto embaixo muda ao marcar e explica o risco de
+    ficar sem acesso (R115). O resultado conta as informações extra que
+    voltaram (fluxos, "baixado da internet"), os nomes refeitos como
+    hard link, as permissões aplicadas (e onde o dono ficou sendo o
+    usuário) e avisa quando o backup tinha permissões que não foram
+    aplicadas.
 
 ## 11. Configurações (Fase 12c1, ADR-030)
 

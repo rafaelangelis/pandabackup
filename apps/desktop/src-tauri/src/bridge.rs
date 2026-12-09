@@ -129,6 +129,10 @@ pub enum CliRequest {
         copy: Option<String>,
         /// Cópia SFTP: pasta local onde baixar antes de restaurar.
         download_to: Option<String>,
+        /// Aplicar também as permissões gravadas (`--permissoes`, ADR-032).
+        /// Ausente = não aplicar.
+        #[serde(default)]
+        permissions: bool,
         password: Option<String>,
     },
     RestoreVersion {
@@ -801,6 +805,7 @@ impl CliRequest {
                 path,
                 copy,
                 download_to,
+                permissions,
                 password,
             } => {
                 let password = password.map(Zeroizing::new);
@@ -828,6 +833,9 @@ impl CliRequest {
                 if let Some(d) = download_to {
                     a.push("--baixar-em".into());
                     a.push(abs_path(&d, "pasta para baixar a cópia")?);
+                }
+                if permissions {
+                    a.push("--permissoes".into());
                 }
                 let refs: Vec<&str> = a.iter().map(String::as_str).collect();
                 with_secrets(

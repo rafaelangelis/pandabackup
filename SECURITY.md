@@ -236,6 +236,23 @@ expostos a provedores. Não usar nome de arquivo como object key.
 -   Trocar a senha: atual, nova e confirmação só pela entrada da CLI; o
     erro de senha atual não abre outra janela de senha.
 
+**Permissões, fluxos e hard links (Fase USN + R24, parte A, ADR-032).**
+
+-   Permissões guardadas sem a SACL; no formato 3 ficam no manifest
+    cifrado (R117). Nunca vão para logs nem para a auditoria.
+-   Aplicar permissões na restauração é opcional e desligado por padrão
+    (R115); sempre como o usuário (o serviço personifica), só as
+    explícitas, numa pasta nova, depois de conferir o conteúdo; DACL
+    nula não é aplicada.
+-   Fluxos alternativos: lidos pelo serviço só se o dono da pasta pode
+    ler o arquivo (mesma regra do conteúdo); nome validado como nome de
+    arquivo; até 256 por item; restaurados sem sobrescrever e conferidos
+    (R116).
+-   SDDL validado ao ler o manifest (ASCII imprimível, até 64 KiB) e
+    convertido pelo próprio Windows na restauração; índice fora da
+    tabela, hard link para item que não vem antes ou com outro conteúdo
+    tornam o manifest inválido.
+
 **Segurança e atividade na interface (Fase 12c2, ADR-031).**
 
 -   Decidir um alerta, descongelar e mudar a detecção pedem a senha e,

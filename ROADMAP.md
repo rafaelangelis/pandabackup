@@ -237,6 +237,12 @@ compatibilidade e rollback). **Aceite:** mudanças feitas com o monitor
 parado entram no backup sem varrer a pasta inteira (medição
 antes/depois); restauração devolve ACLs/streams/hard links conferidos.
 
+Dividida em duas partes com aprovações separadas (plano aprovado em
+2026-12-09): **parte A — R24** (manifest v4, ADR-032) aprovada em
+2026-12-09; **parte B — USN** (leitura sem administrador por
+`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, cursor no catálogo, ciclo que
+relista só as pastas sujas) depois.
+
 ## Fase 13 --- Qualidade e lançamento
 
 **Entregas:** testes de estresse, fuzzing de parser, teste de falha de

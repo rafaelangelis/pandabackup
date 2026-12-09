@@ -75,6 +75,7 @@ fn monitor_backs_up_into_an_encrypted_repository_only_with_the_key() {
             snapshot_id: &snapshot_id,
             destination: &dest,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();

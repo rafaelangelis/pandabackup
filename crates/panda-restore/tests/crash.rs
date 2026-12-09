@@ -36,6 +36,7 @@ fn restore_crash_child() {
             snapshot_id: &snapshot,
             destination: &dest,
             selection: None,
+            permissions: false,
         },
         RestoreFault {
             point,
@@ -105,6 +106,7 @@ fn restore_crash_at_every_point() {
                 snapshot_id: &id,
                 destination: &again,
                 selection: None,
+                permissions: false,
             },
         )
         .unwrap();

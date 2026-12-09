@@ -726,6 +726,7 @@ fn a_folder_recreated_in_the_same_place_is_another_line_and_is_reported() {
             snapshot_id: &old,
             destination: &dest,
             selection: None,
+            permissions: false,
         },
     )
     .unwrap();

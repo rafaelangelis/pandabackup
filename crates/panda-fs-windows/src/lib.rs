@@ -7,6 +7,8 @@
 //! - [`attributes`]: atributos básicos (somente leitura, oculto, sistema).
 //! - [`identity`]: identidade de volume/pasta (detecta disco trocado).
 //! - [`medium`]: tipo de mídia (disco fixo, removível, rede).
+//! - [`ntfs`]: permissões, fluxos alternativos, hard links e data de
+//!   mudança (manifest v4, R24).
 //! - [`watch`]: vigia de pasta (`ReadDirectoryChangesW`).
 //! - [`console`]: Ctrl+C vira pedido de parada ordenada.
 //! - [`vss`]: cópia de sombra do volume (arquivos em uso; exige administrador).
@@ -31,6 +33,7 @@ pub mod localtime;
 pub mod lock;
 pub mod medium;
 pub mod netuse;
+pub mod ntfs;
 pub mod pipe;
 pub mod power;
 pub mod process;
