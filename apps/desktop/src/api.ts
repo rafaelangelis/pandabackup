@@ -2,7 +2,7 @@
 // comandos vêm de src/bindings/ (gerados do Rust pelo ts-rs); os formatos
 // do JSON da CLI estão em ./cliTypes.ts.
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import type { AppInfo } from "./bindings/AppInfo";
 import type { CliRequest } from "./bindings/CliRequest";
 import type { CliResult } from "./bindings/CliResult";
@@ -30,6 +30,26 @@ export const api = {
   /** Janela nativa de escolher pasta; `null` se cancelada. */
   pickFolder: async (title: string): Promise<string | null> => {
     const r = await open({ directory: true, multiple: false, title });
+    return typeof r === "string" ? r : null;
+  },
+  /**
+   * Janela nativa de salvar (só para escolher o nome de um arquivo novo; quem
+   * grava é a CLI, que nunca sobrescreve). `null` se cancelada.
+   */
+  pickSaveFile: async (
+    title: string,
+    defaultName: string,
+  ): Promise<string | null> => {
+    const r = await save({
+      title,
+      defaultPath: defaultName,
+      filters: [
+        {
+          name: "Auditoria (JSON, uma linha por evento)",
+          extensions: ["jsonl"],
+        },
+      ],
+    });
     return typeof r === "string" ? r : null;
   },
   /** Janela nativa de escolher arquivo; `null` se cancelada. */

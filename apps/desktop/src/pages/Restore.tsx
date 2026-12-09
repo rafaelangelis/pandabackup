@@ -87,7 +87,8 @@ export function folderNameProblem(name: string): string | null {
   if (name.trim() === "") return "Digite um nome para a pasta nova.";
   if (BAD_NAME.test(name) || hasControl(name))
     return 'O nome não pode ter \\ / : * ? " < > |';
-  if (/[ .]$/.test(name)) return "O nome não pode terminar com ponto ou espaço.";
+  if (/[ .]$/.test(name))
+    return "O nome não pode terminar com ponto ou espaço.";
   return null;
 }
 
@@ -97,11 +98,18 @@ export function defaultFolderName(now: Date = new Date()): string {
   return `Restaurado ${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())} ${p(now.getHours())}h${p(now.getMinutes())}`;
 }
 
-export function Restore() {
+export function Restore({
+  initial = null,
+}: {
+  /** Abrir já explorando este backup (vindo de um alerta de segurança). */
+  initial?: { repoId: string; snapshot: string } | null;
+} = {}) {
   const { value: ov, error } = useLoad(loadOverview);
-  const [repoId, setRepoId] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>("timeline");
-  const [exploreAt, setExploreAt] = useState<string | null>(null);
+  const [repoId, setRepoId] = useState<string | null>(initial?.repoId ?? null);
+  const [tab, setTab] = useState<Tab>(initial ? "explore" : "timeline");
+  const [exploreAt, setExploreAt] = useState<string | null>(
+    initial?.snapshot ?? null,
+  );
   const [restoring, setRestoring] = useState<RestoreTarget | null>(null);
   const pwStore = useRef<Record<string, string>>({});
   const pw = useMemo<PwMemory>(
@@ -179,6 +187,12 @@ export function Restore() {
           </label>
         )}
       </header>
+      {exploreAt === initial?.snapshot && tab === "explore" && (
+        <p className="alert alert-warn" role="status">
+          Explorando o último backup bom antes do alerta de segurança. Restaure
+          numa pasta nova, confira e só depois retome a pasta em “Segurança”.
+        </p>
+      )}
       <p className="muted">
         Restaurar cria sempre uma <strong>pasta nova</strong> e confere cada
         arquivo; os originais e as pastas existentes nunca são sobrescritos.
@@ -266,9 +280,7 @@ function Badge({ change }: { change: ChangeKind }) {
 /** Origens (pastas) que têm backup neste repositório. */
 function origins(snaps: Snapshot[]): string[] {
   return [
-    ...new Set(
-      snaps.map((s) => s.sourcePath).filter((p): p is string => !!p),
-    ),
+    ...new Set(snaps.map((s) => s.sourcePath).filter((p): p is string => !!p)),
   ];
 }
 
@@ -471,8 +483,7 @@ function TimelineList({
       )}
       {value?.truncated && (
         <p className="small muted">
-          Há mais mudanças além das mostradas (as mais antigas ficaram de
-          fora).
+          Há mais mudanças além das mostradas (as mais antigas ficaram de fora).
         </p>
       )}
       {value && value.pending.length > 0 && (
@@ -658,33 +669,35 @@ function ExploreTab({
                   </td>
                   <td>
                     <div className="cell-actions">
-                    {e.kind === "file" && snap?.sourcePath && (
+                      {e.kind === "file" && snap?.sourcePath && (
+                        <button
+                          type="button"
+                          className="btn-ghost small"
+                          onClick={() => {
+                            setVersionsOf(
+                              joinPath(snap.sourcePath ?? "", ...parts),
+                            );
+                          }}
+                        >
+                          Versões
+                        </button>
+                      )}
                       <button
                         type="button"
-                        className="btn-ghost small"
+                        className="btn-secondary small"
+                        aria-label={`Restaurar ${e.name}`}
                         onClick={() => {
-                          setVersionsOf(joinPath(snap.sourcePath ?? "", ...parts));
+                          onRestore({
+                            kind: "snapshot",
+                            snapshot,
+                            path: parts,
+                            label: parts.join("\\"),
+                          });
                         }}
                       >
-                        Versões
+                        Restaurar
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn-secondary small"
-                      aria-label={`Restaurar ${e.name}`}
-                      onClick={() => {
-                        onRestore({
-                          kind: "snapshot",
-                          snapshot,
-                          path: parts,
-                          label: parts.join("\\"),
-                        });
-                      }}
-                    >
-                      Restaurar
-                    </button>
-                  </div>
+                    </div>
                   </td>
                 </tr>
               );
@@ -954,122 +967,59 @@ export function RestoreDialog({
 
   return (
     <>
-    <Modal title="Restaurar" onClose={onClose} closable={!op.running}>
-      <div className="form">
-        <p>
-          Restaurar <strong>{target.label}</strong>.
-        </p>
-        {result ? (
-          <>
-            <p className="alert alert-ok" role="status">
-              Pronto: {result.files} arquivo(s) e {result.directories} pasta(s)
-              restaurados e conferidos ({formatBytes(result.bytesVerified)}).
-            </p>
-            <p>
-              Estão em <span className="mono path">{result.destination}</span>
-            </p>
-            {warnings > 0 && (
-              <div className="alert alert-warn small" role="status">
-                <p>Atenção:</p>
-                <ul>
-                  {result.notInBackup.length > 0 && (
-                    <li>
-                      {result.notInBackup.length} item(ns) não estavam neste
-                      backup (não copiados na época).
-                    </li>
-                  )}
-                  {result.previousVersion.length > 0 && (
-                    <li>
-                      {result.previousVersion.length} item(ns) vieram de uma
-                      versão anterior.
-                    </li>
-                  )}
-                  {result.metadataWarnings.length > 0 && (
-                    <li>
-                      {result.metadataWarnings.length} item(ns) sem as datas ou
-                      atributos originais (o conteúdo está certo).
-                    </li>
-                  )}
-                </ul>
-              </div>
-            )}
-            <div className="actions">
-              <button type="button" className="btn" onClick={onClose}>
-                Fechar
-              </button>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="field">
-              <span>Onde criar a pasta nova</span>
-              <div className="row">
-                <span className="mono path grow">
-                  {parent ?? "nenhum lugar escolhido"}
-                </span>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={op.running}
-                  onClick={() =>
-                    void api
-                      .pickFolder("Onde criar a pasta restaurada")
-                      .then((p) => {
-                        if (p) setParent(p);
-                      })
-                      .catch((e: unknown) => {
-                        op.setError(describeError(e));
-                      })
-                  }
-                >
-                  <IconFolder /> Escolher…
+      <Modal title="Restaurar" onClose={onClose} closable={!op.running}>
+        <div className="form">
+          <p>
+            Restaurar <strong>{target.label}</strong>.
+          </p>
+          {result ? (
+            <>
+              <p className="alert alert-ok" role="status">
+                Pronto: {result.files} arquivo(s) e {result.directories}{" "}
+                pasta(s) restaurados e conferidos (
+                {formatBytes(result.bytesVerified)}).
+              </p>
+              <p>
+                Estão em <span className="mono path">{result.destination}</span>
+              </p>
+              {warnings > 0 && (
+                <div className="alert alert-warn small" role="status">
+                  <p>Atenção:</p>
+                  <ul>
+                    {result.notInBackup.length > 0 && (
+                      <li>
+                        {result.notInBackup.length} item(ns) não estavam neste
+                        backup (não copiados na época).
+                      </li>
+                    )}
+                    {result.previousVersion.length > 0 && (
+                      <li>
+                        {result.previousVersion.length} item(ns) vieram de uma
+                        versão anterior.
+                      </li>
+                    )}
+                    {result.metadataWarnings.length > 0 && (
+                      <li>
+                        {result.metadataWarnings.length} item(ns) sem as datas
+                        ou atributos originais (o conteúdo está certo).
+                      </li>
+                    )}
+                  </ul>
+                </div>
+              )}
+              <div className="actions">
+                <button type="button" className="btn" onClick={onClose}>
+                  Fechar
                 </button>
               </div>
-            </div>
-            <label className="field">
-              <span>Nome da pasta nova</span>
-              <input
-                value={name}
-                disabled={op.running}
-                aria-invalid={nameProblem !== null}
-                onChange={(e) => {
-                  setName(e.target.value);
-                }}
-              />
-            </label>
-            {nameProblem && <p className="small field-error">{nameProblem}</p>}
-            {destinations.length > 0 && (
-              <label className="field">
-                <span>Restaurar de</span>
-                <select
-                  value={source}
-                  disabled={op.running}
-                  onChange={(e) => {
-                    setSource(e.target.value);
-                    setDownload(null);
-                  }}
-                >
-                  <option value="">Repositório original ({repo.location})</option>
-                  {destinations.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      Cópia: {KIND_LABEL[d.kind] ?? d.kind} — {d.location}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            {copy && (
-              <p className="small muted">
-                Use a cópia quando o repositório original se perdeu ou está
-                danificado. O conteúdo é conferido do mesmo jeito.
-              </p>
-            )}
-            {needsDownload && (
+            </>
+          ) : (
+            <>
               <div className="field">
-                <span>Pasta local para baixar a cópia do servidor</span>
+                <span>Onde criar a pasta nova</span>
                 <div className="row">
                   <span className="mono path grow">
-                    {download ?? "nenhuma escolhida"}
+                    {parent ?? "nenhum lugar escolhido"}
                   </span>
                   <button
                     type="button"
@@ -1077,9 +1027,9 @@ export function RestoreDialog({
                     disabled={op.running}
                     onClick={() =>
                       void api
-                        .pickFolder("Pasta vazia para baixar a cópia")
+                        .pickFolder("Onde criar a pasta restaurada")
                         .then((p) => {
-                          if (p) setDownload(p);
+                          if (p) setParent(p);
                         })
                         .catch((e: unknown) => {
                           op.setError(describeError(e));
@@ -1090,43 +1040,111 @@ export function RestoreDialog({
                   </button>
                 </div>
               </div>
-            )}
-            {parent && !nameProblem && (
-              <p className="small muted">
-                Vai criar{" "}
-                <span className="mono path">{joinPath(parent, name)}</span>. Se
-                ela já existir, nada é feito.
-              </p>
-            )}
-            {op.running && <ProgressBar progress={op.progress} />}
-            {op.error && (
-              <p className="alert alert-error" role="alert">
-                {op.error}
-              </p>
-            )}
-            <div className="actions">
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={op.running}
-                onClick={onClose}
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!ready}
-                onClick={() => void go()}
-              >
-                <IconRestore /> Restaurar
-              </button>
-            </div>
-          </>
-        )}
-      </div>
-    </Modal>
-    {op.dialog}
+              <label className="field">
+                <span>Nome da pasta nova</span>
+                <input
+                  value={name}
+                  disabled={op.running}
+                  aria-invalid={nameProblem !== null}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                  }}
+                />
+              </label>
+              {nameProblem && (
+                <p className="small field-error">{nameProblem}</p>
+              )}
+              {destinations.length > 0 && (
+                <label className="field">
+                  <span>Restaurar de</span>
+                  <select
+                    value={source}
+                    disabled={op.running}
+                    onChange={(e) => {
+                      setSource(e.target.value);
+                      setDownload(null);
+                    }}
+                  >
+                    <option value="">
+                      Repositório original ({repo.location})
+                    </option>
+                    {destinations.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        Cópia: {KIND_LABEL[d.kind] ?? d.kind} — {d.location}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {copy && (
+                <p className="small muted">
+                  Use a cópia quando o repositório original se perdeu ou está
+                  danificado. O conteúdo é conferido do mesmo jeito.
+                </p>
+              )}
+              {needsDownload && (
+                <div className="field">
+                  <span>Pasta local para baixar a cópia do servidor</span>
+                  <div className="row">
+                    <span className="mono path grow">
+                      {download ?? "nenhuma escolhida"}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={op.running}
+                      onClick={() =>
+                        void api
+                          .pickFolder("Pasta vazia para baixar a cópia")
+                          .then((p) => {
+                            if (p) setDownload(p);
+                          })
+                          .catch((e: unknown) => {
+                            op.setError(describeError(e));
+                          })
+                      }
+                    >
+                      <IconFolder /> Escolher…
+                    </button>
+                  </div>
+                </div>
+              )}
+              {parent && !nameProblem && (
+                <p className="small muted">
+                  Vai criar{" "}
+                  <span className="mono path">{joinPath(parent, name)}</span>.
+                  Se ela já existir, nada é feito.
+                </p>
+              )}
+              {op.running && <ProgressBar progress={op.progress} />}
+              {op.error && (
+                <p className="alert alert-error" role="alert">
+                  {op.error}
+                </p>
+              )}
+              <div className="actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={op.running}
+                  onClick={onClose}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!ready}
+                  onClick={() => void go()}
+                >
+                  <IconRestore /> Restaurar
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </Modal>
+      {op.dialog}
     </>
   );
 }

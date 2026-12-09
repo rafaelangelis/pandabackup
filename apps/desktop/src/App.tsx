@@ -4,11 +4,13 @@ import type { AppInfo } from "./bindings/AppInfo";
 import type { CatalogStatus } from "./cliTypes";
 import { Sidebar, type Page } from "./components/Sidebar";
 import { applyMotion, loadMotion, saveMotion, type Motion } from "./motion";
+import { Activity } from "./pages/Activity";
 import { Appearance } from "./pages/Appearance";
 import { Backups } from "./pages/Backups";
 import { Dashboard } from "./pages/Dashboard";
 import { Destinations } from "./pages/Destinations";
 import { Restore } from "./pages/Restore";
+import { Security, type RestoreFrom } from "./pages/Security";
 import { Settings } from "./pages/Settings";
 import { applyTheme } from "./theme";
 
@@ -19,6 +21,12 @@ export function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<Catalog>("checking");
   const [page, setPage] = useState<Page>("dashboard");
+  // Abrir a tela Restaurar já num backup (o de antes de um alerta).
+  const [restoreFrom, setRestoreFrom] = useState<RestoreFrom | null>(null);
+  const navigate = (p: Page) => {
+    setRestoreFrom(null);
+    setPage(p);
+  };
   const [motion, setMotion] = useState<Motion>(loadMotion);
   const [preparing, setPreparing] = useState(false);
 
@@ -104,11 +112,28 @@ export function App() {
       </section>
     );
   } else if (page === "dashboard") {
-    body = <Dashboard />;
+    body = (
+      <Dashboard
+        onOpenSecurity={() => {
+          navigate("security");
+        }}
+      />
+    );
   } else if (page === "backups") {
     body = <Backups />;
   } else if (page === "restore") {
-    body = <Restore />;
+    body = <Restore initial={restoreFrom} />;
+  } else if (page === "security") {
+    body = (
+      <Security
+        onRestoreFrom={(r) => {
+          setRestoreFrom(r);
+          setPage("restore");
+        }}
+      />
+    );
+  } else if (page === "activity") {
+    body = <Activity />;
   } else if (page === "settings") {
     body = <Settings />;
   } else if (page === "destinations") {
@@ -133,7 +158,7 @@ export function App() {
     <div className="shell">
       <Sidebar
         page={page}
-        onNavigate={setPage}
+        onNavigate={navigate}
         version={info?.appVersion ?? null}
       />
       <main className="content" aria-busy={info === null}>

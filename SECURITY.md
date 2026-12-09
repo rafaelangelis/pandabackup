@@ -236,6 +236,21 @@ expostos a provedores. Não usar nome de arquivo como object key.
 -   Trocar a senha: atual, nova e confirmação só pela entrada da CLI; o
     erro de senha atual não abre outra janela de senha.
 
+**Segurança e atividade na interface (Fase 12c2, ADR-031).**
+
+-   Decidir um alerta, descongelar e mudar a detecção pedem a senha e,
+    pelo serviço, administrador (UAC); "É ataque" exige digitar o nome
+    da pasta; retomar uma pasta atacada avisa para restaurar antes
+    (R113).
+-   Exceções da detecção conferidas na tela e na ponte: extensões sem
+    caracteres especiais; subpastas sempre dentro da pasta monitorada
+    (sem `..`, unidade ou barra no começo); até 50 por pedido.
+-   Exportar a atividade: a janela só escolhe o nome (permissão nova
+    `dialog:allow-save`, conferida por teste com a lista exata de
+    permissões); a CLI cria o arquivo novo como o usuário e nunca
+    sobrescreve; sem caminhos nem endereços por padrão, com caminhos só
+    depois de aviso e confirmação (R114).
+
 ## 8. Ransomware e imutabilidade
 
 Detecção por anomalias é heurística, não antivírus. Permitir pausa,

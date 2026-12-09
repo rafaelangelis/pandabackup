@@ -43,6 +43,7 @@
   --busy-bg: #e5edfd;
   --busy-text: #1d4ab0;
   --danger: #c42b2b;
+  --danger-text: #ffffff;
   --chart-logical: #9fb4d8;
   --chart-unique: #3d7be6;
   --chart-stored: #12805a;
@@ -70,6 +71,8 @@
   --busy-bg: #14254a;
   --busy-text: #9cc0ff;
   --danger: #ff6b6b;
+  /* Texto escuro: branco sobre este vermelho não chega ao AA (12c2). */
+  --danger-text: #1a0505;
   --chart-logical: #4a5f86;
   --chart-unique: #4c8dff;
   --chart-stored: #3ccf91;
@@ -491,7 +494,7 @@ h1 {
 
 .btn-danger {
   background: var(--danger);
-  color: #fff;
+  color: var(--danger-text);
 }
 
 .btn-secondary {
@@ -557,7 +560,8 @@ h1 {
 }
 
 input:not([type="radio"], [type="checkbox"]),
-select {
+select,
+textarea {
   font: inherit;
   color: var(--text);
   background: var(--surface-2);
@@ -1088,4 +1092,106 @@ input[type="checkbox"] {
 
 .actions.spaced {
   margin-top: 12px;
+}
+
+/* Fase 12c2: Segurança e Atividade. */
+.alert-card {
+  border-left: 4px solid var(--err-text);
+}
+
+.evidence {
+  margin: 8px 0;
+}
+
+.evidence summary {
+  cursor: pointer;
+  color: var(--accent);
+  width: fit-content;
+}
+
+.evidence h3 {
+  margin: 10px 0 4px;
+}
+
+.tile-link {
+  margin-top: 6px;
+  font-size: 0.85rem;
+}
+
+.chips {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 8px;
+  padding: 0;
+}
+
+.chips li {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 0.85rem;
+}
+
+.chips .removed {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+
+.chips .btn-ghost {
+  padding: 2px 8px;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  margin-bottom: 6px;
+}
+
+.files.events th:nth-child(n),
+.files.events td:nth-child(n) {
+  width: auto;
+}
+
+.files.events th:first-child,
+.files.events td:first-child {
+  width: 170px;
+}
+
+.files.events th:nth-child(3),
+.files.events td:nth-child(3) {
+  width: 100px;
+}
+
+.files.events .detail {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+/* Revisão de animações (12c2): na intensidade "Discreta", nada pisca sem
+   parar; o alerta continua visível pela cor e pelo texto. */
+:root[data-motion="reduced"] .tile-error {
+  animation: none;
+}
+
+:root[data-motion="reduced"] .progress-track.indeterminate .progress-fill {
+  animation-duration: 2.6s;
+}
+
+.evidence ul {
+  max-height: 220px;
+  overflow: auto;
+  padding: 6px 12px 6px 28px;
 }

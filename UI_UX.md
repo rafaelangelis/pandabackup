@@ -134,3 +134,31 @@ preparada para internacionalização.
 -   Ação que exige administrador: a tela explica ("reduz a proteção ou o
     histórico") e pergunta antes; o Windows confirma; recusar não faz
     nada e diz isso.
+
+## 12. Segurança e Atividade (Fase 12c2, ADR-031)
+
+-   Menu: Painel, Meus backups, Restaurar, Destinos, **Segurança**,
+    **Atividade**, Configurações, Aparência.
+-   **Segurança**: sem nada aberto, "Tudo certo" e o que a detecção faz.
+    Com alerta: cartão vermelho com o título ("Atividade suspeita em
+    <pasta>" ou "Repositório alterado"), quando, os motivos, "N de M
+    arquivos lidos pareciam suspeitos", o que já foi feito (pasta
+    pausada, nada apagado, exclusões congeladas), "Ver os exemplos"
+    (por sinal, rolagem própria) e o último backup bom. Ações:
+    "Restaurar a versão de antes…" (abre Restaurar nesse backup, com um
+    aviso em cima), "Foi eu…" e "É ataque…" (digitar o nome da pasta).
+    Depois: pastas pausadas ("Retomar…"), exclusões dos repositórios
+    (congelar/descongelar), detecção por pasta (sensibilidade com
+    explicação de cada nível; exceções como etiquetas que dá para tirar
+    e desfazer; campos para acrescentar, conferidos enquanto digita) e
+    alertas já decididos.
+-   **Atividade**: exportar (opção de caminhos desmarcada, aviso e
+    confirmação quando marcada; mensagem clara se o arquivo já existe) e
+    a tabela de eventos (quando, o quê, resultado, detalhes) com filtro
+    por tipo e "só falhas", contando "N de M eventos".
+-   Painel: aviso do resumo com o título e "Ver e decidir"; cartão de
+    alertas com "Abrir a tela Segurança".
+-   Acessibilidade e animações (revisão): todas as telas passam no
+    axe-core; foco preso nas janelas e devolvido ao botão de origem;
+    contraste AA nos dois temas (botão vermelho do tema escuro com texto
+    escuro); "Discreta" sem brilho piscando sem parar.

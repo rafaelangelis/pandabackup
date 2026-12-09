@@ -106,17 +106,99 @@ export interface CopyCheck {
   snapshotsOnCopy: number;
 }
 
+/** Um aviso do resumo (o mesmo da bandeja). */
+export interface SummaryNotice {
+  /** Ex.: `alerta:<id>` para um alerta de segurança. */
+  id: string;
+  nivel: string;
+  titulo: string;
+  texto: string;
+}
+
 export interface Summary {
   /** "ok" ou um nível de aviso. */
   nivel: string;
   linhas: string[];
-  avisos: string[];
+  avisos: SummaryNotice[];
+}
+
+// Fase 12c2: segurança (formato de `seguranca status --json`).
+
+export type AlertKind = "activity" | "repository";
+export type AlertStatus = "open" | "falsePositive" | "confirmed";
+export type Signal =
+  | "typeMismatch"
+  | "textRandom"
+  | "newExtension"
+  | "ransomNote"
+  | "repositoryDamage"
+  | "repositoryFile";
+
+export interface Evidence {
+  signal: Signal;
+  /** Arquivo (relativo à pasta) ou identificador do snapshot. */
+  item: string;
+  detail: string | null;
+}
+
+export interface SecurityAlert {
+  id: string;
+  repositoryId: string;
+  kind: AlertKind;
+  folderId: string | null;
+  folderPath: string | null;
+  snapshotId: string | null;
+  openedAt: string;
+  /** Contagens e limites, em JSON (formato do motor). */
+  summary: string;
+  status: AlertStatus;
+  resolvedAt: string | null;
+  evidence: Evidence[];
+  /** Último backup concluído da pasta antes do alerta (para restaurar). */
+  lastBefore: string | null;
+  lastBeforeAt: string | null;
+}
+
+export interface FolderPause {
+  folderId: string;
+  reason: "manual" | "alert";
+  alertId: string | null;
+  since: string;
+  folder: string | null;
+}
+
+export interface FrozenRepo {
+  repositoryId: string;
+  location: string;
+  manualSince: string | null;
+  openAlerts: string[];
 }
 
 export interface SecurityStatus {
-  alerts: unknown[];
-  pauses: unknown[];
-  frozen: unknown[];
+  alerts: SecurityAlert[];
+  pauses: FolderPause[];
+  frozen: FrozenRepo[];
+}
+
+export type Sensitivity = "low" | "medium" | "high";
+
+export interface FolderSecurity {
+  sensitivity: Sensitivity;
+  excludedExtensions: string[];
+  excludedSubfolders: string[];
+}
+
+export interface AlertDecision {
+  alertId: string;
+  result: "confirmed" | "false_positive";
+  resumedFolders: string[];
+  stillFrozen: boolean;
+}
+
+export interface AuditExported {
+  file: string;
+  events: number;
+  pathsRedacted: boolean;
 }
 
 export interface ServiceStatus {

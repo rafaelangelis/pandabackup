@@ -215,6 +215,104 @@ pub enum CliRequest {
     VssSet {
         on: bool,
     },
+    // --- Fase 12c2: segurança e atividade ---
+    /// Alertas (abertos e já resolvidos), pausas e congelamentos.
+    SecurityStatusAll,
+    /// Decide um alerta: `attack` = ataque confirmado; senão, "fui eu".
+    SecurityResolve {
+        alert: String,
+        attack: bool,
+        password: Option<String>,
+    },
+    SecurityFreeze {
+        repo: String,
+    },
+    SecurityUnfreeze {
+        repo: String,
+        password: Option<String>,
+    },
+    /// Sensibilidade e exceções da detecção de uma pasta (só lê).
+    SecurityConfigShow {
+        folder: String,
+    },
+    SecurityConfigSet {
+        folder: String,
+        sensitivity: Option<SensitivityArg>,
+        add_extensions: Vec<String>,
+        add_subfolders: Vec<String>,
+        remove_extensions: Vec<String>,
+        remove_subfolders: Vec<String>,
+    },
+    /// Últimos eventos da auditoria (o mais novo primeiro).
+    AuditList {
+        limit: u32,
+    },
+    /// Exporta para um arquivo novo; sem `with_paths`, caminhos e endereços
+    /// saem trocados por marcadores.
+    AuditExport {
+        file: String,
+        with_paths: bool,
+    },
+}
+
+/// Sensibilidade da detecção.
+#[derive(Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SensitivityArg {
+    Low,
+    Medium,
+    High,
+}
+
+impl SensitivityArg {
+    const fn cli(self) -> &'static str {
+        match self {
+            Self::Low => "baixa",
+            Self::Medium => "media",
+            Self::High => "alta",
+        }
+    }
+}
+
+/// Exceções da detecção por pedido, no máximo.
+const MAX_EXCEPTIONS: usize = 50;
+
+/// Extensão sem o ponto: letras, números, `-`, `_` e `.` no meio (`tar.gz`).
+fn extension(v: &str) -> Result<String, BridgeError> {
+    let e = v.trim().trim_start_matches('.').to_lowercase();
+    let ok = !e.is_empty()
+        && e.chars().count() <= 32
+        && !e.starts_with('-')
+        && !e.ends_with('.')
+        && e.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !ok {
+        return Err(bad(format!("extensão inválida: {v}")));
+    }
+    Ok(e)
+}
+
+/// Subpasta relativa à pasta monitorada (nunca absoluta, nunca `..`).
+fn subfolder(v: &str) -> Result<String, BridgeError> {
+    let t = v.trim().replace('/', "\\");
+    // Só a barra do fim sai: `\\servidor` ou `\\pasta` seriam caminhos fora.
+    let t = t.trim_end_matches('\\');
+    let ok = !t.is_empty()
+        && !t.starts_with('\\')
+        && t.chars().count() <= 260
+        && !t.starts_with('-')
+        && !t.contains(':')
+        && !t.chars().any(char::is_control)
+        && t.split('\\').all(|p| {
+            !p.is_empty() && p != "." && p != ".." && !p.contains(['<', '>', '"', '|', '?', '*'])
+        });
+    if !ok {
+        return Err(bad(format!(
+            "subpasta inválida: {v} (use o caminho dentro da pasta monitorada, ex.: Cache\\Temp)"
+        )));
+    }
+    Ok(t.to_owned())
 }
 
 /// Tarefas automáticas (os mesmos nomes do JSON de `agenda mostrar`).
@@ -309,6 +407,14 @@ impl CliRequest {
             R::AgentReturn => "agentReturn",
             R::VssState => "vssState",
             R::VssSet { .. } => "vssSet",
+            R::SecurityStatusAll => "securityStatusAll",
+            R::SecurityResolve { .. } => "securityResolve",
+            R::SecurityFreeze { .. } => "securityFreeze",
+            R::SecurityUnfreeze { .. } => "securityUnfreeze",
+            R::SecurityConfigShow { .. } => "securityConfigShow",
+            R::SecurityConfigSet { .. } => "securityConfigSet",
+            R::AuditList { .. } => "auditList",
+            R::AuditExport { .. } => "auditExport",
         }
     }
 
@@ -337,6 +443,9 @@ impl CliRequest {
                 | R::MonitorResume { .. }
                 | R::MonitorRemove { .. }
                 | R::DestRemove { .. }
+                | R::SecurityResolve { .. }
+                | R::SecurityUnfreeze { .. }
+                | R::SecurityConfigSet { .. }
         )
     }
 }
@@ -924,6 +1033,91 @@ impl CliRequest {
                 &["agente", "vss", if on { "ligar" } else { "desligar" }],
                 false,
             ),
+            R::SecurityStatusAll => plan(&["seguranca", "status", "--todos"], false),
+            R::SecurityResolve {
+                alert,
+                attack,
+                password,
+            } => {
+                let password = password.map(Zeroizing::new);
+                let a = ident(&alert)?;
+                let how = if attack { "--ataque" } else { "--fui-eu" };
+                let p = plan(&["--senha-stdin", "seguranca", "resolver", &a, how], false);
+                with_secrets(p, &opt(password.as_ref()))?
+            }
+            R::SecurityFreeze { repo } => {
+                let repo = abs_path(&repo, "repositório")?;
+                plan(&["seguranca", "congelar", &repo], false)
+            }
+            R::SecurityUnfreeze { repo, password } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let p = plan(&["--senha-stdin", "seguranca", "descongelar", &repo], false);
+                with_secrets(p, &opt(password.as_ref()))?
+            }
+            R::SecurityConfigShow { folder } => {
+                let f = ident(&folder)?;
+                plan(&["seguranca", "config", &f], false)
+            }
+            R::SecurityConfigSet {
+                folder,
+                sensitivity,
+                add_extensions,
+                add_subfolders,
+                remove_extensions,
+                remove_subfolders,
+            } => {
+                let f = ident(&folder)?;
+                let mut a = vec!["seguranca".to_owned(), "config".to_owned(), f];
+                if let Some(s) = sensitivity {
+                    a.push(format!("--sensibilidade={}", s.cli()));
+                }
+                let mut n = 0;
+                for (list, flag, check) in [
+                    (
+                        &add_extensions,
+                        "--excluir-extensao",
+                        extension as fn(&str) -> _,
+                    ),
+                    (&remove_extensions, "--remover-extensao", extension),
+                    (&add_subfolders, "--excluir-subpasta", subfolder),
+                    (&remove_subfolders, "--remover-subpasta", subfolder),
+                ] {
+                    for v in list {
+                        n += 1;
+                        a.push(format!("{flag}={}", check(v)?));
+                    }
+                }
+                if n > MAX_EXCEPTIONS {
+                    return Err(bad(format!("no máximo {MAX_EXCEPTIONS} exceções por vez")));
+                }
+                if n == 0 && sensitivity.is_none() {
+                    return Err(bad("nada para mudar"));
+                }
+                Plan {
+                    args: a,
+                    stdin: Zeroizing::new(String::new()),
+                    progress: false,
+                    json_lines: false,
+                }
+            }
+            R::AuditList { limit } => {
+                if !(1..=5000).contains(&limit) {
+                    return Err(bad("limite da auditoria: de 1 a 5000 eventos"));
+                }
+                plan(
+                    &["auditoria", "listar", &format!("--limite={limit}")],
+                    false,
+                )
+            }
+            R::AuditExport { file, with_paths } => {
+                let file = abs_path(&file, "arquivo da exportação")?;
+                let mut a = vec!["auditoria", "exportar", &file];
+                if with_paths {
+                    a.push("--com-caminhos");
+                }
+                plan(&a, false)
+            }
         })
     }
 }

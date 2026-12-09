@@ -1,12 +1,14 @@
 import type { ReactNode } from "react";
 import pandaLogo from "../assets/panda.png";
 import {
+  IconActivity,
   IconAppearance,
   IconBackups,
   IconDashboard,
   IconDestinations,
   IconRestore,
   IconSettings,
+  IconShield,
 } from "./Icons";
 
 export type Page =
@@ -14,15 +16,19 @@ export type Page =
   | "backups"
   | "restore"
   | "destinations"
+  | "security"
+  | "activity"
   | "settings"
   | "appearance";
 
-/** Só as telas que existem de verdade nesta versão (Fases 12a a 12c1). */
+/** Só as telas que existem de verdade nesta versão (Fases 12a a 12c2). */
 export const PAGES: { id: Page; label: string; icon: ReactNode }[] = [
   { id: "dashboard", label: "Painel", icon: <IconDashboard /> },
   { id: "backups", label: "Meus backups", icon: <IconBackups /> },
   { id: "restore", label: "Restaurar", icon: <IconRestore /> },
   { id: "destinations", label: "Destinos", icon: <IconDestinations /> },
+  { id: "security", label: "Segurança", icon: <IconShield /> },
+  { id: "activity", label: "Atividade", icon: <IconActivity /> },
   { id: "settings", label: "Configurações", icon: <IconSettings /> },
   { id: "appearance", label: "Aparência", icon: <IconAppearance /> },
 ];

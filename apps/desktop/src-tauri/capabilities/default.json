@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Janela principal: núcleo do Tauri, os comandos próprios do app (ADR-009) e só a janela nativa de escolher pasta/arquivo (Fase 12a, ADR-028). Sem fs, shell, opener ou http.",
+  "description": "Janela principal: núcleo do Tauri, os comandos próprios do app (ADR-009) a janela nativa de escolher pasta/arquivo (Fase 12a, ADR-028) e a de salvar, só para escolher o nome do arquivo da auditoria exportada, que a CLI cria (Fase 12c2, ADR-031). Sem fs, shell, opener ou http.",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open"]
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save"]
 }

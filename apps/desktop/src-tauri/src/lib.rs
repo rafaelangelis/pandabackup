@@ -49,3 +49,21 @@ pub fn run() {
 
 /// Tipo usado pelos comandos para acessar o estado.
 pub(crate) type SharedState = Arc<AppState>;
+
+#[cfg(test)]
+mod capability_tests {
+    /// A janela só tem o núcleo do Tauri e as duas janelas nativas de
+    /// escolher (abrir e salvar): nenhum acesso direto a disco, rede ou
+    /// programas. Mudar esta lista é decisão de segurança (ADR).
+    #[test]
+    fn the_window_has_only_the_listed_permissions() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("capabilities/default.json");
+        assert_eq!(
+            v["permissions"],
+            serde_json::json!(["core:default", "dialog:allow-open", "dialog:allow-save"])
+        );
+        assert_eq!(v["windows"], serde_json::json!(["main"]));
+    }
+}

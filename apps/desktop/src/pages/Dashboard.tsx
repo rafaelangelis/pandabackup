@@ -16,7 +16,12 @@ import { useOperation } from "../useOperation";
 /** Intervalo de atualização do painel (R109: medido, ver ADR-028). */
 export const DASHBOARD_REFRESH_MS = 30_000;
 
-export function Dashboard() {
+export function Dashboard({
+  onOpenSecurity,
+}: {
+  /** O cartão de alertas leva para a tela Segurança. */
+  onOpenSecurity?: () => void;
+} = {}) {
   const {
     value: d,
     error,
@@ -49,8 +54,11 @@ export function Dashboard() {
     const n = committed(d.snapshots[dest.repositoryId]).length;
     return dest.snapshotsOnCopy === null || dest.snapshotsOnCopy < n;
   });
+  // Alertas abertos e congelamentos feitos à mão (o congelamento causado
+  // por um alerta é o mesmo problema: não conta duas vezes).
   const alerts =
-    (d.security?.alerts.length ?? 0) + (d.security?.frozen.length ?? 0);
+    (d.security?.alerts.length ?? 0) +
+    (d.security?.frozen.filter((f) => f.manualSince !== null).length ?? 0);
   const svc = d.service?.service;
 
   const measure = async (repoId: string, location: string) => {
@@ -81,8 +89,38 @@ export function Dashboard() {
       )}
 
       {d.summary && d.summary.nivel !== "ok" && (
-        <div className="alert alert-warn" role="status">
-          <IconAlert /> {d.summary.avisos.join(" ") || "Há avisos no resumo."}
+        <div
+          className={`alert alert-${d.summary.nivel === "alerta" ? "error" : "warn"}`}
+          role="status"
+        >
+          {d.summary.avisos.length === 0 ? (
+            <p>
+              <IconAlert /> Há avisos no resumo.
+            </p>
+          ) : (
+            d.summary.avisos.map((a) => (
+              <p key={a.id}>
+                <IconAlert /> <strong>{a.titulo}</strong>
+                {a.id.startsWith("alerta:") ? (
+                  <>
+                    {" "}
+                    — nada foi apagado e as exclusões estão congeladas.{" "}
+                    {onOpenSecurity && (
+                      <button
+                        type="button"
+                        className="link"
+                        onClick={onOpenSecurity}
+                      >
+                        Ver e decidir
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>: {a.texto}</>
+                )}
+              </p>
+            ))
+          )}
         </div>
       )}
 
@@ -144,6 +182,8 @@ export function Dashboard() {
           hint="Suspeitas de ransomware e versões congeladas pelo sistema de proteção."
           tone={alerts > 0 ? "error" : "ok"}
           icon={<IconShield />}
+          onOpen={onOpenSecurity}
+          openLabel="Abrir a tela Segurança"
         />
       </section>
 
@@ -246,6 +286,8 @@ function Tile({
   hint,
   tone = "muted",
   icon,
+  onOpen,
+  openLabel,
 }: {
   label: string;
   value: string;
@@ -253,6 +295,8 @@ function Tile({
   hint: string;
   tone?: "ok" | "warn" | "error" | "muted";
   icon?: React.ReactNode;
+  onOpen?: (() => void) | undefined;
+  openLabel?: string;
 }) {
   return (
     <div className={`tile tile-${tone}`} title={hint}>
@@ -263,6 +307,11 @@ function Tile({
       <p className="tile-value">{value}</p>
       {sub && <p className="tile-sub">{sub}</p>}
       <p className="sr-only">{hint}</p>
+      {onOpen && (
+        <button type="button" className="link tile-link" onClick={onOpen}>
+          {openLabel ?? "Abrir"}
+        </button>
+      )}
     </div>
   );
 }

@@ -140,6 +140,21 @@ pub(crate) fn policy(ctx: &ChildContext, cmd: &Command) -> Result<Policy, Err> {
         Command::Seguranca(s) => match s {
             SegurancaCmd::Status { .. } => USER,
             SegurancaCmd::Congelar { .. } => USER_MON,
+            // Sem opções, `config` só mostra (a tela de segurança lê).
+            SegurancaCmd::Config {
+                sensibilidade: None,
+                excluir_extensao,
+                excluir_subpasta,
+                remover_extensao,
+                remover_subpasta,
+                ..
+            } if excluir_extensao.is_empty()
+                && excluir_subpasta.is_empty()
+                && remover_extensao.is_empty()
+                && remover_subpasta.is_empty() =>
+            {
+                USER
+            }
             SegurancaCmd::Resolver { .. }
             | SegurancaCmd::Descongelar { .. }
             | SegurancaCmd::Config { .. } => ADMIN_MON,
@@ -300,6 +315,9 @@ mod tests {
             &["repo", "senha", "esquecer", "R"],
             &["seguranca", "resolver", "A", "--fui-eu"],
             &["seguranca", "descongelar", "R"],
+            &["seguranca", "config", "P", "--sensibilidade", "baixa"],
+            &["seguranca", "config", "P", "--excluir-extensao", "hc"],
+            &["seguranca", "config", "P", "--remover-subpasta", "Cache"],
             &["monitor", "remove", "X"],
             &["monitor", "pausar", "X"],
             &["monitor", "retomar", "X"],
@@ -330,6 +348,8 @@ mod tests {
             &["seguranca", "status"],
             &["seguranca", "congelar", "R"],
             &["auditoria", "listar"],
+            &["auditoria", "exportar", "F"],
+            &["seguranca", "config", "P"],
             &["agenda", "mostrar"],
             &["agenda", "definir", "R", "envio", "--a-cada", "1h"],
             &["agenda", "executar-agora", "R", "envio"],

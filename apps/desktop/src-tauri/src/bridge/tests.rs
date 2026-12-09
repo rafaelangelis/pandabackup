@@ -599,3 +599,386 @@ fn a_cli_refusing_the_arguments_is_an_error_not_problems_found() {
     assert_eq!(e.code, "cli.usage", "{e:?}");
     assert!(e.message.contains("periodo-seguranca"), "{e:?}");
 }
+
+// --- Fase 12c2: segurança e atividade ---
+
+#[test]
+fn security_and_audit_requests_become_fixed_arguments() {
+    let p = req(serde_json::json!({"op": "securityStatusAll"})).unwrap();
+    assert_eq!(p.args, ["seguranca", "status", "--todos"]);
+    let p = req(serde_json::json!({"op": "securityResolve", "alert": "ab-12", "attack": true, "password": "pw"})).unwrap();
+    assert_eq!(
+        p.args,
+        [
+            "--senha-stdin",
+            "seguranca",
+            "resolver",
+            "ab-12",
+            "--ataque"
+        ]
+    );
+    assert_eq!(p.stdin.as_str(), "pw\n");
+    let p = req(serde_json::json!({"op": "securityResolve", "alert": "ab-12", "attack": false}))
+        .unwrap();
+    assert_eq!(p.args[4], "--fui-eu");
+    assert!(p.stdin.is_empty());
+    let p = req(serde_json::json!({"op": "securityFreeze", "repo": "C:\\R"})).unwrap();
+    assert_eq!(p.args, ["seguranca", "congelar", "C:\\R"]);
+    let p = req(serde_json::json!({"op": "securityUnfreeze", "repo": "C:\\R"})).unwrap();
+    assert_eq!(
+        p.args,
+        ["--senha-stdin", "seguranca", "descongelar", "C:\\R"]
+    );
+    let p = req(serde_json::json!({"op": "securityConfigShow", "folder": "f00d"})).unwrap();
+    assert_eq!(p.args, ["seguranca", "config", "f00d"]);
+    let p = req(serde_json::json!({
+        "op": "securityConfigSet", "folder": "f00d", "sensitivity": "high",
+        "addExtensions": [".HC"], "addSubfolders": ["Cache/Temp\\"],
+        "removeExtensions": ["tar.gz"], "removeSubfolders": []
+    }))
+    .unwrap();
+    assert_eq!(
+        p.args,
+        [
+            "seguranca",
+            "config",
+            "f00d",
+            "--sensibilidade=alta",
+            "--excluir-extensao=hc",
+            "--remover-extensao=tar.gz",
+            "--excluir-subpasta=Cache\\Temp"
+        ]
+    );
+    let p = req(serde_json::json!({"op": "auditList", "limit": 500})).unwrap();
+    assert_eq!(p.args, ["auditoria", "listar", "--limite=500"]);
+    let p =
+        req(serde_json::json!({"op": "auditExport", "file": "C:\\x\\a.jsonl", "withPaths": false}))
+            .unwrap();
+    assert_eq!(p.args, ["auditoria", "exportar", "C:\\x\\a.jsonl"]);
+    let p =
+        req(serde_json::json!({"op": "auditExport", "file": "C:\\x\\a.jsonl", "withPaths": true}))
+            .unwrap();
+    assert_eq!(p.args[3], "--com-caminhos");
+}
+
+#[test]
+fn bad_security_values_are_refused() {
+    let set = |ext: &str, sub: &str| {
+        serde_json::json!({
+            "op": "securityConfigSet", "folder": "f00d", "sensitivity": null,
+            "addExtensions": [ext], "addSubfolders": [sub],
+            "removeExtensions": [], "removeSubfolders": []
+        })
+    };
+    for v in [
+        serde_json::json!({"op": "securityResolve", "alert": "--todos", "attack": false}),
+        serde_json::json!({"op": "securityResolve", "alert": "zz", "attack": false}),
+        serde_json::json!({"op": "securityFreeze", "repo": "R"}),
+        serde_json::json!({"op": "securityConfigShow", "folder": "C:\\Docs"}),
+        set("-x", "ok"),
+        set("a b", "ok"),
+        set("exe;rm", "ok"),
+        set("hc", "..\\fora"),
+        set("hc", "C:\\Windows"),
+        set("hc", "\\\\servidor\\x"),
+        set("hc", "-r"),
+        set("hc", "\\raiz"),
+        set("hc", "a\\..\\b"),
+        set("hc", "a*"),
+        serde_json::json!({
+            "op": "securityConfigSet", "folder": "f00d", "sensitivity": null,
+            "addExtensions": [], "addSubfolders": [],
+            "removeExtensions": [], "removeSubfolders": []
+        }),
+        serde_json::json!({"op": "auditList", "limit": 0}),
+        serde_json::json!({"op": "auditList", "limit": 5001}),
+        serde_json::json!({"op": "auditExport", "file": "relativo.jsonl", "withPaths": false}),
+    ] {
+        assert!(req(v.clone()).is_err(), "{v}");
+    }
+    let many: Vec<String> = (0..51).map(|i| format!("e{i}")).collect();
+    let v = serde_json::json!({
+        "op": "securityConfigSet", "folder": "f00d", "sensitivity": null,
+        "addExtensions": many, "addSubfolders": [],
+        "removeExtensions": [], "removeSubfolders": []
+    });
+    assert!(req(v).is_err());
+    assert!(
+        serde_json::from_value::<CliRequest>(serde_json::json!({
+            "op": "securityConfigSet", "folder": "f00d", "sensitivity": "off",
+            "addExtensions": [], "addSubfolders": [],
+            "removeExtensions": [], "removeSubfolders": []
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn security_decisions_may_elevate_but_reading_and_exporting_never() {
+    for v in [
+        serde_json::json!({"op": "securityResolve", "alert": "ab", "attack": true}),
+        serde_json::json!({"op": "securityUnfreeze", "repo": "C:\\R"}),
+        serde_json::json!({
+            "op": "securityConfigSet", "folder": "f00d", "sensitivity": "low",
+            "addExtensions": [], "addSubfolders": [],
+            "removeExtensions": [], "removeSubfolders": []
+        }),
+    ] {
+        assert!(r(v.clone()).may_elevate(), "{v}");
+    }
+    for v in [
+        serde_json::json!({"op": "securityStatusAll"}),
+        serde_json::json!({"op": "securityFreeze", "repo": "C:\\R"}),
+        serde_json::json!({"op": "securityConfigShow", "folder": "f00d"}),
+        serde_json::json!({"op": "auditList", "limit": 50}),
+        serde_json::json!({"op": "auditExport", "file": "C:\\a.jsonl", "withPaths": true}),
+    ] {
+        assert!(!r(v.clone()).may_elevate(), "{v}");
+    }
+}
+
+/// Bytes pseudoaleatórios (o "conteúdo cifrado" de um ataque simulado).
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn real_cli_security_and_audit_end_to_end() {
+    use std::io::{BufRead, Write};
+    let exe = real_cli();
+    let base = tempfile::tempdir().unwrap();
+    let b = base.path();
+    let pre: Vec<&OsStr> = vec![OsStr::new("--data-dir"), b.as_os_str()];
+    let go = |v: serde_json::Value| run_with(&exe, &pre, req(v).unwrap(), |_| {});
+    let raw = |args: &[&str], input: &str| {
+        let mut c = Command::new(&exe);
+        c.arg("--data-dir").arg(b).args(args);
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut ch = c.spawn().unwrap();
+        ch.stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let o = ch.wait_with_output().unwrap();
+        assert!(o.status.success(), "{args:?}: {o:?}");
+    };
+    let pw = "senha-seguranca-123";
+    let pwl = format!("{pw}\n");
+    let repo = b.join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let src = b.join("Documentos");
+    std::fs::create_dir(&src).unwrap();
+    for i in 0..40 {
+        std::fs::write(
+            src.join(format!("nota {i:02}.txt")),
+            format!("Reunião {i} com o cliente sobre o contrato e o pagamento.\r\n").repeat(60),
+        )
+        .unwrap();
+    }
+    let src_s = src.to_str().unwrap();
+    raw(
+        &["--senha-stdin", "repo", "init", "--kdf-minimo", repo_s],
+        &format!("{pw}\n{pw}\n"),
+    );
+    raw(
+        &[
+            "--senha-stdin",
+            "monitor",
+            "add",
+            repo_s,
+            "--dir",
+            src_s,
+            "--estabilidade",
+            "300ms",
+        ],
+        &pwl,
+    );
+
+    // Nada ainda: status sem alertas, sem pausa, sem congelamento.
+    let s = go(serde_json::json!({"op": "securityStatusAll"})).unwrap();
+    assert!(!s.problems);
+    assert!(s.data["alerts"].as_array().unwrap().is_empty());
+
+    // Sensibilidade e exceções pela pasta (identificador do monitor).
+    let folders = go(serde_json::json!({"op": "monitorStatus"})).unwrap();
+    let fid = folders.data[0]["folder"]["id"].as_str().unwrap().to_owned();
+    let c = go(serde_json::json!({"op": "securityConfigShow", "folder": fid})).unwrap();
+    assert_eq!(c.data["sensitivity"], "medium", "{:?}", c.data);
+    let c = go(serde_json::json!({
+        "op": "securityConfigSet", "folder": fid, "sensitivity": "high",
+        "addExtensions": [".HC"], "addSubfolders": ["Cofre/"],
+        "removeExtensions": [], "removeSubfolders": []
+    }))
+    .unwrap();
+    assert_eq!(c.data["sensitivity"], "high");
+    assert_eq!(c.data["excludedExtensions"], serde_json::json!(["hc"]));
+    assert_eq!(c.data["excludedSubfolders"], serde_json::json!(["Cofre"]));
+    let c = go(serde_json::json!({
+        "op": "securityConfigSet", "folder": fid, "sensitivity": "medium",
+        "addExtensions": [], "addSubfolders": [],
+        "removeExtensions": ["hc"], "removeSubfolders": ["Cofre"]
+    }))
+    .unwrap();
+    assert_eq!(c.data["excludedExtensions"], serde_json::json!([]));
+    assert_eq!(c.data["excludedSubfolders"], serde_json::json!([]));
+
+    // Congelar à mão: a retenção é recusada; descongelar pede a senha.
+    go(serde_json::json!({"op": "securityFreeze", "repo": repo_s})).unwrap();
+    let s = go(serde_json::json!({"op": "securityStatusAll"})).unwrap();
+    assert_eq!(s.data["frozen"].as_array().unwrap().len(), 1);
+    go(serde_json::json!({"op": "retentionSet", "repo": repo_s, "rules": {"keepLast": 1}}))
+        .unwrap();
+    let e = go(serde_json::json!({"op": "retentionApply", "repo": repo_s, "password": pw}))
+        .unwrap_err();
+    assert!(e.code.starts_with("security."), "{e:?}");
+    let e = go(serde_json::json!({"op": "securityUnfreeze", "repo": repo_s})).unwrap_err();
+    assert!(
+        e.code.starts_with("cli.") || e.code.starts_with("repo."),
+        "{e:?}"
+    );
+    go(serde_json::json!({"op": "securityUnfreeze", "repo": repo_s, "password": pw})).unwrap();
+    let s = go(serde_json::json!({"op": "securityStatusAll"})).unwrap();
+    assert!(s.data["frozen"].as_array().unwrap().is_empty());
+
+    // Ataque simulado com o monitor de verdade: 40 textos viram ruído.
+    let mut child = Command::new(&exe)
+        .arg("--data-dir")
+        .arg(b)
+        // Sem cópia de sombra: com administrador (CI) o modo automático
+        // muda o que o monitor lê (como em panda-cli/tests/cli.rs).
+        .args(["--vss", "nunca", "--senha-stdin", "monitor", "run"])
+        .env_remove("PANDA_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut err_log = Some(std::thread::spawn(move || {
+        let mut e = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::BufReader::new(stderr), &mut e);
+        e
+    }));
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(pwl.as_bytes())
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut seen = String::new();
+    let mut wait_for = |want: &str| -> Result<(), String> {
+        for l in lines.by_ref() {
+            let l = l.unwrap();
+            seen.push_str(&l);
+            seen.push('\n');
+            if l.contains(want) {
+                return Ok(());
+            }
+        }
+        Err(format!("o monitor terminou sem \"{want}\":\n{seen}"))
+    };
+    let mut step = |want: &str, child: &mut std::process::Child| {
+        if let Err(msg) = wait_for(want) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = err_log.take().map(|h| h.join().unwrap_or_default());
+            panic!("{msg}\nsaída de erro:\n{}", err.unwrap_or_default());
+        }
+    };
+    step("Backup gravado", &mut child);
+    for i in 0..40 {
+        std::fs::write(src.join(format!("nota {i:02}.txt")), noise(i + 1, 3000)).unwrap();
+    }
+    step("está PAUSADA por um alerta", &mut child);
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    // Alerta aberto: "problemas" (código 2) com os dados; pasta pausada,
+    // repositório congelado e o backup bom de antes do alerta.
+    let s = go(serde_json::json!({"op": "securityStatusAll"})).unwrap();
+    assert!(s.problems, "alerta aberto = problemas");
+    let a = &s.data["alerts"][0];
+    assert_eq!(a["status"], "open");
+    assert_eq!(a["kind"], "activity");
+    assert!(a["lastBefore"].is_string(), "{a}");
+    assert!(!a["evidence"].as_array().unwrap().is_empty());
+    // Os campos que a tela lê do resumo (securityHelpers.ts): se o motor
+    // mudar o formato, este teste avisa.
+    let summary: serde_json::Value = serde_json::from_str(a["summary"].as_str().unwrap()).unwrap();
+    assert!(summary["suspiciousFiles"].is_u64(), "{summary}");
+    assert!(summary["filesRead"].is_u64(), "{summary}");
+    assert!(summary["reasons"][0].is_string(), "{summary}");
+    assert!(a["evidence"][0]["signal"].is_string());
+    assert_eq!(s.data["pauses"].as_array().unwrap().len(), 1);
+    assert_eq!(s.data["frozen"].as_array().unwrap().len(), 1);
+    let alert = a["id"].as_str().unwrap().to_owned();
+
+    // "Fui eu" sem a senha: erro de senha, nada muda; com a senha resolve.
+    let e = go(serde_json::json!({"op": "securityResolve", "alert": alert, "attack": false}))
+        .unwrap_err();
+    assert!(
+        e.code.starts_with("cli.") || e.code.starts_with("repo."),
+        "{e:?}"
+    );
+    let still = go(serde_json::json!({"op": "securityStatus"})).unwrap();
+    assert_eq!(still.data["alerts"].as_array().unwrap().len(), 1);
+    let d = go(serde_json::json!({"op": "securityResolve", "alert": alert, "attack": false, "password": pw})).unwrap();
+    assert_eq!(d.data["result"], "false_positive");
+    assert_eq!(d.data["stillFrozen"], false);
+    let s = go(serde_json::json!({"op": "securityStatusAll"})).unwrap();
+    assert!(!s.problems);
+    assert_eq!(s.data["alerts"][0]["status"], "falsePositive");
+    assert!(s.data["pauses"].as_array().unwrap().is_empty());
+
+    // Auditoria: os eventos aparecem; a exportação sai sem caminhos, num
+    // arquivo novo, e nunca sobrescreve.
+    let l = go(serde_json::json!({"op": "auditList", "limit": 500})).unwrap();
+    let kinds: Vec<&str> = l
+        .data
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    for k in [
+        "repository.created",
+        "security.alert_opened",
+        "security.alert_resolved",
+    ] {
+        assert!(kinds.contains(&k), "{k} em {kinds:?}");
+    }
+    let file = b.join("auditoria.jsonl");
+    let file_s = file.to_str().unwrap();
+    let x =
+        go(serde_json::json!({"op": "auditExport", "file": file_s, "withPaths": false})).unwrap();
+    assert_eq!(x.data["pathsRedacted"], true);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.is_empty());
+    assert!(
+        !text
+            .to_lowercase()
+            .contains(&src_s.to_lowercase().replace('\\', "\\\\")),
+        "caminho da pasta vazou na exportação"
+    );
+    assert!(!text.contains("Documentos"), "{text}");
+    let e = go(serde_json::json!({"op": "auditExport", "file": file_s, "withPaths": false}))
+        .unwrap_err();
+    assert_eq!(e.code, "audit.export", "{e:?}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        text,
+        "não sobrescreve"
+    );
+}

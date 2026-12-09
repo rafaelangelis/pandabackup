@@ -19,5 +19,8 @@ export default defineConfig({
     environment: "jsdom",
     include: ["src/**/*.test.{ts,tsx}"],
     restoreMocks: true,
+    // O teste de contraste lê as cores do styles.css (`?raw`); sem isto o
+    // Vitest entrega o CSS vazio.
+    css: { include: [/styles\.css/] },
   },
 });

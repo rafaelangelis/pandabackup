@@ -218,9 +218,15 @@ Dividida em três partes (plano aprovado em 2026-12-08):
     Configurações (tarefas automáticas, retenção e limpeza com prévia e
     desfazer marca, senha, serviço e cópia de sombra) e ações de
     administrador pela janela com o UAC, por um canal de pipes conferido.
--   **12c2:** segurança (alertas, pausas, congelar, sensibilidade),
-    atividade (auditoria e execuções, exportar sem caminhos) e revisão
-    de acessibilidade e animações.
+-   **12c2 (aprovada em 2026-12-09, ADR-031 aceito; CI verde):** tela
+    Segurança (alertas com motivos e exemplos, "foi eu" / "é ataque" com
+    confirmação forte, restaurar a versão de antes, pausas, congelar,
+    sensibilidade e exceções), tela Atividade (auditoria com filtros,
+    execuções das tarefas, exportar sem caminhos) e revisão de
+    acessibilidade (axe-core nos testes, contraste dos temas, foco) e
+    animações.
+
+**Fase 12 concluída** (12a, 12b, 12c1 e 12c2 aprovadas em 2026-12-09).
 
 ## Fase "USN + R24" --- Journal e metadados NTFS
 

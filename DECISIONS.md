@@ -1977,3 +1977,73 @@ administrador desta janela são recusadas com a explicação; continua
 valendo o terminal de administrador com o próprio usuário. A elevação de
 verdade é testada no CI (processo já administrador, sem pergunta); fora
 dele, o mesmo canal é testado com a CLI iniciada sem elevação.
+
+## ADR-031 --- Segurança, atividade e revisão de acessibilidade pela interface (Fase 12c2, aceito)
+
+**Contexto.** A detecção de atividade suspeita, o alarme do repositório,
+as pausas, o congelamento e a auditoria existem desde a Fase 11
+(ADR-023), mas só pela CLI. Quem recebe um alerta precisa entender o que
+aconteceu, decidir ("foi eu" ou "é ataque") e voltar ao backup bom sem
+terminal. Faltava também revisar acessibilidade e animações das telas.
+
+**Decisões.**
+
+1.  Tela **Segurança**: alertas abertos em linguagem simples (motivos do
+    motor, "N de M arquivos lidos pareciam suspeitos", exemplos por
+    sinal, último backup bom antes do alerta); "Restaurar a versão de
+    antes…" abre a tela Restaurar já explorando esse backup; "Foi eu…"
+    com confirmação; "É ataque…" com **confirmação forte** (digitar o
+    nome da pasta), porque não tem volta pela tela. Pastas pausadas com
+    o motivo e "Retomar…" (desligado enquanto o alerta que pausou estiver
+    aberto; depois de um ataque confirmado, avisa para restaurar antes).
+    Congelar e descongelar por repositório. Sensibilidade e exceções da
+    detecção por pasta, mandando só a diferença. Alertas já decididos
+    para consulta.
+2.  Pedidos novos na lista fechada da ponte: `securityStatusAll`,
+    `securityResolve`, `securityFreeze`, `securityUnfreeze`,
+    `securityConfigShow`, `securityConfigSet`, `auditList`,
+    `auditExport`. Podem subir a administrador (UAC, ADR-030) só
+    decidir, descongelar e mudar a detecção; ler, congelar e exportar
+    nunca. Extensões (letras, números, `.`, `-`, `_`; até 32) e subpastas
+    (relativas, sem `..`, sem unidade, sem barra no começo, sem
+    caracteres proibidos) conferidas na tela e de novo na ponte; no
+    máximo 50 exceções por pedido.
+3.  `seguranca config <pasta>` **sem opções** (só mostra) passa a rodar
+    como usuário pelo serviço; mudar continua exigindo administrador.
+4.  Tela **Atividade**: os 500 eventos mais recentes da auditoria com
+    nomes legíveis (um tipo novo aparece com o código, nunca some),
+    filtros por tipo (backups, tarefas automáticas, restaurações,
+    destinos, segurança, configurações) e "só falhas". **Exportar**: a
+    janela nativa de salvar só escolhe o nome; quem cria o arquivo é a
+    CLI, que nunca sobrescreve (mesmo que o Windows pergunte "substituir"
+    e a resposta seja sim). Por padrão sem caminhos nem endereços;
+    "incluir caminhos" é desmarcado, mostra um aviso e pede confirmação.
+5.  Permissão nova da janela: `dialog:allow-save` (e só ela). Um teste
+    confere que a janela tem exatamente `core:default`,
+    `dialog:allow-open` e `dialog:allow-save`.
+6.  Painel: o aviso do resumo mostra o título (antes aparecia
+    "[object Object]") e, para alerta, "Ver e decidir"; o cartão de
+    alertas conta alertas abertos e congelamentos **feitos à mão** (o
+    congelamento causado por um alerta é o mesmo problema) e leva à tela
+    Segurança.
+7.  Revisão de acessibilidade: `axe-core` (MPL-2.0, **só nos testes**,
+    não vai no instalador) roda em todas as telas do menu e nas janelas
+    principais, com um teste que planta um problema para provar que ele
+    acusa; teste de foco (preso na janela, volta ao botão de origem);
+    teste de **contraste** das cores dos dois temas (AA, 4,5:1) lido do
+    próprio CSS. Achado e corrigido: botão vermelho no tema escuro com
+    texto branco (2,78:1) passou a usar texto escuro (`--danger-text`).
+    Animações: na intensidade "Discreta" o brilho do cartão de alerta
+    não pisca sem parar e a barra sem progresso conhecido anda mais
+    devagar; "Sem animações" e a preferência do sistema já paravam tudo.
+
+**Alternativas.** Gravar a exportação pela janela com permissão de
+arquivo (rejeitada: a janela teria acesso a disco; a CLI já cria como o
+usuário e nunca sobrescreve); confirmar o ataque com um botão simples
+(rejeitada: não tem volta e o botão fica ao lado de "Foi eu"); usar
+`jest-axe`/`vitest-axe` (rejeitada: mais uma camada; o `axe-core` direto
+basta).
+
+**Consequências.** Riscos R113 e R114. Contraste de cor não dá para
+medir no jsdom (o axe não calcula cores sem layout): fica com o teste
+do CSS, que cobre os pares de cor usados, não cada elemento.

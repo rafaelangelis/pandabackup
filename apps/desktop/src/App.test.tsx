@@ -77,6 +77,8 @@ describe("App", () => {
       "Meus backups",
       "Restaurar",
       "Destinos",
+      "Segurança",
+      "Atividade",
       "Configurações",
       "Aparência",
     ]);
@@ -513,7 +515,8 @@ describe("Restaurar", () => {
   };
   const restored = (req: CliRequest) => ({
     snapshotId: SNAP.id,
-    destination: req.op === "restore" || req.op === "restoreVersion" ? req.to : "",
+    destination:
+      req.op === "restore" || req.op === "restoreVersion" ? req.to : "",
     files: 2,
     directories: 1,
     bytesVerified: 2048,
@@ -566,8 +569,9 @@ describe("Restaurar", () => {
     const user = await open();
     const summary = await screen.findByText("1 alterado · 1 excluído");
     const first = summary.closest("li");
-    expect(screen.getByText(/1 alteração\(ões\) detectada\(s\) e ainda sem backup/))
-      .toBeTruthy();
+    expect(
+      screen.getByText(/1 alteração\(ões\) detectada\(s\) e ainda sem backup/),
+    ).toBeTruthy();
     if (!first) throw new Error("sem item");
     await user.click(
       within(first).getByRole("button", { name: "Restaurar tudo" }),
@@ -586,7 +590,9 @@ describe("Restaurar", () => {
     expect(text(dlg)).toContain("D:\\Volta");
     await user.click(go);
     expect(await within(dlg).findByText(/Pronto:/)).toBeTruthy();
-    expect(text(dlg)).toContain("2 arquivo(s) e 1 pasta(s) restaurados e conferidos");
+    expect(text(dlg)).toContain(
+      "2 arquivo(s) e 1 pasta(s) restaurados e conferidos",
+    );
     expect(text(dlg)).toContain("sem as datas ou atributos originais");
     const req = state.calls.find((c) => c.op === "restore");
     expect(req).toEqual({
@@ -728,9 +734,9 @@ describe("Restaurar", () => {
       file: "C:\\Docs\\a.txt",
       version: 1,
     });
-    expect(
-      state.calls.find((c) => c.op === "historyVersions"),
-    ).toMatchObject({ file: "C:\\Docs\\a.txt" });
+    expect(state.calls.find((c) => c.op === "historyVersions")).toMatchObject({
+      file: "C:\\Docs\\a.txt",
+    });
   });
 
   it("excluídos restauram a última versão; cópia SFTP pede onde baixar", async () => {
