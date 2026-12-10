@@ -40,7 +40,7 @@
 //! leem a cópia como ela era numa data.
 
 mod sigv4;
-mod xml;
+pub(crate) mod xml;
 
 use crate::folder::TEMP_SUFFIX;
 use crate::lease::{ACTIVE_LEASES, LEASE_RENEW, LEASE_STALE, lease_content, owner_gone};
@@ -368,14 +368,17 @@ fn amz_date(now: SystemTime) -> String {
     )
 }
 
-/// Data HTTP (`Sun, 06 Dec 2026 04:22:05 GMT`).
-fn parse_http_date(s: &str) -> Option<SystemTime> {
+/// Data HTTP (`Sun, 06 Dec 2026 04:22:05 GMT`). Data antes de 1970 (ou
+/// fora do relógio do Windows) vem do servidor errada: `None`, nunca
+/// pânico (a conversão direta do `time` entra em pânico antes de 1601;
+/// achado pelo fuzzing, Fase 13a).
+pub(crate) fn parse_http_date(s: &str) -> Option<SystemTime> {
     let fmt = time::macros::format_description!(
         "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
     );
-    time::PrimitiveDateTime::parse(s.trim(), fmt)
-        .ok()
-        .map(|t| SystemTime::from(t.assume_utc()))
+    let t = time::PrimitiveDateTime::parse(s.trim(), fmt).ok()?;
+    let secs = u64::try_from(t.assume_utc().unix_timestamp()).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 fn agent() -> ureq::Agent {
@@ -700,6 +703,95 @@ struct AsOf {
 /// Tolerância entre os relógios ao conferir a data de retenção.
 const LOCK_CLOCK_SLACK: time::Duration = time::Duration::hours(1);
 
+/// Uma página de ListObjectsV2: só o que está diretamente sob `prefix`.
+#[derive(Debug, Default)]
+pub(crate) struct ListPage {
+    pub files: Vec<Entry>,
+    pub dirs: Vec<String>,
+    pub truncated: bool,
+    pub token: Option<String>,
+}
+
+/// Lê uma página de ListObjectsV2. `None` = resposta malformada (os
+/// elementos são lidos pelo nome literal: resposta em outra forma, com
+/// prefixo de namespace, não pode virar "pasta vazia").
+pub(crate) fn parse_list_page(text: &str, prefix: &str) -> Option<ListPage> {
+    if !text.contains("<ListBucketResult") {
+        return None;
+    }
+    let mut page = ListPage::default();
+    for c in xml::blocks(text, "Contents")? {
+        let k = xml::first(c, "Key")?;
+        let size: u64 = xml::first(c, "Size")?.parse().ok()?;
+        let name = k.strip_prefix(prefix)?;
+        if !name.is_empty() && !name.contains('/') {
+            page.files.push(Entry {
+                name: name.to_owned(),
+                size,
+            });
+        }
+    }
+    for p in xml::blocks(text, "CommonPrefixes")? {
+        let k = xml::first(p, "Prefix")?;
+        let name = k.strip_prefix(prefix).and_then(|n| n.strip_suffix('/'))?;
+        if !name.is_empty() && !name.contains('/') {
+            page.dirs.push(name.to_owned());
+        }
+    }
+    page.truncated = xml::first(text, "IsTruncated").as_deref() == Some("true");
+    page.token = xml::first(text, "NextContinuationToken");
+    Some(page)
+}
+
+/// Uma página de ListObjectVersions; `next` = marcador da próxima página
+/// (`None`: era a última).
+#[derive(Debug, Default)]
+pub(crate) struct VersionsPage {
+    pub versions: Vec<VersionEntry>,
+    pub next: Option<(String, String)>,
+}
+
+/// Lê uma página de ListObjectVersions. `None` = resposta malformada.
+pub(crate) fn parse_versions_page(text: &str, prefix: &str) -> Option<VersionsPage> {
+    if !text.contains("<ListVersionsResult") {
+        return None;
+    }
+    let mut page = VersionsPage::default();
+    for (tag, delete_marker) in [("Version", false), ("DeleteMarker", true)] {
+        for b in xml::blocks(text, tag)? {
+            let k = xml::first(b, "Key")?;
+            let name = k.strip_prefix(prefix)?;
+            let version_id = xml::first(b, "VersionId")?;
+            let last_modified = xml::first(b, "LastModified")
+                .as_deref()
+                .and_then(parse_rfc3339)?;
+            let size = if delete_marker {
+                0
+            } else {
+                xml::first(b, "Size")?.parse().ok()?
+            };
+            let is_latest = xml::first(b, "IsLatest").as_deref() == Some("true");
+            if !name.is_empty() {
+                page.versions.push(VersionEntry {
+                    name: name.to_owned(),
+                    version_id,
+                    last_modified,
+                    size,
+                    delete_marker,
+                    is_latest,
+                });
+            }
+        }
+    }
+    if xml::first(text, "IsTruncated").as_deref() == Some("true") {
+        page.next = Some((
+            xml::first(text, "NextKeyMarker")?,
+            xml::first(text, "NextVersionIdMarker").unwrap_or_default(),
+        ));
+    }
+    Some(page)
+}
+
 fn parse_rfc3339(s: &str) -> Option<time::OffsetDateTime> {
     time::OffsetDateTime::parse(s.trim(), &time::format_description::well_known::Rfc3339).ok()
 }
@@ -801,7 +893,7 @@ impl Shared {
 }
 
 /// Linhas do dono numa reserva (as 5 primeiras).
-fn owner_lines(content: &[u8]) -> Option<String> {
+pub(crate) fn owner_lines(content: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(content).ok()?;
     let lines: Vec<&str> = text.lines().take(5).collect();
     (lines.len() == 5).then(|| lines.iter().map(|l| format!("{l}\n")).collect())
@@ -1115,47 +1207,11 @@ impl S3Provider {
                 detail: "resposta da listagem de versões malformada".into(),
             };
             let text = std::str::from_utf8(&r.body).map_err(|_| bad())?;
-            if !text.contains("<ListVersionsResult") {
-                return Err(bad());
-            }
-            for (tag, delete_marker) in [("Version", false), ("DeleteMarker", true)] {
-                for b in xml::blocks(text, tag).ok_or_else(bad)? {
-                    let k = xml::first(b, "Key").ok_or_else(bad)?;
-                    let Some(name) = k.strip_prefix(&prefix) else {
-                        return Err(bad());
-                    };
-                    let version_id = xml::first(b, "VersionId").ok_or_else(bad)?;
-                    let last_modified = xml::first(b, "LastModified")
-                        .as_deref()
-                        .and_then(parse_rfc3339)
-                        .ok_or_else(bad)?;
-                    let size = if delete_marker {
-                        0
-                    } else {
-                        xml::first(b, "Size")
-                            .and_then(|s| s.parse().ok())
-                            .ok_or_else(bad)?
-                    };
-                    let is_latest = xml::first(b, "IsLatest").as_deref() == Some("true");
-                    if !name.is_empty() {
-                        out.push(VersionEntry {
-                            name: name.to_owned(),
-                            version_id,
-                            last_modified,
-                            size,
-                            delete_marker,
-                            is_latest,
-                        });
-                    }
-                }
-            }
-            if xml::first(text, "IsTruncated").as_deref() != Some("true") {
+            let page = parse_versions_page(text, &prefix).ok_or_else(bad)?;
+            out.extend(page.versions);
+            let Some(next) = page.next else {
                 break;
-            }
-            let next = (
-                xml::first(text, "NextKeyMarker").ok_or_else(bad)?,
-                xml::first(text, "NextVersionIdMarker").unwrap_or_default(),
-            );
+            };
             if !seen.insert(next.clone()) {
                 return Err(bad());
             }
@@ -1397,35 +1453,11 @@ impl S3Provider {
             let text = std::str::from_utf8(&r.body).map_err(|_| bad())?;
             // Os elementos são lidos pelo nome literal: resposta em outra
             // forma (prefixo de namespace) não pode virar "pasta vazia".
-            if !text.contains("<ListBucketResult") {
-                return Err(bad());
-            }
-            for c in xml::blocks(text, "Contents").ok_or_else(bad)? {
-                let k = xml::first(c, "Key").ok_or_else(bad)?;
-                let size: u64 = xml::first(c, "Size")
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(bad)?;
-                let name = k.strip_prefix(prefix).ok_or_else(bad)?;
-                if !name.is_empty() && !name.contains('/') {
-                    files.push(Entry {
-                        name: name.to_owned(),
-                        size,
-                    });
-                }
-            }
-            for p in xml::blocks(text, "CommonPrefixes").ok_or_else(bad)? {
-                let k = xml::first(p, "Prefix").ok_or_else(bad)?;
-                let name = k
-                    .strip_prefix(prefix)
-                    .and_then(|n| n.strip_suffix('/'))
-                    .ok_or_else(bad)?;
-                if !name.is_empty() && !name.contains('/') {
-                    dirs.push(name.to_owned());
-                }
-            }
-            let truncated = xml::first(text, "IsTruncated").as_deref() == Some("true");
-            token = xml::first(text, "NextContinuationToken");
-            if !truncated {
+            let page = parse_list_page(text, prefix).ok_or_else(bad)?;
+            files.extend(page.files);
+            dirs.extend(page.dirs);
+            token = page.token;
+            if !page.truncated {
                 break;
             }
             match &token {
@@ -2070,6 +2102,10 @@ mod tests {
         let t = parse_http_date("Sun, 06 Dec 2026 04:22:05 GMT").unwrap();
         assert_eq!(amz_date(t), "20261206T042205Z");
         assert!(parse_http_date("ontem").is_none());
+        // Servidor com data absurda: recusada, sem pânico.
+        assert!(parse_http_date("Wed, 10 Dec 1026 03:00:00 GMT").is_none());
+        assert!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT").is_some());
+        assert!(parse_http_date("Fri, 31 Dec 9999 23:59:59 GMT").is_some());
     }
 
     #[test]

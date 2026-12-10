@@ -95,3 +95,49 @@ mod tests {
         assert_eq!(machine_id().as_deref(), Some(id.as_str()));
     }
 }
+
+/// Pico de memória (working set) de um processo filho, em bytes; vale
+/// também depois que ele terminou (o `Child` mantém o handle aberto). Para
+/// as medições de estresse (Fase 13a).
+pub fn peak_working_set(child: &std::process::Child) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    peak_of(child.as_raw_handle())
+}
+
+/// Pico de memória deste processo, em bytes.
+#[allow(unsafe_code)]
+pub fn own_peak_working_set() -> Option<u64> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: pseudo-handle do próprio processo; não precisa fechar.
+    peak_of(unsafe { GetCurrentProcess() })
+}
+
+/// Só com handles de processo válidos (dos dois chamadores acima).
+#[allow(unsafe_code)]
+fn peak_of(handle: std::os::windows::io::RawHandle) -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    // SAFETY: estrutura só de inteiros; zero é um valor válido.
+    let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    c.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: `handle` é de um processo vivo ou com handle ainda aberto, e
+    // `c` tem o tamanho informado em `cb`.
+    let ok = unsafe { GetProcessMemoryInfo(handle, &mut c, c.cb) } != 0;
+    ok.then_some(c.PeakWorkingSetSize as u64)
+}
+
+#[cfg(test)]
+mod memory_tests {
+    #[test]
+    fn the_peak_of_this_process_is_known_and_grows() {
+        let before = super::own_peak_working_set().unwrap();
+        let v = vec![1u8; 64 << 20];
+        std::hint::black_box(&v);
+        let after = super::own_peak_working_set().unwrap();
+        assert!(
+            before > 0 && after >= before + (32 << 20),
+            "{before} {after}"
+        );
+    }
+}

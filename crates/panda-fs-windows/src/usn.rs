@@ -256,6 +256,13 @@ fn u128_at(b: &[u8], at: usize) -> u128 {
 
 /// Registros V2 e V3 de um bloco devolvido pelo Windows. Registro com
 /// tamanho impossível = erro (nunca uma leitura parcial em silêncio).
+/// Porta para o fuzzing (crate `panda-fuzz`): lê um buffer de registros
+/// como a leitura do journal faria; devolve quantos foram aceitos.
+#[doc(hidden)]
+pub fn fuzz_parse_records(b: &[u8]) -> usize {
+    parse_records(b).map_or(0, |v| v.len())
+}
+
 pub(crate) fn parse_records(mut b: &[u8]) -> Result<Vec<Change>, FsError> {
     let bad = || FsError::InvalidPath("registro do journal malformado");
     let mut out = Vec::new();

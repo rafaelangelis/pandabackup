@@ -2220,3 +2220,93 @@ ciclo confere tudo). Repositório e snapshots não mudam. Medido
 pastas listadas e ciclo de ~8,1 s → ~4,9 s (leitura do journal ~60 ms);
 o resto do ciclo continua proporcional ao tamanho da pasta, e mudanças
 espalhadas por todas as pastas não ganham nada.
+
+## ADR-034 --- Robustez: fuzzing, quedas sorteadas, estresse e disco cheio (Fase 13a, aceito)
+
+**Contexto.** A Fase 13 (qualidade e lançamento) foi dividida em 13a
+(robustez), 13b (instalador, atualização, desinstalação) e 13c
+(documentação, ensaio de restauração, versão candidata), com aprovações
+separadas (plano aprovado em 2026-12-10). Já havia quedas do processo
+em 11 pontos fixos do protocolo, testes de corrupção dirigidos e o
+cargo-deny. Faltavam: entradas não confiáveis atacadas de forma
+sistemática (fuzzing), quedas em instante qualquer (não só nos pontos
+escolhidos), volumes grandes, disco cheio e um roteiro para queda de
+energia de verdade.
+
+**Decisões.**
+
+1.  **Fuzzing em duas camadas, os mesmos alvos.** Crate `panda-fuzz`
+    (workspace, Rust estável): os alvos e um executor com mutador
+    determinístico que roda em **toda** execução da suíte (2 000
+    mutações por alvo, mais as sementes e as regressões guardadas em
+    `crates/panda-fuzz/regressoes/`). `fuzz/` (fora do workspace):
+    os mesmos alvos no cargo-fuzz (libFuzzer guiado por cobertura +
+    AddressSanitizer, Rust nightly), só no job de robustez. O nightly
+    nunca compila o produto.
+2.  **Alvos = o que vem de fora.** Arquivos do repositório (que podem
+    vir de um disco alterado ou de um destino remoto): envelope claro e
+    cifrado, descompressão, objeto, commit, manifest e cabeçalho;
+    o pipe do serviço (um usuário comum fala com um serviço com mais
+    privilégio); as linhas de controle do processo filho; as respostas
+    do S3 e as reservas lidas do destino; chaves e textos (chave de
+    recuperação, endereços SFTP/S3, SID, identificadores); registros
+    do USN Journal.
+3.  **Propriedades, não só "sem pânico".** Objeto alterado nunca é
+    aceito com conteúdo diferente do gravado (nos dois formatos); no
+    formato 3, o mesmo para commit e manifest; descompressão nunca
+    passa do limite; nome listado do S3 nunca vazio nem com `/`; linha
+    de controle só vale com a marca.
+4.  **Portas de fuzzing sem feature.** `#[doc(hidden)] pub mod fuzzing`
+    nos crates (uma feature seria unificada no workspace e entraria nos
+    executáveis). A leitura de commit, manifest e cabeçalho e as
+    listagens do S3 viraram funções que recebem bytes/texto, chamadas
+    pelo próprio código normal: o fuzzing exercita exatamente o que
+    roda.
+5.  **Quedas sorteadas pelo executável real.** `tests/quedas.rs` da CLI:
+    backup, coleta de lixo (com snapshot esquecido fora da janela) ou
+    restauração, encerrados com `TerminateProcess` num instante
+    sorteado até 1,3× a duração medida. Depois de cada queda:
+    verificação completa, nenhum snapshot pela metade, todo concluído
+    restaura exatamente a pasta do momento dele, restauração
+    interrompida nunca publica destino incompleto, e o próximo backup
+    funciona. Formatos 2 e 3; 6 rodadas por formato na suíte normal, 60
+    no job; semente impressa (`PANDA_QUEDAS_SEED` repete).
+6.  **Estresse fora da suíte normal.** `tests/estresse.rs` (ignorados;
+    release no job): 100 000 arquivos, arquivo de 5 GiB (esparso, com
+    marcas em volta de 2³²), 300 snapshots, e monitor + backups +
+    coleta + verificação ao mesmo tempo (cada comando termina bem ou
+    recusa por repositório ocupado). Imprime tempo e pico de memória
+    medidos (`MEDIDA`); o único limite conferido é o teto de 2 GiB de
+    memória por processo, contra crescimento sem controle. Sem metas de
+    tempo inventadas.
+7.  **Disco cheio só na CI.** `scripts/robustez/disco-cheio.ps1` cria um
+    disco virtual de 96 MB (diskpart, administrador) e se recusa a
+    rodar fora da CI.
+8.  **Queda de energia real: roteiro, não teste automático.**
+    `scripts/robustez/queda-de-energia-vm.ps1` desliga uma VM Hyper-V
+    "na tomada" em instantes sorteados e confere tudo depois de religar.
+    Os runners não têm Hyper-V aninhado; até alguém rodar, o resultado
+    é **não executado** (R18 continua aberto).
+9.  **Job de robustez à parte** (`.github/workflows/robustez.yml`):
+    toda noite e sob demanda; não bloqueia o push.
+10. **Uma dependência nova, só no fuzzing**: `libfuzzer-sys` 0.4.13
+    (rust-fuzz; Apache-2.0/MIT/NCSA), em `fuzz/`, fora do workspace;
+    nada dela entra nos executáveis. Ferramentas: cargo-fuzz 0.13.2 e o
+    Rust nightly, só no job.
+
+**Alternativas.** `proptest`/`arbitrary` na suíte (rejeitada:
+dependências novas sem guia por cobertura; o mutador próprio tem ~150
+linhas); só cargo-fuzz (rejeitada: nightly na suíte normal); fuzzing num
+runner Linux (rejeitada: os crates dependem do Windows); AFL (sem
+suporte a Windows); feature `fuzzing` (rejeitada, decisão 4); quedas só
+nos pontos fixos (mantidas, mas não cobrem o instante qualquer).
+
+**Consequências.** Riscos R121–R124. Nenhuma mudança de formato,
+catálogo ou comportamento, exceto a correção abaixo.
+Defeito achado pelo fuzzing na primeira rodada grande e corrigido:
+data HTTP (`Date`, `Last-Modified`) anterior a 1601 vinda de um servidor
+S3 derrubava o processo (a conversão do `time` para o relógio do Windows
+entra em pânico); agora a data é recusada (`None`) e a entrada ficou em
+`crates/panda-fuzz/regressoes/s3_listing/`. A revisão dos alvos também
+corrigiu o SECURITY.md §6, que dizia "manifest autenticado" sem dizer
+que isso só vale no formato 3. Medições e resultados em TESTING.md §20.

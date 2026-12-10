@@ -253,6 +253,15 @@ segura, documentação de usuário e recuperação. **Aceite:** matriz de
 testes aprovada; restore drill documentado; sem vulnerabilidades
 críticas conhecidas; procedimento de migração e rollback.
 
+Dividida em três partes com aprovações separadas (plano aprovado em
+2026-12-10): **13a — robustez** (fuzzing, quedas sorteadas, estresse,
+disco cheio, roteiro de queda de energia em VM; ADR-034) **concluída**
+(aprovada em 2026-12-10; CI e job de robustez verdes); **13b — instalador, atualização e desinstalação**
+(NSIS por máquina com WebView2, atualização por cima preservando dados,
+desinstalação que nunca apaga backups, assinatura pronta para quando
+houver certificado); **13c — documentação do usuário, ensaio de
+restauração e versão candidata** (nada publicado sem aprovação).
+
 ## Ordem recomendada
 
 Fases 0 → 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 11b → Agente →

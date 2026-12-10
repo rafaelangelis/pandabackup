@@ -13,11 +13,15 @@ members = [
     "crates/panda-monitor",
     "crates/panda-storage",
     "crates/panda-agent",
+    "crates/panda-fuzz",
     "apps/panda-cli",
     "apps/panda-bandeja",
     "apps/desktop/src-tauri",
     "tools/cdc-poc",
 ]
+
+# `fuzz/` (cargo-fuzz, nightly) fica fora: só o job de fuzzing a compila.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

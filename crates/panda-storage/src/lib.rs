@@ -23,6 +23,8 @@
 
 pub mod conformance;
 pub mod folder;
+#[doc(hidden)]
+pub mod fuzzing;
 mod lease;
 pub mod s3;
 pub mod sftp;

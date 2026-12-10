@@ -1,0 +1,99 @@
+# Robustez do PANDA BACKUP (Fase 13a, ADR-034): fuzzing guiado por
+# cobertura, estresse, quedas sorteadas em quantidade e disco cheio.
+# Pesado demais para cada push: roda toda noite e sob demanda. A suíte
+# normal (ci.yml) já roda o fuzzing estável e as quedas sorteadas em
+# rodadas pequenas. Actions fixadas por SHA de commit.
+name: Robustez
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_segundos:
+        description: "Segundos de cargo-fuzz por alvo"
+        type: number
+        default: 300
+
+permissions:
+  contents: read
+
+concurrency:
+  group: robustez-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fuzz:
+    name: Fuzzing (cargo-fuzz + AddressSanitizer)
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Rust nightly (só para o fuzzing) e cargo-fuzz
+        run: |
+          rustup toolchain install nightly-x86_64-pc-windows-msvc --profile minimal
+          cargo +nightly-x86_64-pc-windows-msvc install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Fuzzing de todos os alvos
+        shell: pwsh
+        env:
+          SEGUNDOS: ${{ inputs.fuzz_segundos || 300 }}
+        run: scripts/robustez/fuzz.ps1 -Segundos $env:SEGUNDOS
+
+  estresse:
+    name: Estresse, quedas sorteadas e fuzzing estável
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Estresse (release; medições no log, linhas MEDIDA)
+        run: cargo test --release --locked -p panda-cli --test estresse -- --ignored --test-threads=1 --nocapture
+
+      - name: Quedas sorteadas (release, 60 rodadas por formato)
+        env:
+          PANDA_QUEDAS: "60"
+        run: cargo test --release --locked -p panda-cli --test quedas -- --nocapture
+
+      - name: Fuzzing estável (2 milhões de mutações por alvo)
+        env:
+          PANDA_FUZZ_ITERS: "2000000"
+        run: cargo test --release --locked -p panda-fuzz --test alvos -- --nocapture
+
+  disco-cheio:
+    name: Disco cheio (disco virtual de 96 MB)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build da CLI (release)
+        run: cargo build --release --locked -p panda-cli
+
+      - name: Disco cheio
+        shell: pwsh
+        run: scripts/robustez/disco-cheio.ps1 -Exe target/release/pandabackup-cli.exe

@@ -83,6 +83,16 @@ expostos a provedores. Não usar nome de arquivo como object key.
 -   Scrubbing periódico configurável.
 -   Relatórios de objetos ausentes/corrompidos.
 -   Não confundir hash de integridade com assinatura de autoria.
+-   **Até onde vai a autenticação, por formato** (revisado na Fase 13a,
+    ADR-034). Formato 3 (com senha): objetos, manifests, commits, journal
+    e chaves em AEAD com contexto; o cabeçalho fica em claro, mas o hash
+    dele entra no contexto do keyset; quem não tem a senha não consegue
+    trocar nada sem a leitura recusar (o fuzzing confere: registro
+    alterado nunca é aceito como o gravado). Formatos 1 e 2 (sem senha):
+    só hash sem chave nos registros e HMAC com a chave guardada no próprio
+    repositório nos objetos; detectam corrupção acidental (disco, cópia,
+    transmissão), **não** adulteração proposital por quem pode escrever
+    na pasta do repositório. Para isso, use o formato 3.
 
 ## 7. Segurança Windows
 

@@ -35,6 +35,8 @@ mod codec;
 pub mod envelope;
 pub mod fault;
 pub mod format;
+#[doc(hidden)]
+pub mod fuzzing;
 mod gc;
 pub mod inventory;
 pub mod progress;
@@ -868,9 +870,7 @@ impl Repository {
         let lock = acquire_lock(&paths)?;
         let header_bytes = read_file(&paths.header, format::MAX_HEADER_BYTES, "cabeçalho")?;
         let header_hash = *blake3::hash(&header_bytes).as_bytes();
-        let (payload, _) = envelope::open(Kind::RepoHeader, &header_bytes)?;
-        let header: RepoHeader = parse_json(payload, "cabeçalho")?;
-        header.validate()?;
+        let header = header_from_bytes(&header_bytes)?;
         let mut master = None;
         let mut keyset = None;
         let (key, chunker) = if header.is_encrypted() {
@@ -1257,10 +1257,20 @@ impl Repository {
             return Err(RepoError::SnapshotNotFound(snapshot_id.into()));
         }
         let bytes = read_file(&path, format::MAX_RECORD_BYTES, "registro de commit")?;
+        self.commit_from_bytes(snapshot_id, &bytes)
+    }
+
+    /// Registro de commit a partir do arquivo lido (envelope, JSON e
+    /// conferências).
+    pub(crate) fn commit_from_bytes(
+        &self,
+        snapshot_id: &str,
+        bytes: &[u8],
+    ) -> Result<CommitRecord, RepoError> {
         let (payload, _) = self.open_record(
             Kind::Commit,
             snapshot_id,
-            &bytes,
+            bytes,
             format::MAX_RECORD_BYTES as usize,
         )?;
         let rec: CommitRecord = parse_json(&payload, "registro de commit")?;
@@ -1294,10 +1304,21 @@ impl Repository {
             return Err(RepoError::FileMissing("manifest"));
         }
         let bytes = read_file(&path, format::MAX_MANIFEST_BYTES, "manifest")?;
+        self.manifest_from_bytes(id, snapshot_id, &bytes)
+    }
+
+    /// Manifest a partir do arquivo lido (envelope, identificador, versão,
+    /// JSON e conferências).
+    pub(crate) fn manifest_from_bytes(
+        &self,
+        id: Id,
+        snapshot_id: &str,
+        bytes: &[u8],
+    ) -> Result<Manifest, RepoError> {
         let (payload, actual) = self.open_record(
             Kind::Manifest,
             snapshot_id,
-            &bytes,
+            bytes,
             format::MAX_MANIFEST_BYTES as usize,
         )?;
         let payload = payload.as_slice();
@@ -1504,6 +1525,14 @@ pub(crate) fn read_record<T: serde::de::DeserializeOwned>(
     let bytes = read_file(path, limit, record)?;
     let (payload, id) = envelope::open(kind, &bytes)?;
     Ok((parse_json(payload, record)?, id))
+}
+
+/// Cabeçalho do repositório a partir do arquivo lido.
+pub(crate) fn header_from_bytes(bytes: &[u8]) -> Result<RepoHeader, RepoError> {
+    let (payload, _) = envelope::open(Kind::RepoHeader, bytes)?;
+    let header: RepoHeader = parse_json(payload, "cabeçalho")?;
+    header.validate()?;
+    Ok(header)
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(

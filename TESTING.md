@@ -903,3 +903,69 @@ de tela de verdade (NVDA/Narrador).
 | Monitor (`tests/journal.rs`) | monitor parado, mudanças (inclusive uma só visível no journal), monitor religado → primeiro ciclo pelo journal relista no máximo 5 de mais de 40 pastas e a restauração devolve a pasta; `monitor_journal` com a base nova; a conferência completa periódica continua (motivo "periódica") |
 | Serviço (CI, `scripts/agente-teste/aceitacao.ps1`) | o monitor dentro do serviço (conta virtual, sem administrador) faz o ciclo seguinte ao primeiro pelo journal (`monitor status --json`, campo `journal.lastByJournal`) |
 | Medição (manual, release, §12 de WINDOWS_MONITORING.md) | ciclo com o journal × conferência completa com 5 000 e 50 000 arquivos e 10 / 1 000 mudados |
+
+## 20. Fase 13a — robustez (ADR-034)
+
+| Área | O que é testado |
+|---|---|
+| Fuzzing estável (`crates/panda-fuzz`, toda suíte) | 9 alvos com entradas vindas de fora: registros do repositório (objeto, commit, manifest, nos formatos 2 e 3, a partir de arquivos reais de uma fixture), cabeçalho, envelopes claro e cifrado, descompressão, quadros do pipe do serviço, linhas de controle do filho, respostas do S3 e reservas, chaves/endereços/SID, registros do USN. Sementes + regressões guardadas + 2 000 mutações determinísticas por alvo (`PANDA_FUZZ_ITERS`, `PANDA_FUZZ_SEED`). Propriedades: nada entra em pânico; objeto alterado nunca aceito com outro conteúdo; formato 3, idem para commit e manifest; descompressão nunca passa do limite; nome do S3 nunca vazio nem com `/`; linha de controle só com a marca. As sementes do repositório são aceitas (a propriedade não é vazia) |
+| Fuzzing guiado por cobertura (`fuzz/`, job de robustez) | os mesmos 9 alvos no cargo-fuzz com AddressSanitizer (`scripts/robustez/fuzz.ps1`, 300 s por alvo na CI); entrada que derruba um alvo sai no log em base64 e vira regressão |
+| Quedas sorteadas (`apps/panda-cli/tests/quedas.rs`, toda suíte) | o executável real da CLI encerrado com `TerminateProcess` num instante sorteado de um backup, de uma coleta de lixo (snapshot esquecido fora da janela) ou de uma restauração; depois de cada queda: verificação completa, nenhum snapshot pela metade, todo concluído restaura a pasta exata do momento dele, restauração interrompida nunca publica o destino, próximo backup funciona; formatos 2 e 3; 6 rodadas por formato (60 no job; `PANDA_QUEDAS`, `PANDA_QUEDAS_SEED`) |
+| Estresse (`apps/panda-cli/tests/estresse.rs`, job de robustez, release) | 100 000 arquivos (completo, sem mudança, 1 000 mudanças, verificação, restauração igual); arquivo de 5 GiB esparso com marcas em volta de 2³² (restaurado igual byte a byte); 300 snapshots (listar, verificar, coleta simulada, restaurar o mais antigo); monitor + backups + coleta + verificação ao mesmo tempo (cada comando termina bem ou recusa por ocupado; no fim, verificação completa e toda versão concluída restaura). Linhas `MEDIDA` com tempo e pico de memória; teto conferido: 2 GiB por processo |
+| Disco cheio (`scripts/robustez/disco-cheio.ps1`, só CI) | repositório num disco virtual de 96 MB com 160 MB de origem: o backup falha (nunca "concluído"), verificação completa passa, nada pela metade; com menos dados o backup volta (com coleta se preciso) e restaura igual; restauração para o disco cheio falha sem publicar o destino |
+| Queda de energia real (`scripts/robustez/queda-de-energia-vm.ps1`, manual) | VM Hyper-V desligada "na tomada" em instantes sorteados durante backups contínuos; depois de religar, verificação completa e cada snapshot concluído igual a um estado gravado (com flush) antes de um backup. **Não executado** (R122) |
+| Memória (`panda-fs-windows`, `process.rs`) | pico de memória do próprio processo conhecido e crescendo com 64 MiB alocados |
+
+**Resultados nesta máquina** (2026-12-10; Windows 10, MSVC):
+
+- Fuzzing estável em release, 1 000 000 de mutações por alvo com três
+  sementes (20261210, 777, 99991): nenhum defeito depois da correção
+  abaixo.
+- cargo-fuzz, 45 s por alvo: 12,8 milhões de execuções no total
+  (agent_control 1 305 384; agent_frame 479 522; codec 1 538 550;
+  envelope 1 726 717; repo_header 2 680 644; repo_record 1 340 708;
+  s3_listing 513 322; text_inputs 913 996; usn_records 2 323 695),
+  nenhuma queda nem vazamento acusado.
+- **Defeito achado** (rodada de 300 000 mutações, semente 20261210):
+  data HTTP anterior a 1601 numa resposta do S3 derrubava o processo.
+  Corrigido; teste unitário e regressão `s3_listing/data-http-ano-1026.bin`.
+- Quedas sorteadas (debug, 12 rodadas por formato, semente
+  1796907523150955101): 12 das 24 rodadas caíram no meio da operação
+  (backups e uma restauração); tudo conferido.
+- Estresse em escala pequena (release; 3 000 arquivos, 25 snapshots,
+  25 s ao mesmo tempo): backup completo de 3 000 arquivos pequenos
+  19,6–21,0 s (pico 36–43 MiB), sem mudanças 1,4 s, 1 000 mudanças
+  7,7–8,1 s, restauração 19,1–21,6 s; 25 backups pequenos 2,3–2,6 s;
+  ao mesmo tempo: 17 backups, 18 coletas simuladas, 17 verificações, 16
+  listagens, nenhuma recusa por ocupado, 33 versões restauradas. O tempo
+  por arquivo pequeno (~6,5 ms) fica registrado para a medição de
+  desempenho; a causa não foi investigada nesta fase.
+
+**Resultados na CI** (job de robustez, runner `windows-latest`, release,
+execução 48560148418, 2026-12-10; tudo verde):
+
+- cargo-fuzz com AddressSanitizer, 300 s por alvo, 9 alvos: nenhuma
+  queda nem erro de memória.
+- Fuzzing estável, 2 000 000 de mutações por alvo: nenhum defeito.
+- Quedas sorteadas, 60 rodadas por formato: 32 (formato 2) e 29
+  (formato 3) caíram no meio da operação; tudo conferido.
+- Disco cheio: o backup falha por falta de espaço (`os error 112`),
+  verificação passa, nada pela metade; com menos dados volta sem coleta e
+  restaura igual; restauração para o disco cheio falha sem publicar.
+- Estresse (tempos e picos de memória por processo):
+
+| Caso | Tempo | Pico de memória |
+|---|---|---|
+| Arquivo de 5 GiB: backup / verificação / restauração | 22,7 s / 10,2 s / 38,1 s | 35 / 27 / 27 MiB |
+| 100 000 arquivos pequenos: backup completo | 1 270 s | 401 MiB |
+| 100 000 arquivos: backup sem mudanças | 52,5 s | 430 MiB |
+| 100 000 arquivos: backup com 1 000 mudanças | 72,0 s | 430 MiB |
+| 100 000 arquivos: verificação completa / restauração | 38,8 s / 759 s | 233 / 228 MiB |
+| 300 backups pequenos | 90,2 s | — |
+| 300 snapshots: listar / verificar / coleta simulada / restaurar o mais antigo | 0,3 / 0,8 / 0,6 / 0,5 s | 20–21 MiB |
+| 120 s ao mesmo tempo (monitor ligado) | 41 backups, 41 coletas, 40 verificações, 40 listagens, nenhuma recusa | — |
+
+O teto de 2 GiB por processo foi respeitado com folga (máximo 430 MiB).
+O custo por arquivo pequeno (~12,7 ms no backup e ~7,6 ms na restauração
+no runner) é o gargalo medido: arquivos grandes andam a ~230 MB/s. Fica
+registrado como R124; nenhuma meta de tempo foi definida.

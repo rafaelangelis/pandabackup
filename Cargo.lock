@@ -3064,6 +3064,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "panda-fuzz"
+version = "0.1.0"
+dependencies = [
+ "panda-agent",
+ "panda-crypto",
+ "panda-fs-windows",
+ "panda-repository",
+ "panda-storage",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "panda-keystore"
 version = "0.1.0"
 dependencies = [
