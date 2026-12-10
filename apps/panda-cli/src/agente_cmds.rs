@@ -591,6 +591,26 @@ fn collect_secrets(keys_dir: &Path) -> Result<Package, Err> {
     Ok(pkg)
 }
 
+/// Avisa (na saída de erro, sem quebrar o JSON) o que a troca de
+/// permissões deixou de fora de propósito: links dentro do repositório
+/// (nunca seguidos) e arquivos com mais de um nome (não tocados).
+fn warn_tree(repo: &Path, r: &panda_fs_windows::tree_acl::TreeReport) {
+    for l in &r.links {
+        eprintln!(
+            "ATENÇÃO: {}: link dentro do repositório ({}); só o link mudou, o destino dele não.",
+            repo.display(),
+            l.display()
+        );
+    }
+    for h in &r.hard_links {
+        eprintln!(
+            "ATENÇÃO: {}: arquivo com mais de um nome ({}); as permissões dele não foram trocadas.",
+            repo.display(),
+            h.display()
+        );
+    }
+}
+
 fn user_repo_sddl(user: &str) -> String {
     format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})")
 }
@@ -765,7 +785,11 @@ fn adopt(json: bool, dirs: &AppDirs, name: &str) -> CmdResult {
     let sddl = panda_fs_windows::svc::service_data_sddl(&service_sid);
     let mut done: Vec<&PathBuf> = Vec::new();
     for p in &repo_paths {
-        if let Err(e) = panda_fs_windows::svc::reset_tree_security(p, &sddl, Some(&admins)) {
+        let applied = panda_fs_windows::svc::reset_tree_security(p, &sddl, Some(&admins));
+        if let Ok(r) = &applied {
+            warn_tree(p, r);
+        }
+        if let Err(e) = applied {
             // Desfaz o que já mudou: ninguém fica sem acesso ao próprio
             // repositório por uma adoção pela metade.
             let mut undo_fail = Vec::new();
@@ -955,10 +979,9 @@ fn give_back(json: bool, dirs: &AppDirs, name: &str) -> CmdResult {
     let owner = Sid::parse(&user).map_err(|e| ("agent.identity", e.to_string()))?;
     let mut failed = Vec::new();
     for p in &state.repositorios {
-        if let Err(e) =
-            panda_fs_windows::svc::reset_tree_security(p, &user_repo_sddl(&user), Some(&owner))
-        {
-            failed.push(format!("{}: {e}", p.display()));
+        match panda_fs_windows::svc::reset_tree_security(p, &user_repo_sddl(&user), Some(&owner)) {
+            Ok(r) => warn_tree(p, &r),
+            Err(e) => failed.push(format!("{}: {e}", p.display())),
         }
     }
     if !failed.is_empty() {

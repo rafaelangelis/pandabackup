@@ -261,7 +261,7 @@ disco cheio, roteiro de queda de energia em VM; ADR-034) **concluída**
 (NSIS por máquina com WebView2, atualização por cima preservando dados,
 desinstalação que nunca apaga backups, assinatura pronta para quando
 houver certificado); **13c — documentação do usuário, ensaio de
-restauração e versão candidata** (nada publicado sem aprovação).
+restauração e versão candidata** (ADR-036) **concluída** (aprovada em 2026-12-10; CI verde: manual, ensaio na CI, migração/rollback, revisão de segurança com 8 achados corrigidos; versão candidata adiada até as decisões de R45, R124, R134 e R135).
 
 ## Ordem recomendada
 

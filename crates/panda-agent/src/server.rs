@@ -25,8 +25,39 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Pedidos ao mesmo tempo (os seguintes recebem "ocupado").
+/// Pedidos ao mesmo tempo **por sessão do Windows** (os seguintes recebem
+/// "ocupado"). Por sessão: outro usuário logado na máquina não consegue
+/// ocupar as vagas do dono (revisão de segurança 13c).
 pub const MAX_CONCURRENT: usize = 8;
+/// Conexões vivas no total (inclui as que terminam): acima disso, novas
+/// conexões são desligadas sem resposta.
+const MAX_ALIVE: usize = 64;
+/// Prazo para o primeiro pedido chegar depois de conectar.
+const FIRST_FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Prazo para o cliente ler a última resposta antes de desconectar.
+const FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Leitor com prazo: cada leitura espera dados por no máximo o que resta.
+struct Deadline<'a> {
+    conn: &'a mut PipeConn,
+    until: std::time::Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self
+            .until
+            .saturating_duration_since(std::time::Instant::now());
+        match self.conn.wait_readable(left) {
+            Ok(true) => self.conn.read(buf),
+            Ok(false) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "o pedido não chegou a tempo",
+            )),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        }
+    }
+}
 /// Maior linha repassada de uma vez (linhas maiores vão em partes).
 const MAX_LINE: usize = 64 * 1024;
 
@@ -78,7 +109,8 @@ pub fn serve(cfg: Arc<ServerConfig>) -> Result<(), String> {
         panda_fs_windows::acl::current_user_sid().map_err(|e| format!("conta do serviço: {e}"))?;
     let mut listener = PipeListener::new(&cfg.service, &crate::pipe_sddl(&me))
         .map_err(|e| format!("criar o pipe: {e}"))?;
-    let active = Arc::new(AtomicUsize::new(0));
+    let alive = Arc::new(AtomicUsize::new(0));
+    let per_session: Arc<Mutex<std::collections::HashMap<u32, usize>>> = Arc::default();
     let mut first_error_logged = false;
     loop {
         let conn = match listener.accept() {
@@ -96,10 +128,22 @@ pub fn serve(cfg: Arc<ServerConfig>) -> Result<(), String> {
             }
         };
         let cfg = Arc::clone(&cfg);
-        let active = Arc::clone(&active);
+        let alive = Arc::clone(&alive);
+        let per_session = Arc::clone(&per_session);
         std::thread::spawn(move || {
-            let n = active.fetch_add(1, Ordering::SeqCst) + 1;
             let mut conn = conn;
+            if alive.fetch_add(1, Ordering::SeqCst) >= MAX_ALIVE {
+                conn.abandon();
+                alive.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            // Sessão desconhecida: uma vaga à parte (nunca a do dono).
+            let session = conn.client_session().unwrap_or(u32::MAX);
+            let n = per_session.lock().map_or(MAX_CONCURRENT + 1, |mut m| {
+                let c = m.entry(session).or_insert(0);
+                *c += 1;
+                *c
+            });
             if n > MAX_CONCURRENT {
                 let _ = proto::write_frame(
                     &mut conn,
@@ -111,8 +155,18 @@ pub fn serve(cfg: Arc<ServerConfig>) -> Result<(), String> {
             } else {
                 handle(&cfg, &mut conn);
             }
-            conn.finish();
-            active.fetch_sub(1, Ordering::SeqCst);
+            // A vaga é liberada antes de esperar o cliente ler: quem não lê
+            // não segura a vaga de ninguém.
+            if let Ok(mut m) = per_session.lock()
+                && let Some(c) = m.get_mut(&session)
+            {
+                *c -= 1;
+                if *c == 0 {
+                    m.remove(&session);
+                }
+            }
+            conn.finish_within(FINISH_WAIT);
+            alive.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
@@ -128,7 +182,11 @@ fn refuse(conn: &mut PipeConn, codigo: &str, mensagem: impl Into<String>) {
 }
 
 fn handle(cfg: &ServerConfig, conn: &mut PipeConn) {
-    let (args, dir) = match proto::read_frame::<ToService>(conn) {
+    let first = proto::read_frame::<ToService>(&mut Deadline {
+        conn,
+        until: std::time::Instant::now() + FIRST_FRAME_WAIT,
+    });
+    let (args, dir) = match first {
         Ok(ToService::Pedido {
             versao,
             args,
@@ -422,7 +480,10 @@ fn ask_client(conn: &mut PipeConn, texto: String, segredo: bool) -> Option<Zeroi
     proto::write_frame(conn, &ToClient::Pergunta { texto, segredo }).ok()?;
     match proto::read_frame::<ToService>(conn).ok()? {
         ToService::Resposta { mut texto } => {
-            let out = Zeroizing::new(texto.clone());
+            // Espaço já para a quebra de linha que vai ao filho: sem
+            // realocar (a cópia antiga ficaria no heap sem zerar).
+            let mut out = Zeroizing::new(String::with_capacity(texto.len() + 1));
+            out.push_str(&texto);
             texto.zeroize();
             // Uma resposta é uma linha.
             if out.contains(['\n', '\r']) {

@@ -285,6 +285,36 @@ fn history_explore_and_restore_arguments() {
     );
 }
 
+/// Conferência completa de cópia num servidor: a pasta onde baixar vai
+/// para a CLI (que a exige para SFTP e S3); caminho relativo é recusado.
+#[test]
+fn full_check_of_a_server_copy_passes_the_download_folder() {
+    let p = req(serde_json::json!({
+        "op": "destVerify", "id": "cd34", "full": true, "password": "s", "downloadTo": "E:\\Baixar"
+    }))
+    .unwrap();
+    assert_eq!(
+        p.args,
+        [
+            "--senha-stdin",
+            "destino",
+            "verificar",
+            "cd34",
+            "--completo",
+            "--baixar-em",
+            "E:\\Baixar"
+        ]
+    );
+    let p = req(serde_json::json!({"op": "destVerify", "id": "cd34", "full": false})).unwrap();
+    assert_eq!(p.args, ["--senha-stdin", "destino", "verificar", "cd34"]);
+    let e = req(serde_json::json!({
+        "op": "destVerify", "id": "cd34", "full": true, "downloadTo": "Baixar"
+    }))
+    .err()
+    .unwrap_or_else(|| panic!("aceitou pasta relativa"));
+    assert_eq!(e.code, "ui.bad_request");
+}
+
 #[test]
 fn bad_inner_paths_and_targets_are_refused() {
     for folder in [

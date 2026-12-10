@@ -2397,3 +2397,69 @@ depois, se o usuário quiser); PATH pelo NSIS (decisão 8).
 
 **Consequências.** Riscos R125–R130. Nenhuma mudança de formato nem de
 catálogo. Testes em TESTING.md §21.
+
+## ADR-036 --- Documentação do usuário, ensaio de restauração e revisão de segurança (Fase 13c, aceito)
+
+**Contexto.** Aceite da Fase 13 (ROADMAP): matriz de testes aprovada,
+ensaio de restauração documentado, nenhuma vulnerabilidade crítica
+conhecida, procedimento de migração e rollback. Plano da 13c aprovado em
+2026-12-10.
+
+**Decisões.**
+
+1.  **Manual do usuário em Markdown** (`docs/usuario/`, 8 capítulos +
+    "Perdi o computador"), para leigo, escrito a partir das telas e da
+    CLI reais (nada descrito que não exista) e revisado contra o código.
+2.  **Ensaio de restauração automático na CI**
+    (`scripts/ensaio/ensaio-restauracao.ps1`, job Instalador): perda do
+    computador simulada (catálogo, chaves e originais apagados, repositório
+    em outro caminho), instalação do zero e recuperação **só com a chave de
+    recuperação**, com conferência byte a byte de cada snapshot, senha nova
+    pela chave e tempo medido. Só na CI: apaga dados do usuário do Windows.
+3.  **Rollback testado de verdade**: o teste do instalador instala a
+    versão anterior depois de desinstalar a nova, com os mesmos dados.
+    Procedimento completo (com a cópia prévia do catálogo) em
+    `docs/MIGRACAO_E_ROLLBACK.md`; o caso com migração de esquema vai ao
+    roteiro manual (não há versão publicada anterior).
+4.  **Roteiro de teste manual** (`docs/ROTEIRO_TESTE_MANUAL.md`) para o
+    que a CI não faz: instalador com interface (R130), rollback com
+    migração, queda de energia em VM (R122), S3 imutável na AWS (R89),
+    assinatura (R125).
+5.  **Revisão de segurança independente do código sensível**, com cada
+    achado conferido no código antes de corrigir
+    (`docs/REVISAO_SEGURANCA_13C.md`). Dois achados de severidade Alta
+    (permissões seguindo junções na entrega/devolução ao serviço; pasta
+    de dados do serviço criada antes por usuário comum), um Médio (pipe
+    ocupável por qualquer usuário) e cinco Baixos, **todos corrigidos**
+    nesta fase, com testes.
+6.  **Troca de permissões de árvore própria** (`panda_fs_windows::tree_acl`)
+    no lugar de `TreeSetNamedSecurityInfoW`: sem seguir links, recusando
+    caminho que passe por um, pastas presas sem compartilhar exclusão,
+    listagem e gravação pelo handle; hard links não tocados (avisados,
+    R131).
+7.  **Pasta de dados do serviço**: dono Administradores; a instalação
+    recusa (sem apagar) pasta que seja link ou de outro dono.
+8.  **Pipe do serviço**: prazo para o primeiro pedido, vagas por sessão do
+    Windows, espera limitada pela leitura do cliente.
+9.  **Restauração sempre em caminhos `\\?\`**: nomes reservados do
+    Windows viram arquivos comuns.
+10. **Correções na janela achadas ao escrever o manual**: conferência
+    completa e restauração de cópia SFTP/S3 pedem a pasta onde baixar
+    (antes falhavam); texto da aba Serviço corrigido.
+11. **Versão `1.0.0-rc.1` adiada** (mudança do plano): a 13c terminou com
+    três pontos que mudam o que vai na versão candidata (R45 sem aviso
+    nem revisão profissional; R134/R135, recuperação sem a janela; R124,
+    desempenho com muitos arquivos pequenos, já marcado para etapa
+    própria antes da candidata). A versão continua 0.13.0 até o usuário
+    decidir esses pontos.
+
+**Alternativas.** Manual dentro do app (rejeitada pelo usuário no plano:
+Markdown no repositório); ensaio só manual (rejeitada: a CI repete a
+cada mudança); corrigir só os achados Altos (rejeitada: os Baixos eram
+baratos e o Médio derrubava o serviço); manter `TreeSetNamedSecurityInfoW`
+conferindo links antes (rejeitada: corrida entre conferir e aplicar);
+gerar a versão candidata assim mesmo (rejeitada, decisão 11).
+
+**Consequências.** Riscos R131–R135; R45 corrigido no registro (o aviso
+citado na mitigação não existia mais). Nenhuma mudança de formato nem de
+catálogo. Testes em TESTING.md §22.

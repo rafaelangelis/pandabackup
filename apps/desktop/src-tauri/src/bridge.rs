@@ -95,6 +95,9 @@ pub enum CliRequest {
         id: String,
         full: bool,
         password: Option<String>,
+        /// Conferência completa de cópia num servidor (SFTP, S3): pasta
+        /// local vazia onde ela é baixada antes de abrir.
+        download_to: Option<String>,
     },
     DestRemove {
         id: String,
@@ -738,12 +741,23 @@ impl CliRequest {
                 let id = ident(&id)?;
                 plan(&["destino", "enviar", &id], true)
             }
-            R::DestVerify { id, full, password } => {
+            R::DestVerify {
+                id,
+                full,
+                password,
+                download_to,
+            } => {
                 let password = password.map(Zeroizing::new);
                 let id = ident(&id)?;
+                let download = download_to
+                    .map(|d| abs_path(&d, "pasta para baixar a cópia"))
+                    .transpose()?;
                 let mut a = vec!["--senha-stdin", "destino", "verificar", &id];
                 if full {
                     a.push("--completo");
+                }
+                if let Some(d) = &download {
+                    a.extend(["--baixar-em", d]);
                 }
                 with_secrets(
                     plan(&a, true),

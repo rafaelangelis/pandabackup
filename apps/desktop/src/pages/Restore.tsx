@@ -919,7 +919,9 @@ export function RestoreDialog({
   const [result, setResult] = useState<RestoreResult | null>(null);
   const copy = destinations.find((d) => d.id === source) ?? null;
   const nameProblem = folderNameProblem(name);
-  const needsDownload = copy?.kind === "sftp";
+  // SFTP e S3: a cópia é baixada inteira antes de abrir (o motor exige a
+  // pasta para os dois).
+  const needsDownload = copy !== null && copy.kind !== "folder";
   const ready =
     parent !== null &&
     nameProblem === null &&

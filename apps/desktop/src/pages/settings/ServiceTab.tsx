@@ -182,8 +182,9 @@ export function ServiceTab({
         {!s.installed ? (
           <>
             <p>
-              Sem o serviço, os backups só acontecem com esta janela aberta e
-              qualquer programa rodando como você consegue mexer neles.
+              Sem o serviço, não há backup automático: só os que você pedir
+              (“Backup agora”), e qualquer programa rodando como você consegue
+              mexer nos backups.
             </p>
             <div className="actions">
               <button

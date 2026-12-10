@@ -201,16 +201,20 @@ fn start_poll(hwnd: HWND) {
     let Some(service) = service else { return };
     let target = hwnd as isize;
     std::thread::spawn(move || {
-        let p = Box::new(poll(&service));
-        let raw = Box::into_raw(p);
-        // SAFETY: a janela é desta bandeja; se a mensagem não for postada,
-        // a caixa é liberada aqui.
-        if unsafe { PostMessageW(target as HWND, WM_POLLED, 0, raw as LPARAM) } == 0 {
-            // SAFETY: ponteiro vindo de `Box::into_raw` logo acima.
-            drop(unsafe { Box::from_raw(raw) });
+        let p = poll(&service);
+        if let Ok(mut slot) = POLLED.lock() {
+            *slot = Some(p);
         }
+        // A mensagem só avisa; o resultado fica em `POLLED`. Nunca um
+        // ponteiro na mensagem: outro programa da sessão consegue postar
+        // mensagens para esta janela (revisão de segurança 13c).
+        // SAFETY: a janela é desta bandeja.
+        unsafe { PostMessageW(target as HWND, WM_POLLED, 0, 0) };
     });
 }
+
+/// Resultado da última consulta, entregue à janela por `WM_POLLED`.
+static POLLED: std::sync::Mutex<Option<Poll>> = std::sync::Mutex::new(None);
 
 fn poll(service: &str) -> Poll {
     let mut out = String::new();
@@ -414,10 +418,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_POLLED => {
-            // SAFETY: só `start_poll` posta esta mensagem, com um
-            // `Box<Poll>` vindo de `Box::into_raw`.
-            let p = unsafe { Box::from_raw(lparam as *mut Poll) };
-            if !on_polled(*p) {
+            // Mensagem sem resultado guardado (postada por outro
+            // programa, ou repetida): ignorada.
+            let Some(p) = POLLED.lock().ok().and_then(|mut g| g.take()) else {
+                return 0;
+            };
+            if !on_polled(p) {
                 // SAFETY: janela nossa.
                 unsafe { DestroyWindow(hwnd) };
             }

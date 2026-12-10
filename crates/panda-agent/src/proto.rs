@@ -133,11 +133,19 @@ pub fn check_args(args: &[String]) -> Result<(), String> {
             return Err("argumento com caractere NUL".into());
         }
         // Opções que mudariam onde ficam os dados ou o modo do processo:
-        // quem decide isso é o serviço.
+        // quem decide isso é o serviço. `--canal*` ligaria a entrada e a
+        // saída do processo do serviço a um pipe do cliente (uso interno
+        // da janela; revisão de segurança 13c).
         let lower = a.to_ascii_lowercase();
-        if ["--data-dir", "--local"]
-            .iter()
-            .any(|f| lower == *f || lower.starts_with(&format!("{f}=")))
+        if [
+            "--data-dir",
+            "--local",
+            "--canal",
+            "--canal-pid",
+            "--canal-usuario",
+        ]
+        .iter()
+        .any(|f| lower == *f || lower.starts_with(&format!("{f}=")))
         {
             return Err(format!("a opção {a} não vale para pedidos ao serviço"));
         }
@@ -217,7 +225,14 @@ mod tests {
     #[test]
     fn data_dir_and_local_mode_cannot_come_from_the_client() {
         assert!(check_args(&["repo".into(), "list".into()]).is_ok());
-        for bad in ["--data-dir", "--DATA-DIR=C:\\x", "--local"] {
+        for bad in [
+            "--data-dir",
+            "--DATA-DIR=C:\\x",
+            "--local",
+            "--canal=x",
+            "--canal-pid",
+            "--CANAL-USUARIO=S-1-5-18",
+        ] {
             assert!(check_args(&["repo".into(), bad.into()]).is_err(), "{bad}");
         }
         assert!(check_args(&[]).is_err());

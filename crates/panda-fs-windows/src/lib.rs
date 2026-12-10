@@ -41,6 +41,7 @@ pub mod process;
 pub mod reparse;
 pub mod svc;
 pub mod token;
+pub mod tree_acl;
 pub mod usn;
 pub mod vss;
 pub mod watch;

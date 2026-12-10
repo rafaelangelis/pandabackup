@@ -215,10 +215,15 @@ Confere (Test-Path $repo) 'repositório mantido'
 $r = Invoke-Panda $fora @('repo', 'verify', $repo, '--full')
 Confere ($r.Codigo -eq 0) "repositório íntegro depois de desinstalar $($r.Erro)"
 
-Write-Host '== 7. Reinstalação sem o serviço (/SEMSERVICO)'
-$codigo = Invoke-Instalador $Novo @('/SEMSERVICO')
-Exige ($codigo -eq 0) "reinstalação terminou bem ($codigo)"
+Write-Host '== 7. Rollback: a versão ANTERIOR, sem o serviço (/SEMSERVICO), com os mesmos dados'
+# Procedimento de docs\MIGRACAO_E_ROLLBACK.md sem mudança de esquema:
+# desinstalar (nada de dados sai) e instalar a versão anterior.
+$codigo = Invoke-Instalador $Antigo @('/SEMSERVICO')
+Exige ($codigo -eq 0) "versão anterior instalada depois de desinstalar ($codigo)"
+Confere ((Versao $cli) -eq $vA) "CLI na versão anterior ($(Versao $cli))"
 Confere ($null -eq (Servico)) 'sem serviço, como pedido'
+$r = Invoke-Panda $cli @('catalog', 'verify')
+Confere ($r.Codigo -eq 0) "a versão anterior abre o catálogo $($r.Erro)"
 $r = Invoke-Panda $cli @('catalog', 'sync', $repo)
 Confere ($r.Codigo -eq 0) "catálogo sincronizado com o repositório $($r.Erro)"
 $lista = Snapshots

@@ -30,10 +30,25 @@ pub struct ChildContext {
     pub dir: Option<String>,
 }
 
+/// O usuário deste processo é uma conta virtual de serviço.
+fn runs_as_service_account() -> bool {
+    panda_fs_windows::token::process_token()
+        .and_then(|t| t.user())
+        .is_ok_and(|sid| sid.to_text().starts_with("S-1-5-80-"))
+}
+
 impl ChildContext {
     /// `None` se este processo não foi criado pelo serviço.
+    ///
+    /// As variáveis sozinhas não bastam: um processo elevado pelo UAC herda
+    /// o ambiente do usuário (`HKCU\Environment`), e um programa dele
+    /// poderia ligar o modo filho para atrapalhar a instalação ou fazer a
+    /// CLI fechar um handle qualquer como se fosse o token do cliente. Só
+    /// vale quando o processo roda numa conta de serviço (`NT SERVICE\…`,
+    /// SID S-1-5-80-…); fora dela as variáveis são ignoradas (revisão de
+    /// segurança 13c).
     pub fn from_env() -> Option<Result<Self, String>> {
-        if std::env::var(env::CHILD).ok().as_deref() != Some("1") {
+        if std::env::var(env::CHILD).ok().as_deref() != Some("1") || !runs_as_service_account() {
             return None;
         }
         Some(Self::read())
@@ -135,6 +150,13 @@ pub fn parse_control(line: &str, nonce: &str) -> Option<Control> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Os testes rodam como um usuário comum (ou administrador), nunca
+    /// numa conta de serviço: o modo filho nunca liga só pelas variáveis.
+    #[test]
+    fn a_normal_process_is_never_a_service_child() {
+        assert!(!runs_as_service_account());
+    }
 
     #[test]
     fn only_lines_with_the_right_mark_are_control() {

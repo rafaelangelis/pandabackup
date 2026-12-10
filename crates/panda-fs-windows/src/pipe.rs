@@ -36,9 +36,9 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-    WaitNamedPipeW,
+    GetNamedPipeClientSessionId, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
 };
 
 fn last() -> u32 {
@@ -307,6 +307,112 @@ impl PipeConn {
         Ok(())
     }
 
+    /// Sessão do Windows do cliente (cada usuário logado tem a sua): para
+    /// limitar pedidos por sessão sem precisar ler nada antes.
+    pub fn client_session(&self) -> Result<u32, FsError> {
+        let mut id = 0;
+        // SAFETY: handle de pipe válido.
+        if unsafe { GetNamedPipeClientSessionId(self.0, &mut id) } == 0 {
+            return Err(FsError::last_win32("GetNamedPipeClientSessionId"));
+        }
+        Ok(id)
+    }
+
+    /// Espera até haver algo para ler (ou o cliente desconectar), por no
+    /// máximo `timeout`. `Ok(false)`: o prazo acabou sem nada. Serve para o
+    /// servidor não ficar preso num cliente que conecta e não manda nada.
+    pub fn wait_readable(&self, timeout: Duration) -> Result<bool, FsError> {
+        let start = Instant::now();
+        loop {
+            let mut avail = 0u32;
+            // SAFETY: handle de pipe válido; sem buffer (só a contagem).
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.0,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut avail,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let e = last();
+                // Desconectado: a leitura devolve fim (0) na hora.
+                if e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA {
+                    return Ok(true);
+                }
+                return Err(FsError::Win32 {
+                    op: "PeekNamedPipe",
+                    code: e,
+                });
+            }
+            if avail > 0 {
+                return Ok(true);
+            }
+            if start.elapsed() >= timeout {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Desconecta sem esperar o cliente ler (cliente que não respondeu a
+    /// tempo: esperar por ele prenderia esta thread para sempre).
+    pub fn abandon(&mut self) {
+        // SAFETY: handle de pipe válido.
+        unsafe { DisconnectNamedPipe(self.0) };
+    }
+
+    /// Como [`Self::finish`], mas espera o cliente ler por no máximo
+    /// `timeout`: um cliente que nunca lê não prende a thread do servidor
+    /// (a espera é cancelada com `CancelSynchronousIo`).
+    pub fn finish_within(&mut self, timeout: Duration) {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::IO::CancelSynchronousIo;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+        let mut thread: HANDLE = ptr::null_mut();
+        // SAFETY: pseudo-handles do processo e da thread atuais; a cópia
+        // real vai para `thread` e é fechada pelo vigia.
+        let dup = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                GetCurrentThread(),
+                GetCurrentProcess(),
+                &mut thread,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if dup == 0 {
+            // Sem como vigiar: não espera o cliente (melhor perder a
+            // resposta do que prender a thread).
+            self.abandon();
+            return;
+        }
+        let raw = thread as usize;
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if matches!(
+                wait.recv_timeout(timeout),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                // SAFETY: handle real da thread, vivo até o CloseHandle
+                // abaixo; cancela só E/S síncrona pendente dela.
+                unsafe { CancelSynchronousIo(raw as HANDLE) };
+            }
+            // SAFETY: cópia nossa, fechada uma vez.
+            unsafe { CloseHandle(raw as HANDLE) };
+        });
+        // SAFETY: handle de pipe válido.
+        unsafe { FlushFileBuffers(self.0) };
+        let _ = done.send(());
+        let _ = watchdog.join();
+        // SAFETY: handle de pipe válido.
+        unsafe { DisconnectNamedPipe(self.0) };
+    }
+
     /// Espera o outro lado ler tudo e desconecta (servidor).
     pub fn finish(&mut self) {
         // SAFETY: handle de pipe válido.
@@ -402,6 +508,40 @@ mod tests {
         s.write_all(b"tchau").unwrap();
         s.finish();
         assert_eq!(&client.join().unwrap(), b"tchau");
+    }
+
+    /// Cliente que conecta e não manda nada, ou que não lê a resposta: o
+    /// servidor desiste no prazo em vez de ficar preso (revisão 13c).
+    #[test]
+    fn a_silent_or_deaf_client_does_not_hold_the_server() {
+        let name = unique();
+        let mut l = PipeListener::new(&name, &only_me_and_system()).unwrap();
+        let n2 = name.clone();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let mut c = PipeConn::connect(&n2, Duration::from_secs(5)).unwrap();
+            // Fica calado até o servidor desistir de esperar.
+            wait.recv().unwrap();
+            c.write_all(b"oi").unwrap();
+            // E nunca lê a resposta; só desconecta no fim do teste.
+            wait.recv().ok();
+        });
+        let mut s = l.accept().unwrap();
+        // Mesma sessão do Windows que este processo (o cliente é ele).
+        assert!(s.client_session().is_ok());
+        let t = Instant::now();
+        assert!(!s.wait_readable(Duration::from_millis(300)).unwrap());
+        assert!(t.elapsed() >= Duration::from_millis(300));
+        go.send(()).unwrap();
+        assert!(s.wait_readable(Duration::from_secs(5)).unwrap());
+        let mut got = [0u8; 2];
+        s.read_exact(&mut got).unwrap();
+        s.write_all(b"resposta que ninguem le").unwrap();
+        let t = Instant::now();
+        s.finish_within(Duration::from_millis(500));
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        drop(go);
+        client.join().unwrap();
     }
 
     #[test]

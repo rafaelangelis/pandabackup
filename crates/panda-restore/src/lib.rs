@@ -356,7 +356,7 @@ fn run(
     let partial = prepare_destination(repo, req.destination)?;
     let mut job = Job {
         repo,
-        partial: partial.clone(),
+        partial: verbatim(&partial)?,
         created_dirs: HashSet::new(),
         report: RestoreReport {
             snapshot_id: req.snapshot_id.to_owned(),
@@ -540,6 +540,26 @@ fn prepare_destination(repo: &Repository, dest: &Path) -> Result<PathBuf, Restor
         .map_err(|e| RestoreError::io("criar pasta parcial", e))?;
     refuse_reparse(&partial)?;
     Ok(partial)
+}
+
+/// Caminho na forma `\\?\` (o Windows não interpreta nada): nomes do
+/// manifest como `CON`, `NUL`, `COM1` ou terminados em ponto ou espaço
+/// viram arquivos com esse nome, e não o console, o "nada" ou outro
+/// arquivo (revisão de segurança 13c).
+fn verbatim(path: &Path) -> Result<PathBuf, RestoreError> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let abs = std::path::absolute(path).map_err(|e| RestoreError::io("normalizar caminho", e))?;
+    let units: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    if units.starts_with(&w(r"\\?\")) {
+        return Ok(abs);
+    }
+    let out = if let Some(unc) = units.strip_prefix(w(r"\\").as_slice()) {
+        [w(r"\\?\UNC\"), unc.to_vec()].concat()
+    } else {
+        [w(r"\\?\"), units].concat()
+    };
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&out)))
 }
 
 fn refuse_reparse(path: &Path) -> Result<(), RestoreError> {

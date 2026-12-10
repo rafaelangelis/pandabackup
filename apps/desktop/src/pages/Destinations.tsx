@@ -1,5 +1,5 @@
 import { useState, type SyntheticEvent } from "react";
-import { api } from "../api";
+import { api, describeError } from "../api";
 import type { CliRequest } from "../bindings/CliRequest";
 import type {
   CopyCheck,
@@ -59,11 +59,26 @@ export function Destinations() {
   };
   const verify = async (d: Destination, full: boolean) => {
     setResult(null);
+    // A conferência completa de uma cópia num servidor (SFTP, S3) baixa a
+    // cópia inteira numa pasta local vazia antes de abrir.
+    let downloadTo: string | null = null;
+    if (full && d.kind !== "folder") {
+      try {
+        downloadTo = await api.pickFolder(
+          "Pasta vazia para baixar a cópia (conferência completa)",
+        );
+      } catch (e: unknown) {
+        op.setError(describeError(e));
+        return;
+      }
+      if (!downloadTo) return;
+    }
     const r = await op.run((password) => ({
       op: "destVerify",
       id: d.id,
       full,
       password: full ? password : null,
+      downloadTo,
     }));
     if (r) {
       const c = r.data as CopyCheck;

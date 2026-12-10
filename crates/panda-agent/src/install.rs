@@ -91,6 +91,53 @@ pub struct Installed {
     pub warnings: Vec<String>,
 }
 
+/// Recusa uma pasta de dados que seja link ou que pertença a quem não é
+/// administrador. Não apaga nada: quem decide é um administrador.
+fn check_data_dir(base: &Path) -> Result<(), InstallError> {
+    if !base.exists() && !panda_fs_windows::reparse::is_reparse_point(base).unwrap_or(true) {
+        return Ok(());
+    }
+    if panda_fs_windows::reparse::is_reparse_point(base)
+        .map_err(|e| failed("conferir a pasta de dados")(e.to_string()))?
+    {
+        return Err(failed("conferir a pasta de dados")(format!(
+            "{} é um link (junção ou link simbólico); por segurança nada foi instalado. Um administrador deve conferir e remover o link",
+            base.display()
+        )));
+    }
+    if let Some(owner) = panda_fs_windows::tree_acl::foreign_owner(base)
+        .map_err(|e| failed("conferir a pasta de dados")(e.to_string()))?
+    {
+        return Err(failed("conferir a pasta de dados")(format!(
+            "{} já existe e pertence a {owner}, que não é administrador; por segurança nada foi instalado. Ela pode ter sido criada por outro usuário para mexer no serviço: um administrador deve conferir o conteúdo e removê-la",
+            base.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Permissões da pasta de dados (SYSTEM, Administradores e o serviço) e
+/// dono = Administradores, em tudo dentro dela.
+fn protect_data_dir(
+    base: &Path,
+    service_sid: &panda_fs_windows::token::Sid,
+) -> Result<(), InstallError> {
+    // Arquivos que o serviço deixou só para ele (o catálogo dele): o
+    // administrador só os alcança com os direitos de backup e restauração.
+    for p in [
+        "SeBackupPrivilege",
+        "SeRestorePrivilege",
+        "SeTakeOwnershipPrivilege",
+    ] {
+        let _ = panda_fs_windows::token::enable_privilege(p);
+    }
+    let admins = panda_fs_windows::token::Sid::administrators()
+        .map_err(|e| failed("proteger a pasta de dados")(e.to_string()))?;
+    svc::reset_tree_security(base, &svc::service_data_sddl(service_sid), Some(&admins))
+        .map_err(|e| failed("proteger a pasta de dados")(e.to_string()))?;
+    Ok(())
+}
+
 /// Instala e inicia o serviço com uma cópia de `exe`.
 pub fn install(name: &str, exe: &Path) -> Result<Installed, InstallError> {
     if !valid_name(name) {
@@ -102,6 +149,11 @@ pub fn install(name: &str, exe: &Path) -> Result<Installed, InstallError> {
     if svc::service_exists(name).map_err(|e| failed("consultar serviço")(e.to_string()))? {
         return Err(InstallError::AlreadyInstalled(name.into()));
     }
+    // 0. A pasta de dados, se já existe, tem de ser de um administrador e
+    // não pode ser link: em %ProgramData% um usuário comum cria pastas, e
+    // quem é dono muda as permissões depois (revisão de segurança 13c).
+    let base = service_base(name).map_err(|e| failed("pasta de dados")(e.to_string()))?;
+    check_data_dir(&base)?;
     // 1. Executável numa pasta só de administradores.
     let dir = install_dir(name).map_err(|e| failed("pasta de programas")(e.to_string()))?;
     std::fs::create_dir_all(&dir).map_err(|e| failed("criar pasta do programa")(e.to_string()))?;
@@ -148,11 +200,10 @@ pub fn install(name: &str, exe: &Path) -> Result<Installed, InstallError> {
         svc::lookup_account(&account).map_err(|e| failed("conta do serviço")(e.to_string()))?;
     svc::grant_right(&sid, "SeBackupPrivilege")
         .map_err(|e| failed("dar o direito de backup")(e.to_string()))?;
-    // 4. Dados do serviço.
-    let base = service_base(name).map_err(|e| failed("pasta de dados")(e.to_string()))?;
+    // 4. Dados do serviço (dono: Administradores).
     std::fs::create_dir_all(&base).map_err(|e| failed("criar pasta de dados")(e.to_string()))?;
-    svc::reset_tree_security(&base, &svc::service_data_sddl(&sid), None)
-        .map_err(|e| failed("proteger a pasta de dados")(e.to_string()))?;
+    check_data_dir(&base)?;
+    protect_data_dir(&base, &sid)?;
     // 5. Início.
     service
         .start::<&str>(&[])

@@ -432,3 +432,35 @@ fn phase_3_repository_v2_still_lists_verifies_and_restores() {
     assert_eq!(std::fs::read(dest.join("novo.txt")).unwrap(), b"novo");
     assert!(!dest.join("日本語 ✓.txt").exists());
 }
+
+/// Nomes que o Windows trata de forma especial fora da forma `\\?\`
+/// (dispositivos, ponto ou espaço no fim): restaurados como arquivos com
+/// esse nome, sem travar no console nem sumir no "NUL" (revisão 13c).
+#[test]
+fn reserved_device_names_and_trailing_dots_are_plain_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = new_repo(dir.path());
+    let (mut repo, _) = Repository::open(&root).unwrap();
+    let id = common::uuid_v4();
+    let mut w = repo.begin_snapshot(&id, APP).unwrap();
+    let names = ["CON", "nul.txt", "COM1", "aux", "fim.", "fim ", "x"];
+    for (i, n) in names.iter().enumerate() {
+        w.add_file(
+            vec![panda_repository::Name::Text((*n).into())],
+            &mut format!("conteúdo {i}").as_bytes(),
+        )
+        .unwrap();
+    }
+    w.commit().unwrap();
+    let dest = dir.path().join("restaurado");
+    let r = restore(&repo, &req(&id, &dest)).unwrap();
+    assert_eq!(r.files, names.len() as u64);
+    let verbatim = std::path::PathBuf::from(format!(r"\\?\{}", dest.display()));
+    for (i, n) in names.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(verbatim.join(n)).unwrap(),
+            format!("conteúdo {i}").as_bytes(),
+            "{n}"
+        );
+    }
+}

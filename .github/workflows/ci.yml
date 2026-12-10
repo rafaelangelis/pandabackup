@@ -143,7 +143,7 @@ jobs:
     # desinstalar com os backups entregues ao serviço, desinstala sem
     # apagar dados e reinstala de verdade. Job separado: mexe em Arquivos
     # de Programas, no registro e no Gerenciador de Serviços.
-    name: Instalador (gerar, instalar, atualizar, desinstalar)
+    name: Instalador (gerar, instalar, atualizar, desinstalar, ensaio)
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -207,6 +207,12 @@ jobs:
       - name: Instalar, atualizar, desinstalar e reinstalar
         shell: pwsh
         run: scripts/instalador/teste-instalacao.ps1 -Antigo "$env:RUNNER_TEMP/antigo-setup.exe" -Novo "$env:RUNNER_TEMP/novo-setup.exe" -Impressao $env:PANDA_CERT_IMPRESSAO
+
+      - name: Ensaio de restauração (perdi o computador)
+        # Fase 13c: só com o repositório e a chave de recuperação, num
+        # "computador novo" (catálogo e chaves apagados, instalação do zero).
+        shell: pwsh
+        run: scripts/ensaio/ensaio-restauracao.ps1 -Instalador "$env:RUNNER_TEMP/novo-setup.exe"
 
   cargo-deny:
     name: cargo-deny (licenças, vulnerabilidades, origens)

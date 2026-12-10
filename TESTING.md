@@ -978,3 +978,67 @@ registrado como R124; nenhuma meta de tempo foi definida.
 | Atualização do serviço (`panda-agent`, `install.rs`) | comparação de versões como SemVer (pré-lançamento, números, formatos inválidos); troca guardando a anterior e desfazendo; anterior ainda aberta (bandeja) vira outro nome; troca num lugar vazio desfeita; só as nossas sobras são reconhecidas |
 | Instalador de verdade (job "Instalador" da CI, `scripts/instalador/teste-instalacao.ps1`) | gera dois instaladores (versão atual e uma acima) assinados com um certificado de teste do runner; instala em silêncio: arquivos, versão no Windows igual à da CLI, serviço rodando na conta própria com a mesma versão, atalho, usuários comuns sem gravar na pasta, todos os executáveis assinados; catálogo, repositório cifrado, backup e entrega ao serviço; desinstalar com a entrega é recusado sem remover nada; atualização no modo passivo: CLI, registro e serviço na versão nova, serviço rodando, sem sobras, entrega e snapshots mantidos, backup pelo serviço e verificação completa; o desinstalador da atualização com interface (variável da atualização) mantém serviço e entrega; versão anterior por cima é recusada e nada muda; devolver e desinstalar: serviço, programa, registro e atalho removidos, catálogo, chaves, dados do serviço e repositório mantidos e íntegros; reinstalar com `/SEMSERVICO`: sem serviço, os 3 snapshots voltam ao catálogo e o último restaura igual; desinstalação final |
 | Geração local (`scripts/instalador/gerar.ps1`) | o instalador gera nesta máquina sem instalar nada (2026-12-10: `PANDA BACKUP_0.13.0_x64-setup.exe`); makensis só com o aviso conhecido 6040 |
+
+## 22. Fase 13c — matriz de testes da versão candidata
+
+Onde roda cada categoria do plano (§2–§9). **Suíte** = `cargo test
+--workspace` + `pnpm test` no job "Windows" da CI (cada push e pedido);
+**Agente** = job "Agente" da CI; **Instalador** = job "Instalador" da
+CI; **Robustez** = `robustez.yml` (diário às 05:00 UTC e sob pedido);
+**Manual** = `docs/ROTEIRO_TESTE_MANUAL.md`.
+
+| Categoria | Onde | Detalhe |
+|---|---|---|
+| §2 Conteúdo (vazios, grandes, esparsos, Unicode, nomes longos, em uso) | Suíte; Robustez (estresse) | §10 "Backup de pasta", "Manifest v2"; 5 GiB esparso e 100 000 arquivos em §20 |
+| §3 Eventos (rename, rajadas, journal recriado, volume removido) | Suíte; Agente | §10 monitor, §18–§19 (USN); serviço no §11–§13 |
+| §4 Integridade (bit, truncar, remover, manifest, catálogo, commit, GC) | Suíte; Robustez (fuzzing) | §10 "Repositório: falhas/corrupção", "Engine"; §20 fuzzing |
+| §5 Criptografia (senha/chave erradas, alteração, re-envelope, logs) | Suíte; Robustez (fuzzing do envelope) | §10 criptografia e "Logs"; ensaio (abaixo) confere senha errada, chave de recuperação e senha nova |
+| §6 Restauração (pasta limpa, hashes, metadados) | Suíte; Robustez; Instalador | §10 restauração; §20 quedas; ensaio de restauração (abaixo) |
+| §7 Quedas em cada etapa | Suíte (pontos do protocolo, quedas sorteadas); Robustez (60 rodadas, disco cheio); **Manual** (energia, R122) | §10 "Quedas reais", §20 |
+| §8 Desempenho | Robustez (linhas `MEDIDA`) | §20; números só os medidos (R124 aberto) |
+| §9 Dependências auditadas | CI (`cargo-deny`, `pnpm audit --prod`) | licenças, vulnerabilidades e origens |
+| §9 Logs sem segredos | Suíte | §10 "Logs", "CLI (ponta a ponta)" |
+| §9 Formato e migrações documentados | Suíte (checksums congelados, fixtures de fases antigas) | DATABASE.md §8.4, REPOSITORY_FORMAT.md, `docs/MIGRACAO_E_ROLLBACK.md` |
+| §9 Instalador/atualizador | Instalador; **Manual** (interface, R130) | §21; rollback para a versão anterior (passo 7 do teste) |
+| §9 Restore drill | Instalador (ensaio); **Manual** (AWS, Fase 11b) | abaixo; `docs/usuario/perdi-o-computador.md` |
+| Serviço do Windows | Agente | §11–§13 |
+| Interface | Suíte (frontend) | §10 "Interface", §14–§17 |
+
+**Ensaio de restauração** (`scripts/ensaio/ensaio-restauracao.ps1`, job
+"Instalador", só na CI porque apaga o catálogo e as chaves do usuário
+do Windows): instala, cria repositório cifrado, dois backups (o segundo
+com arquivo novo e um apagado) e anota a chave de recuperação mostrada
+na criação; desinstala, **apaga** `%LOCALAPPDATA%\PandaBackup` e a pasta
+de origem e muda o repositório de caminho (disco externo noutro
+computador); instala do zero, `catalog sync` só com a chave de
+recuperação, senha errada recusada, verificação completa, restaura os
+dois snapshots e confere que cada um é exatamente a pasta do seu
+momento; define senha nova com a chave (`repo senha redefinir`): a nova
+abre, a antiga não, a chave continua abrindo. Linha `MEDIDA` com o tempo
+da recuperação completa.
+
+**Rollback** (passo 7 de `teste-instalacao.ps1`): depois de desinstalar
+a versão nova, instala a **anterior** sem o serviço; ela abre o catálogo
+(`catalog verify`), sincroniza e restaura igual.
+
+**O que fica manual antes da 1.0** (roteiro): instalador com interface
+(R130), rollback com migração de catálogo (sem versão anterior publicada
+até a 1.0), queda de energia em VM (R122), S3 imutável na AWS (R89,
+Fase 11b), assinatura com certificado real (R125).
+
+**Testes novos da revisão de segurança e das correções (13c):**
+
+| Área | O que é testado |
+|---|---|
+| Permissões de árvore (`panda-fs-windows`, `tree_acl.rs`) | entradas herdadas calculadas como o Windows (pasta e arquivo, OI/CI, recusa de SDDL que não sabe calcular); árvore com topo protegido e filhos herdados; junção no topo recusada sem tocar o destino; junção num ancestral recusada; junção e hard link dentro da árvore nunca seguidos (destinos intactos, listados no relatório, o próprio link protegido); arquivo sozinho; donos aceitos para pasta do sistema |
+| Pipe (`pipe.rs`) | cliente calado: o servidor desiste no prazo; cliente que não lê: a espera da leitura termina no limite; sessão do cliente identificada |
+| Serviço (`panda-agent`) | `--canal`, `--canal-pid`, `--canal-usuario` recusados nos pedidos; processo comum nunca é "filho do serviço" |
+| Restauração (`panda-restore`) | `CON`, `nul.txt`, `COM1`, `aux`, `fim.` e `fim ` restaurados como arquivos com o conteúdo certo |
+| Janela | conferência completa de cópia SFTP e S3 pede a pasta (cancelar não roda nada; a pasta vai no pedido); restaurar de cópia SFTP e S3 pede onde baixar; ponte manda `--baixar-em` na conferência completa e recusa pasta relativa |
+| Instalador e serviço de verdade (CI, jobs Agente e Instalador) | entrega, devolução e instalação do serviço passam pela troca de permissões nova |
+
+**Resultado na CI** (2026-12-10, run 48614821937, `windows-latest`): os
+quatro jobs verdes. Ensaio de restauração: todas as conferências;
+`MEDIDA recuperação completa (instalar, sincronizar, verificar, restaurar
+2 snapshots): 3.1 s` (61 arquivos pequenos; não é medida de desempenho
+geral, ver R124). Rollback para a versão anterior: todas as conferências.

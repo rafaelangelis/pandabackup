@@ -7,20 +7,13 @@ use crate::FsError;
 use crate::token::Sid;
 use std::path::Path;
 use std::ptr;
-use windows_sys::Win32::Foundation::{GetLastError, HLOCAL, LocalFree};
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Security::Authentication::Identity::{
     LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING, LsaAddAccountRights, LsaClose,
     LsaNtStatusToWinError, LsaOpenPolicy, LsaRemoveAccountRights, POLICY_CREATE_ACCOUNT,
     POLICY_LOOKUP_NAMES,
 };
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ProgressInvokeNever, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SetNamedSecurityInfoW, TREE_SEC_INFO_RESET, TreeSetNamedSecurityInfoW,
-};
-use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, LookupAccountNameW,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-};
+use windows_sys::Win32::Security::LookupAccountNameW;
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
     SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
@@ -279,95 +272,18 @@ pub fn revoke_all_rights(account: &Sid) -> Result<(), FsError> {
 }
 
 /// Aplica `sddl` (DACL protegida) a uma pasta e **a tudo dentro dela**
-/// (substitui as permissões dos arquivos pelas herdadas), e o dono, se
-/// dado. Usado na adoção do repositório pelo serviço e na devolução.
-/// Exige administrador (direito de restaurar/tomar posse ligados).
-pub fn reset_tree_security(dir: &Path, sddl: &str, owner: Option<&Sid>) -> Result<(), FsError> {
-    let wsddl = w(sddl)?;
-    let path = crate::wide::path_to_wide(dir)?;
-    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: texto terminado em NUL; `sd` recebe LocalAlloc.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wsddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(FsError::last_win32(
-            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
-        ));
-    }
-    struct Free(PSECURITY_DESCRIPTOR);
-    impl Drop for Free {
-        fn drop(&mut self) {
-            // SAFETY: memória do sistema.
-            unsafe { LocalFree(self.0 as HLOCAL) };
-        }
-    }
-    let _free = Free(sd);
-    let mut present = 0;
-    let mut defaulted = 0;
-    let mut dacl: *mut ACL = ptr::null_mut();
-    // SAFETY: descritor válido.
-    if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) } == 0
-        || present == 0
-    {
-        return Err(FsError::last_win32("GetSecurityDescriptorDacl"));
-    }
-    let mut info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-    let owner_ptr = match owner {
-        Some(o) => {
-            info |= OWNER_SECURITY_INFORMATION;
-            o.as_ptr()
-        }
-        None => ptr::null_mut(),
-    };
-    // SAFETY: caminho terminado em NUL; DACL e dono vivos até o fim.
-    let rc = unsafe {
-        TreeSetNamedSecurityInfoW(
-            path.as_ptr(),
-            SE_FILE_OBJECT,
-            info,
-            owner_ptr,
-            ptr::null_mut(),
-            dacl,
-            ptr::null(),
-            TREE_SEC_INFO_RESET,
-            None,
-            ProgressInvokeNever,
-            ptr::null(),
-        )
-    };
-    if rc != 0 {
-        return Err(FsError::Win32 {
-            op: "TreeSetNamedSecurityInfoW",
-            code: rc,
-        });
-    }
-    // O próprio topo, explicitamente (alguns sistemas de arquivos só
-    // aplicam a proteção no SetNamedSecurityInfo).
-    // SAFETY: idem.
-    let rc = unsafe {
-        SetNamedSecurityInfoW(
-            path.as_ptr(),
-            SE_FILE_OBJECT,
-            info,
-            owner_ptr,
-            ptr::null_mut(),
-            dacl,
-            ptr::null(),
-        )
-    };
-    if rc != 0 {
-        return Err(FsError::Win32 {
-            op: "SetNamedSecurityInfoW",
-            code: rc,
-        });
-    }
-    Ok(())
+/// (os filhos ficam só com as entradas herdadas), e o dono, se dado. Usado
+/// na adoção do repositório pelo serviço, na devolução e na pasta de dados
+/// do serviço. Nunca segue links e recusa um caminho que passe por um
+/// (ver [`crate::tree_acl`]); o relatório lista o que ficou de fora de
+/// propósito, para o chamador avisar. Exige administrador (direito de
+/// restaurar/tomar posse ligados) quando a pasta não é do processo.
+pub fn reset_tree_security(
+    dir: &Path,
+    sddl: &str,
+    owner: Option<&Sid>,
+) -> Result<crate::tree_acl::TreeReport, FsError> {
+    crate::tree_acl::apply_tree(dir, sddl, owner)
 }
 
 /// SID dentro de um SDDL (a forma `S-1-…` é aceita literalmente).

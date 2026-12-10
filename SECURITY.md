@@ -298,6 +298,23 @@ expostos a provedores. Não usar nome de arquivo como object key.
     autenticidade só pode ser conferida pelo SHA-256 publicado com o
     instalador (R125). A senha do certificado vai só para o signtool.
 
+### 7.6 Revisão de segurança da versão candidata (Fase 13c, ADR-036)
+
+Relatório completo em `docs/REVISAO_SEGURANCA_13C.md`. Mudanças:
+
+- Entrega e devolução dos backups ao serviço, pasta de dados do serviço
+  e criação de repositório pelo serviço trocam permissões com
+  `tree_acl`: nunca seguem links, recusam caminho que passe por um,
+  prendem cada pasta enquanto a percorrem e gravam pelo handle.
+- `%ProgramData%\PandaBackup` tem dono Administradores; a instalação
+  recusa pasta pré-existente de outro dono ou que seja link.
+- Pipe do serviço: 10 s para o primeiro pedido, 8 vagas por sessão do
+  Windows (64 conexões no total), espera de leitura do cliente limitada
+  a 30 s.
+- Modo filho do serviço só em conta de serviço; `--canal*` recusado nos
+  pedidos ao serviço; bandeja sem ponteiro em mensagem de janela.
+- Restauração em caminhos `\\?\` (nomes de dispositivo como arquivos).
+
 ## 8. Ransomware e imutabilidade
 
 Detecção por anomalias é heurística, não antivírus. Permitir pausa,

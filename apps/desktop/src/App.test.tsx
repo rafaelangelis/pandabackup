@@ -395,8 +395,37 @@ describe("Destinos", () => {
       id: DEST.id,
       full: false,
       password: null,
+      downloadTo: null,
     });
   });
+
+  it.each(["sftp", "s3"])(
+    "conferência completa de cópia %s pede onde baixar; cancelar não roda nada",
+    async (kind) => {
+      state.handler = defaultHandler({
+        destList: () => [{ ...DEST, kind, location: "srv:/backup" }],
+        destVerify: () => ({
+          notYetSent: [],
+          sizeMismatch: [],
+          corrupt: [],
+          keysOutdated: [],
+          snapshotsOnCopy: 1,
+        }),
+      });
+      const user = await open();
+      const full = screen.getByRole("button", { name: "Conferir completo" });
+      pick.mockResolvedValueOnce(null);
+      await user.click(full);
+      expect(state.calls.some((c) => c.op === "destVerify")).toBe(false);
+      pick.mockResolvedValueOnce("D:\\Baixar");
+      await user.click(full);
+      await screen.findByText(/Cópia em dia|íntegra/);
+      expect(state.calls.find((c) => c.op === "destVerify")).toMatchObject({
+        full: true,
+        downloadTo: "D:\\Baixar",
+      });
+    },
+  );
 
   it("cadastra destino S3 só com os campos completos", async () => {
     const user = await open();
@@ -759,55 +788,61 @@ describe("Restaurar", () => {
     });
   });
 
-  it("excluídos restauram a última versão; cópia SFTP pede onde baixar", async () => {
-    backend({
-      destList: () => [
-        { ...DEST, id: "abcd", kind: "sftp", location: "srv:/backup" },
-      ],
-      historyDeleted: () => [
-        {
-          origin: { line, relText: "" },
-          deleted: [
-            {
-              path: "sub\\velho.txt",
-              deletedAt: SNAP.committedAt,
-              deletedInSnapshot: SNAP.id,
-              lastVersion: change(
-                "sub\\velho.txt",
-                "added",
-                OLD,
-                "2026-12-07T10:00:00Z",
-              ),
-            },
-          ],
-        },
-      ],
-    });
-    pick.mockResolvedValue("D:\\Volta");
-    const user = await open();
-    await user.click(screen.getByRole("tab", { name: "Arquivos excluídos" }));
-    const item = (await screen.findByText("sub\\velho.txt")).closest("li");
-    if (!item) throw new Error("sem item");
-    await user.click(within(item).getByRole("button", { name: "Restaurar" }));
-    const r = await screen.findByRole("dialog", { name: "Restaurar" });
-    const [where] = within(r).getAllByRole("button", { name: "Escolher…" });
-    if (!where) throw new Error("sem botão");
-    await user.click(where);
-    await user.selectOptions(within(r).getByLabelText("Restaurar de"), "abcd");
-    const go = within(r).getByRole("button", { name: "Restaurar" });
-    expect(disabled(go)).toBe(true);
-    const picks = within(r).getAllByRole("button", { name: "Escolher…" });
-    const download = picks[1];
-    if (!download) throw new Error("sem botão");
-    await user.click(download);
-    expect(disabled(go)).toBe(false);
-    await user.click(go);
-    await within(r).findByText(/Pronto:/);
-    expect(state.calls.find((c) => c.op === "restore")).toMatchObject({
-      snapshot: OLD,
-      path: ["sub", "velho.txt"],
-      copy: "abcd",
-      downloadTo: "D:\\Volta",
-    });
-  });
+  it.each(["sftp", "s3"])(
+    "excluídos restauram a última versão; cópia %s pede onde baixar",
+    async (kind) => {
+      backend({
+        destList: () => [
+          { ...DEST, id: "abcd", kind, location: "srv:/backup" },
+        ],
+        historyDeleted: () => [
+          {
+            origin: { line, relText: "" },
+            deleted: [
+              {
+                path: "sub\\velho.txt",
+                deletedAt: SNAP.committedAt,
+                deletedInSnapshot: SNAP.id,
+                lastVersion: change(
+                  "sub\\velho.txt",
+                  "added",
+                  OLD,
+                  "2026-12-07T10:00:00Z",
+                ),
+              },
+            ],
+          },
+        ],
+      });
+      pick.mockResolvedValue("D:\\Volta");
+      const user = await open();
+      await user.click(screen.getByRole("tab", { name: "Arquivos excluídos" }));
+      const item = (await screen.findByText("sub\\velho.txt")).closest("li");
+      if (!item) throw new Error("sem item");
+      await user.click(within(item).getByRole("button", { name: "Restaurar" }));
+      const r = await screen.findByRole("dialog", { name: "Restaurar" });
+      const [where] = within(r).getAllByRole("button", { name: "Escolher…" });
+      if (!where) throw new Error("sem botão");
+      await user.click(where);
+      await user.selectOptions(
+        within(r).getByLabelText("Restaurar de"),
+        "abcd",
+      );
+      const go = within(r).getByRole("button", { name: "Restaurar" });
+      expect(disabled(go)).toBe(true);
+      const picks = within(r).getAllByRole("button", { name: "Escolher…" });
+      const download = picks[1];
+      if (!download) throw new Error("sem botão");
+      await user.click(download);
+      expect(disabled(go)).toBe(false);
+      await user.click(go);
+      await within(r).findByText(/Pronto:/);
+      expect(state.calls.find((c) => c.op === "restore")).toMatchObject({
+        snapshot: OLD,
+        path: ["sub", "velho.txt"],
+        copy: "abcd",
+        downloadTo: "D:\\Volta",
+      });
+    },
+  );
 });
