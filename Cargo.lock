@@ -466,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "cdc-poc"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blake3",
  "panda-repository",
@@ -2918,7 +2918,7 @@ dependencies = [
 
 [[package]]
 name = "panda-agent"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "panda-fs-windows",
  "serde",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "panda-bandeja"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "panda-agent",
  "panda-fs-windows",
@@ -2946,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "panda-catalog"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blake3",
  "panda-fs-windows",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "panda-cli"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "clap",
  "panda-agent",
@@ -2989,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "panda-config"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "panda-fs-windows",
  "serde",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "panda-crypto"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "argon2",
  "blake3",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "panda-desktop"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "getrandom 0.4.3",
  "panda-config",
@@ -3035,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "panda-engine"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blake3",
  "panda-catalog",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "panda-fs-windows"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "panda-fuzz"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "panda-agent",
  "panda-crypto",
@@ -3080,7 +3080,7 @@ dependencies = [
 
 [[package]]
 name = "panda-keystore"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "getrandom 0.4.3",
  "panda-fs-windows",
@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "panda-logging"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "regex",
  "tempfile",
@@ -3104,7 +3104,7 @@ dependencies = [
 
 [[package]]
 name = "panda-monitor"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "panda-catalog",
  "panda-crypto",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "panda-repository"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -3144,7 +3144,7 @@ dependencies = [
 
 [[package]]
 name = "panda-restore"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blake3",
  "panda-fs-windows",
@@ -3160,7 +3160,7 @@ dependencies = [
 
 [[package]]
 name = "panda-storage"
-version = "0.13.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "blake3",
  "hmac",

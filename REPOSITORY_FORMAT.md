@@ -168,6 +168,12 @@ desconhecidos → erro `repo.unsupported_format`, nada é alterado.
 
 Toda publicação: arquivo novo em `tmp\` → `FlushFileBuffers` → `MoveFileExW`
 com `MOVEFILE_WRITE_THROUGH` e **sem** substituir → releitura e conferência.
+Objetos (Fase 13e, ADR-038): a releitura é feita **antes** do rename, pelo
+mesmo handle do temporário, depois do flush; o objeto só é publicado se o
+que ficou no arquivo confere (senão o temporário é apagado e nada o
+referencia). Reabrir um arquivo recém-gravado de conteúdo cifrado faz o
+antivírus examiná-lo antes de liberar a leitura (R124). O formato não
+muda.
 
 1. Catálogo: snapshot `pending`.
 2. `journal\<snapshot>`.

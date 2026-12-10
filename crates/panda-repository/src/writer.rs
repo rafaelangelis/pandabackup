@@ -7,6 +7,7 @@ use crate::format::{
     Skipped, StreamEntry, Times,
 };
 use crate::{Chunker, Published, RepoError, Repository, StagePoints, now_utc, read_file, to_json};
+use panda_fs_windows::perf;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -236,6 +237,7 @@ impl Repository {
             }
         };
         let dest = self.paths.object(id);
+        let prepare = perf::span(perf::Stage::ObjPrepare);
         if let Some(dir) = dest.parent() {
             match std::fs::create_dir(dir) {
                 Ok(()) => {}
@@ -247,25 +249,34 @@ impl Repository {
         let len = u32::try_from(payload.len())
             .map_err(|_| RepoError::InvalidEntryPath("pedaço grande demais".into()))?;
         let limit = self.object_file_limit(len);
-        if dest.exists() {
+        let exists = dest.exists();
+        drop(prepare);
+        if exists {
+            let _s = perf::span(perf::Stage::ObjExisting);
             self.check_object(&dest, id, payload, limit)?;
             return Ok((id, false));
         }
         let bytes = match bytes {
             Some(b) => b,
-            None => self.seal_record(Kind::Object, &id.to_hex(), payload)?.0,
-        };
-        match self.publish_new(&dest, &bytes, OBJECT_POINTS)? {
-            Published::Created => {
-                // Releitura do disco: confirma que o que foi publicado é o
-                // que foi gravado antes de qualquer referência a ele.
-                let back = read_file(&dest, limit, "objeto")?;
-                match self.decode_object(id, len, &back) {
-                    Ok(got) if got == payload => Ok((id, true)),
-                    _ => Err(RepoError::VerifyAfterWrite("objeto")),
-                }
+            None => {
+                let _s = perf::span(perf::Stage::ObjSeal);
+                self.seal_record(Kind::Object, &id.to_hex(), payload)?.0
             }
+        };
+        // Releitura depois do flush, pelo mesmo handle e **antes** de
+        // publicar (Fase 13e, R124): o objeto só ganha o nome definitivo
+        // se o que ficou no arquivo é o pedaço; senão o temporário é
+        // apagado e nada referencia o objeto.
+        let (staged, back) = self.stage_new(&bytes, OBJECT_POINTS, true)?;
+        let back = back.unwrap_or_default();
+        match self.decode_object(id, len, &back) {
+            Ok(got) if got == payload => {}
+            _ => return Err(RepoError::VerifyAfterWrite("objeto")),
+        }
+        match self.finish_publish(staged, &dest, OBJECT_POINTS)? {
+            Published::Created => Ok((id, true)),
             Published::AlreadyExisted => {
+                let _s = perf::span(perf::Stage::ObjExisting);
                 self.check_object(&dest, id, payload, limit)?;
                 Ok((id, false))
             }
@@ -541,6 +552,7 @@ impl SnapshotWriter<'_> {
         &mut self,
         reader: &mut dyn Read,
     ) -> Result<Result<Content, std::io::Error>, RepoError> {
+        let _s = perf::span(perf::Stage::Capture);
         if self.chunker.is_some() {
             return self.capture_cdc(reader);
         }
@@ -734,6 +746,7 @@ impl SnapshotWriter<'_> {
     /// Publica o manifest e o registro de commit. Só retorna `Ok` com o
     /// snapshot concluído e relido do disco.
     pub fn commit(self) -> Result<CommitOutcome, RepoError> {
+        let _s = perf::span(perf::Stage::Commit);
         let repo = self.repo;
         let manifest = Manifest {
             format_version: format::MANIFEST_VERSION,

@@ -5,7 +5,9 @@
 //!
 //! Cada teste confere o resultado (restauração igual à origem, verificação
 //! completa) e imprime linhas `MEDIDA` com tempo e pico de memória do
-//! processo da CLI: são medições desta execução, sem metas inventadas. O
+//! processo da CLI: são medições desta execução, sem metas inventadas.
+//! Com o tempo por etapa (`PANDA_PERFIL=1`, Fase 13e), cada comando medido
+//! imprime também uma linha `MEDIDA <comando> / <etapa>` por etapa. O
 //! único limite conferido é o de memória ([`MEMORY_CEILING`]), contra
 //! crescimento sem controle.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
@@ -64,6 +66,7 @@ impl Lab {
             .args(["--vss", "nunca"])
             .args(args)
             .env_remove("PANDA_LOG")
+            .env("PANDA_PERFIL", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -99,6 +102,7 @@ impl Lab {
         if let Some(p) = peak {
             assert!(p < MEMORY_CEILING, "{what}: {p} bytes de memória");
         }
+        print_stages(what, &o.stderr);
         o
     }
 
@@ -123,6 +127,23 @@ impl Lab {
                 )
             })
             .collect()
+    }
+}
+
+/// Linhas `MEDIDA` do tempo por etapa (a linha `{"perfil": ...}` da CLI).
+fn print_stages(what: &str, stderr: &[u8]) {
+    let text = String::from_utf8_lossy(stderr);
+    let Some(line) = text.lines().rev().find(|l| l.starts_with("{\"perfil\"")) else {
+        return;
+    };
+    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+    for st in v["perfil"].as_array().unwrap() {
+        eprintln!(
+            "MEDIDA {what} / {}: {:.2} s em {} vezes",
+            st["etapa"].as_str().unwrap(),
+            st["ms"].as_f64().unwrap() / 1000.0,
+            st["vezes"]
+        );
     }
 }
 

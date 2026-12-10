@@ -106,8 +106,10 @@ offset tam  campo
   alterado/chave errada" (tag) (`envelope.rs:34-38`). Não é autenticação.
 - **Gravação**: só objeto novo é comprimido e cifrado; o id vem antes
   porque entra no contexto (`crates/panda-repository/src/writer.rs:227-257`).
-  Depois de publicar, o objeto é relido e decifrado para conferir
-  (`writer.rs:258-267`).
+  Depois do flush e **antes** de publicar, o objeto é relido do
+  temporário (mesmo handle) e decifrado para conferir; só então o rename
+  (Fase 13e, ADR-038; `writer.rs`, `put_object`, e `lib.rs`,
+  `stage_new`/`finish_publish`).
 
 ### 3.1 Compressão antes da cifra
 

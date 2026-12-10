@@ -265,6 +265,7 @@ fn main() -> ExitCode {
     let result = run(&cli, &dirs);
     // Conexões de pasta de rede abertas pelo serviço (Agente B2).
     secrets::release_network();
+    report_perf();
     match result {
         Ok(code) => {
             if code == ExitCode::SUCCESS
@@ -276,6 +277,23 @@ fn main() -> ExitCode {
             code
         }
         Err((code, msg)) => fail(cli.json, code, &msg),
+    }
+}
+
+/// Tempo por etapa (R124), só com `PANDA_PERFIL=1`: uma linha JSON
+/// `{"perfil": [...]}` na saída de erros, só com somas e contagens.
+fn report_perf() {
+    if !panda_fs_windows::perf::enabled() {
+        return;
+    }
+    let stages: Vec<_> = panda_fs_windows::perf::totals()
+        .into_iter()
+        .map(|t| serde_json::json!({ "etapa": t.name, "vezes": t.count, "ms": t.total_ms }))
+        .collect();
+    if let Ok(line) = serde_json::to_string(&serde_json::json!({ "perfil": stages })) {
+        let mut err = std::io::stderr().lock();
+        let _ = std::io::Write::write_all(&mut err, line.as_bytes());
+        let _ = std::io::Write::write_all(&mut err, b"\n");
     }
 }
 

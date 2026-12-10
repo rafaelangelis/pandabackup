@@ -2532,3 +2532,68 @@ testado).
 registro. Nenhuma mudança de formato nem de catálogo (eventos de
 auditoria novos: `repository.opened_existing`, `copy.recovered`). Testes
 em TESTING.md §23.
+
+## ADR-038 --- Desempenho com muitos arquivos pequenos (Fase 13e, aceito)
+
+**Contexto.** R124: na CI, ~12,7 ms por arquivo pequeno no backup e
+~7,6 ms na restauração (100 000 arquivos: 21 e 13 min). Plano da 13e
+aprovado em 2026-12-10: medir antes de mexer; parar e propor se a
+solução exigir formato novo.
+
+**Decisões.**
+
+1.  **Tempo por etapa dentro do programa** (`panda_fs_windows::perf`),
+    sem dependência nova. Desligado por padrão; `PANDA_PERFIL=1` liga e a
+    CLI imprime no fim uma linha `{"perfil": [...]}` na saída de erros,
+    só com nome da etapa, contagem e tempo (nenhum caminho, nome ou
+    conteúdo; conferido por teste). O teste de estresse liga e imprime
+    uma linha `MEDIDA` por etapa.
+2.  **Causa medida.** Reabrir um arquivo recém-gravado faz o antivírus
+    do Windows examiná-lo antes de liberar a leitura. Experimento
+    isolado (executável Rust mínimo, mesma sequência temporário → flush
+    → rename → reabrir): 3,4 ms com conteúdo binário de aparência
+    aleatória (como os objetos) contra 0,24 ms com texto. Os objetos eram
+    reabertos para a conferência logo depois de publicados, e a fila do
+    antivírus atrasava até a abertura dos arquivos de origem (4,9 ms por
+    arquivo; 0,05 ms depois da correção). Na restauração, a releitura do
+    arquivo restaurado custava 4,4–5,3 ms.
+3.  **Releitura pelo mesmo handle, depois do flush.** Objeto: o
+    temporário é aberto para leitura e escrita, gravado, recebe flush e
+    é relido do começo pelo mesmo handle; só se o conteúdo confere vem o
+    rename sem substituir. Antes, a releitura vinha depois do rename: um
+    objeto que não conferisse já estava publicado (o snapshot falhava, mas
+    o arquivo ficava). Agora ele nunca é publicado (o temporário é
+    apagado). Restauração: o arquivo (e cada fluxo) é criado para leitura
+    e escrita e relido pelo mesmo handle. A garantia é a mesma de antes:
+    as duas releituras podem vir do cache do Windows (R23). O que deixa de
+    existir é a conferência depois do rename; o rename sem substituir com
+    sucesso garante que o nome definitivo é o temporário conferido.
+4.  **Sem gravação em paralelo, por enquanto.** O plano previa até 4
+    gravações ao mesmo tempo. Medido nesta máquina (SSD NVMe): o flush de
+    arquivos pequenos cai de 1,78 para 1,33 ms com 4 em paralelo (~25%);
+    o próprio NTFS enfileira os flushes. O ganho não paga o risco de
+    mudar a ordem das gravações, que é o que os testes de queda conferem.
+5.  **Sem agrupar arquivos (packs).** O que sobra por arquivo é o flush e
+    o rename com write-through de cada objeto (~2,6 ms no backup) e o
+    flush de cada arquivo restaurado (~1,5 ms). Só agrupar vários
+    arquivos pequenos num objeto diminui isso, e isso é formato novo do
+    repositório: fica como proposta separada, se o usuário quiser.
+6.  **Nada contorna o antivírus.** O programa não pede exclusões nem
+    desliga proteção; só deixa de reabrir o que acabou de gravar.
+7.  **Versão candidata `1.0.0-rc.1`** em workspace, `tauri.conf.json` e
+    `package.json` (o teste de versão única confere), com
+    `NOTAS_DA_VERSAO.md` (avisos de R45, R125, R122 e R130 no topo). O
+    instalador é gerado só nesta máquina, com o SHA-256; nada é
+    instalado aqui, nenhuma tag nem release no GitHub (publicar é decisão
+    do usuário). O teste de atualização da CI gera a "versão acima" como
+    `1.0.1`, maior que `1.0.0-rc.1` pela ordem do SemVer.
+
+**Alternativas.** Pedir ao usuário uma exclusão do antivírus para o
+repositório (rejeitada: diminui a proteção da máquina); reler pelo nome
+num segundo momento, em lote (rejeitada: o exame acontece na reabertura
+de qualquer forma); profiler externo (rejeitado: contadores próprios
+servem na CI sem instalar nada).
+
+**Consequências.** R124 reduzido (números em TESTING.md §24); R39
+atualizado. Nova ação de falha só para testes (`CorruptReadBack`).
+Nenhuma mudança de formato nem de catálogo.

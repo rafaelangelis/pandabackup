@@ -1064,3 +1064,78 @@ quatro jobs verdes; testes SFTP e S3 reais da recuperação passaram.
 Ensaio: `MEDIDA recuperação completa ... 2.8 s` e `MEDIDA recuperação só
 do servidor SFTP (baixar, abrir, restaurar 2 snapshots): 1.7 s` (61
 arquivos pequenos, servidor local; não é medida de desempenho geral).
+
+## 24. Fase 13e — desempenho com muitos arquivos pequenos (ADR-038)
+
+| Teste | O que confere |
+|---|---|
+| `panda-fs-windows` `perf` (unitários) | nomes de etapa únicos; desligado por padrão não soma nada |
+| `apps/panda-cli/tests/perfil.rs` | a linha `{"perfil": ...}` só sai com `PANDA_PERFIL=1`; só nome da etapa, contagem e tempo (nenhum nome de pasta, arquivo ou conteúdo); contagens certas no backup e na restauração; restauração igual |
+| `panda-repository` `object_that_does_not_read_back_is_never_published` | releitura corrompida (`FaultAction::CorruptReadBack`) no 2º objeto: erro `repo.verify_after_write_failed`, só o 1º objeto publicado, `tmp\` vazio, snapshot não concluído, verificação completa limpa |
+| Suítes existentes (repositório, restauração, motor, CLI, quedas) | a ordem nova (releitura antes do rename) passa em todos os pontos de falha e quedas |
+| Estresse (job de robustez) | além do tempo total, uma linha `MEDIDA <comando> / <etapa>` por etapa |
+
+**Medição nesta máquina** (2026-12-10; Windows 10, SSD NVMe, release,
+antivírus do Windows ligado; roteiro no scratchpad com 3 000 arquivos de
+10 B a 2 KiB, a mesma distribuição do estresse):
+
+| | Antes | Depois |
+|---|---|---|
+| Backup completo, formato 2 | 36,0 s (12,0 ms/arquivo) | 8,4–9,8 s (2,8–3,3 ms/arquivo) |
+| Backup completo, formato 3 | — | 10,6–11,8 s (3,5–3,9 ms/arquivo) |
+| Restauração completa, formato 2 | 22,8 s (7,6 ms/arquivo) | 7,4 s (2,45 ms/arquivo) |
+| Restauração completa, formato 3 | — | 7,3 s (2,44 ms/arquivo) |
+
+Por etapa, antes: abrir a origem 4,9 ms, reler o objeto publicado 4,2 ms,
+flush 1,5 ms (backup); reler o arquivo restaurado 5,3 ms, flush 1,5 ms
+(restauração). Depois: reler 0,02 ms (objeto) e 0,16–0,2 ms (arquivo
+restaurado); abrir a origem 0,05 ms. Sobram flush (~1,8–2,1 ms) e rename
+com write-through (~0,6 ms) de cada objeto, e o flush de cada arquivo
+restaurado (~1,5 ms).
+
+Experimentos isolados (executável Rust mínimo, 500 arquivos):
+reabrir logo depois de gravar, temporário → flush → rename → reabrir,
+0,24 ms com texto e 3,4 ms com bytes de aparência aleatória; flush de
+2 000 arquivos pequenos com 1/2/4/8 em paralelo: 1,78/1,39/1,33/1,12 ms
+por arquivo.
+
+Com 20 000 arquivos acabados de criar (formato 3): backup 8,7 ms por
+arquivo, dos quais 5,3 ms para **abrir a origem**: o antivírus examina
+cada arquivo novo na primeira leitura. Com a origem já examinada antes
+(rodadas seguintes), essa etapa custou 0,05 ms. A restauração ficou em
+2,5 ms por arquivo; `snapshot create` sem mudanças, 0,55 ms por arquivo
+(relê tudo e reaproveita os objetos).
+
+**Resultados na CI** (job de robustez, runner `windows-latest`, release,
+execução 48657801425, 2026-12-10; tudo verde: estresse, quedas
+sorteadas, fuzzing estável e guiado, disco cheio):
+
+| Caso | Antes (13a, 48560148418) | Depois |
+|---|---|---|
+| 100 000 arquivos: backup completo | 1 270 s (12,7 ms/arquivo) | 855 s (8,6 ms/arquivo), pico 402 MiB |
+| 100 000 arquivos: `snapshot create` sem mudanças | 52,5 s | 29,1 s, pico 430 MiB |
+| 100 000 arquivos: 1 000 mudanças | 72,0 s | 42,5 s |
+| 100 000 arquivos: verificação completa | 38,8 s | 23,4 s |
+| 100 000 arquivos: restauração | 759 s (7,6 ms/arquivo) | 499 s (5,0 ms/arquivo), pico 227 MiB |
+| Arquivo de 5 GiB: backup / verificação / restauração | 22,7 / 10,2 / 38,1 s | 12,3 / 5,5 / 41,6 s |
+| 300 backups pequenos | 90,2 s | 51,9 s |
+
+Por etapa no backup completo de 100 000 arquivos: flush 466 s (4,7 ms
+por objeto), rename com write-through 335 s (3,3 ms), releitura 0,8 s,
+abrir a origem 2,3 s. Na restauração: flush 420 s (4,2 ms por arquivo),
+releitura 18 s. No runner, o disco torna o flush e o rename bem mais
+caros que nesta máquina (1,8–2,1 e 0,6 ms): o ganho lá foi de ~1,5 vez,
+contra 3–4 vezes aqui. O que sobra é o custo de durabilidade por objeto
+(R39). Os tempos entre execuções do runner variam; a comparação é
+indicativa, não uma meta.
+
+**Versão candidata `1.0.0-rc.1`** (2026-12-10): teste de versão única
+(`apps/desktop/src-tauri/tests/instalador.rs`) passa; instalador gerado
+nesta máquina com `scripts/instalador/gerar.ps1` (não instalado):
+`PANDA BACKUP_1.0.0-rc.1_x64-setup.exe`, 8,3 MiB, SHA-256
+`9a9551fe2b467b1db0057d3178f2fbea5a188536cf6bc4afba7bdf301f1e0edd`
+(build local, sem assinatura; o da CI tem outro hash). O NSIS aceitou a
+versão com sufixo `-rc.1`. CI no commit da versão candidata (execução
+48658933972): os 4 jobs verdes; instalar `1.0.0-rc.1`, atualizar para
+`1.0.1`, voltar à anterior e desinstalar passaram; ensaio de restauração
+2,9 s (disco) e 1,9 s (só a cópia SFTP).

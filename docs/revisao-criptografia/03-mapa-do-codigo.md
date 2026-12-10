@@ -16,7 +16,7 @@ Workspace Rust (`Cargo.toml:1-21`). Lints do workspace: `unsafe_code =
 | `crates/panda-repository/src/lib.rs` | criação, abertura, credenciais, troca de senha/recuperação, regra de chave por tipo, anti-rebaixamento | `init_encrypted` (682), `unlock_master` (771), `open_keyset` (810), `open_with` (861), `change_password` (950), `replace_recovery_key` (990), `seal_record` (1045), `open_record` (1073), `decode_object` (1113), `recheck_key` (1163), `refuse_encrypted_traces` (1551) |
 | `crates/panda-repository/src/chunker.rs` | HMAC dos ids de pedaço, semente do CDC, divisão FastCDC | `IndexKey::chunk_id`/`cdc_seed`/`check_value` (99, 110, 105), `Chunker::new`/`cut`/`split` (138, 156, 180) |
 | `crates/panda-repository/src/codec.rs` | Zstandard antes da cifra; descompressão limitada | `encode` (12), `decode` (24) |
-| `crates/panda-repository/src/writer.rs` | gravação de objetos (id antes, cifra só se novo, releitura, comparação byte a byte) | `put_object` (227), `check_object` (278) |
+| `crates/panda-repository/src/writer.rs` | gravação de objetos (id antes, cifra só se novo, releitura antes de publicar, comparação byte a byte) | `put_object` (227), `check_object` (278) |
 | `crates/panda-repository/src/verify.rs` | verificação completa, auditoria de nonces, reconferência das chaves | `nonce_audit` (529); chamadas em 430 e 508 |
 | `crates/panda-repository/src/format.rs` | cabeçalho (JSON estrito), limites de tamanho | `RepoHeader::validate` (337), `Algorithms::v3` (293), limites (113-115) |
 | `crates/panda-repository/src/fuzzing.rs` | portas para o fuzzing (mesma leitura que o repositório faz) | 1-70 |

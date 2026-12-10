@@ -62,9 +62,9 @@ pub use writer::{AddedEntry, CapturedFile, CommitOutcome, EntryMeta, SnapshotWri
 
 use envelope::Kind;
 use fault::Faults;
-use panda_fs_windows::{FsError, lock::FileLock, reparse};
+use panda_fs_windows::{FsError, lock::FileLock, perf, reparse};
 use serde::Serialize;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1400,29 +1400,82 @@ impl Repository {
         bytes: &[u8],
         points: StagePoints,
     ) -> Result<Published, RepoError> {
+        let (staged, _) = self.stage_new(bytes, points, false)?;
+        self.finish_publish(staged, dest, points)
+    }
+
+    /// Primeira metade de [`publish_new`](Self::publish_new): grava o
+    /// temporário com flush. Com `read_back`, relê o temporário **pelo
+    /// mesmo handle** depois do flush e devolve o que leu (Fase 13e, R124:
+    /// reabrir um arquivo recém-gravado de conteúdo cifrado ou comprimido
+    /// faz o antivírus examiná-lo antes de liberar a leitura, ~3–4 ms por
+    /// objeto). Abandonar o [`Staged`] apaga o temporário.
+    pub(crate) fn stage_new(
+        &mut self,
+        bytes: &[u8],
+        points: StagePoints,
+        read_back: bool,
+    ) -> Result<(Staged, Option<Vec<u8>>), RepoError> {
         let tmp_path = self.paths.tmp.join(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let mut guard = TmpGuard {
+        let guard = TmpGuard {
             path: tmp_path.clone(),
             armed: true,
         };
+        let written = perf::span(perf::Stage::ObjTmpWrite);
+        let mut f = std::fs::OpenOptions::new()
+            .read(read_back)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| RepoError::io("criar temporário", e))?;
+        f.write_all(bytes)
+            .map_err(|e| RepoError::io("gravar temporário", e))?;
+        drop(written);
+        if let Some(p) = points.temp_written {
+            self.faults.hit(p)?;
+        }
         {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| RepoError::io("criar temporário", e))?;
-            f.write_all(bytes)
-                .map_err(|e| RepoError::io("gravar temporário", e))?;
-            if let Some(p) = points.temp_written {
-                self.faults.hit(p)?;
-            }
+            let _flush = perf::span(perf::Stage::ObjFlush);
             f.sync_all()
                 .map_err(|e| RepoError::io("flush do temporário", e))?;
         }
+        let back = if read_back {
+            let _s = perf::span(perf::Stage::ObjReadBack);
+            let mut back = Vec::with_capacity(bytes.len());
+            f.seek(std::io::SeekFrom::Start(0))
+                .and_then(|_| (&mut f).take(bytes.len() as u64 + 1).read_to_end(&mut back))
+                .map_err(|e| RepoError::io("reler temporário", e))?;
+            if let Some(p) = points.temp_written
+                && self.faults.corrupt_read_back(p)
+                && let Some(b) = back.last_mut()
+            {
+                *b ^= 0xFF;
+            }
+            Some(back)
+        } else {
+            None
+        };
+        // O handle fecha antes do rename.
+        drop(f);
+        Ok((Staged { guard }, back))
+    }
+
+    /// Segunda metade de [`publish_new`](Self::publish_new): publica o
+    /// temporário com rename sem sobrescrever (write-through).
+    pub(crate) fn finish_publish(
+        &mut self,
+        staged: Staged,
+        dest: &Path,
+        points: StagePoints,
+    ) -> Result<Published, RepoError> {
+        let mut guard = staged.guard;
         if let Some(p) = points.before_publish {
             self.faults.hit(p)?;
         }
-        match panda_fs_windows::atomic::rename_no_replace(&tmp_path, dest) {
+        let renamed = perf::span(perf::Stage::ObjRename);
+        let result = panda_fs_windows::atomic::rename_no_replace(&guard.path, dest);
+        drop(renamed);
+        match result {
             Ok(()) => guard.armed = false,
             Err(FsError::AlreadyExists) => return Ok(Published::AlreadyExisted),
             Err(e) => return Err(e.into()),
@@ -1432,6 +1485,11 @@ impl Repository {
         }
         Ok(Published::Created)
     }
+}
+
+/// Temporário gravado com flush, ainda não publicado.
+pub(crate) struct Staged {
+    guard: TmpGuard,
 }
 
 /// Remove o temporário se a publicação não chegou ao rename.

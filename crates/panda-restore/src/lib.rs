@@ -7,7 +7,8 @@
 //!    (`<destino>.panda-parcial-<id>`), nunca o próprio destino;
 //! 3. cada arquivo é montado a partir dos objetos (cada objeto conferido pelo
 //!    envelope e pelo identificador), gravado, recebe flush, é **relido do
-//!    disco** e comparado com o BLAKE3 do manifest;
+//!    arquivo** (pelo mesmo handle, depois do flush; Fase 13e, R124) e
+//!    comparado com o BLAKE3 do manifest;
 //! 4. manifest v4: fluxos alternativos (conferidos como o conteúdo) e
 //!    hard links entre os itens restaurados juntos;
 //! 5. datas e atributos suportados são aplicados (pastas por último);
@@ -20,15 +21,15 @@
 //! Nada existente é sobrescrito: o destino não pode existir e cada arquivo
 //! é criado com `create_new`.
 
-use panda_fs_windows::FsError;
 use panda_fs_windows::ntfs::{self, SecurityApplied};
 use panda_fs_windows::token::{as_client, as_client_io};
+use panda_fs_windows::{FsError, perf};
 use panda_repository::format::Segment;
 use panda_repository::format::{self, display_path, path_key};
 use panda_repository::{Entry, Id, Name, RepoError, Repository, SkipReason, Times, VerifyLevel};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(any(test, feature = "fault-injection"))]
@@ -234,6 +235,9 @@ impl Faults {
                         return Err(RestoreError::FaultInjected(point.name()));
                     }
                     FaultAction::Crash => std::process::exit(CRASH_EXIT_CODE),
+                    // Só vale para objetos do repositório (gravação); aqui
+                    // não há o que corromper: plano ignorado.
+                    FaultAction::CorruptReadBack => self.plan = None,
                 }
             }
         }
@@ -429,6 +433,7 @@ fn run(
     // 5. Metadados das pastas por último (gravar dentro delas muda as datas),
     //    das mais fundas para as mais rasas.
     for (path, entry) in dirs.iter().rev() {
+        let _s = perf::span(perf::Stage::RestoreDirs);
         job.apply_metadata(path, entry);
     }
     // 6. Permissões, só com o pedido: das pastas mais rasas para as mais
@@ -619,54 +624,56 @@ impl Job<'_> {
     fn write_file(&mut self, path: &Path, entry: &Entry) -> Result<(), RestoreError> {
         let display = entry.display_path();
         let expected = entry.content_hash.as_deref().unwrap_or_default();
-        {
+        // O handle fecha no fim do bloco, antes de fluxos e datas.
+        let size = {
+            let created = perf::span(perf::Stage::RestoreCreate);
             let mut f = as_client_io(|| {
                 std::fs::OpenOptions::new()
+                    .read(true)
                     .write(true)
                     .create_new(true)
                     .open(path)
             })
             .map_err(|e| RestoreError::io("criar arquivo", e))?;
+            drop(created);
             let mut hasher = blake3::Hasher::new();
             let mut size: u64 = 0;
             for seg in &entry.segments {
                 let id = Id::parse(&seg.object_id)
                     .ok_or_else(|| RestoreError::ContentMismatch(display.clone()))?;
+                let read = perf::span(perf::Stage::RestoreObjRead);
                 let data = self.repo.read_object(id, seg.len)?;
+                drop(read);
                 hasher.update(&data);
                 size += data.len() as u64;
+                let _w = perf::span(perf::Stage::RestoreWrite);
                 f.write_all(&data)
                     .map_err(|e| RestoreError::io("gravar arquivo", e))?;
             }
-            f.sync_all()
-                .map_err(|e| RestoreError::io("flush do arquivo", e))?;
+            {
+                let _flush = perf::span(perf::Stage::RestoreFlush);
+                f.sync_all()
+                    .map_err(|e| RestoreError::io("flush do arquivo", e))?;
+            }
             if size != entry.size || hasher.finalize().to_hex().as_str() != expected {
                 return Err(RestoreError::ContentMismatch(display));
             }
-        }
-        // Releitura do disco (pode vir do cache do Windows): confere o que de
-        // fato ficou no arquivo, não o que o programa achou que gravou.
-        let mut f = as_client_io(|| std::fs::File::open(path))
-            .map_err(|e| RestoreError::io("reler arquivo", e))?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; REREAD_BUF];
-        let mut size: u64 = 0;
-        loop {
-            let n = match f.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(RestoreError::io("reler arquivo", e)),
-            };
-            hasher.update(&buf[..n]);
-            size += n as u64;
-        }
-        drop(f);
-        if size != entry.size || hasher.finalize().to_hex().as_str() != expected {
-            return Err(RestoreError::ContentMismatch(display));
-        }
+            // Releitura depois do flush (pode vir do cache do Windows):
+            // confere o que de fato ficou no arquivo, não o que o programa
+            // achou que gravou. Pelo mesmo handle: reabrir um arquivo
+            // recém-gravado faz o antivírus examiná-lo antes (R124).
+            let _reread = perf::span(perf::Stage::RestoreReread);
+            let (size, hash) = reread(&mut f).map_err(|e| RestoreError::io("reler arquivo", e))?;
+            if size != entry.size || hash.to_hex().as_str() != expected {
+                return Err(RestoreError::ContentMismatch(display));
+            }
+            size
+        };
         // Fluxos antes das datas: gravar um fluxo muda a data de modificação.
+        let streams = perf::span(perf::Stage::RestoreStreams);
         self.write_streams(path, entry)?;
+        drop(streams);
+        let _meta = perf::span(perf::Stage::RestoreMeta);
         self.apply_metadata(path, entry);
         self.report.files += 1;
         self.report.bytes_verified += size;
@@ -721,6 +728,7 @@ impl Job<'_> {
             let sp = ntfs::stream_path(path, &st.name.units());
             let created = as_client_io(|| {
                 std::fs::OpenOptions::new()
+                    .read(true)
                     .write(true)
                     .create_new(true)
                     .open(&sp)
@@ -734,18 +742,17 @@ impl Job<'_> {
                     continue;
                 }
             };
-            self.write_verified(f, &sp, &st.segments, st.size, &st.content_hash, &shown)?;
+            self.write_verified(f, &st.segments, st.size, &st.content_hash, &shown)?;
             self.report.streams += 1;
         }
         Ok(())
     }
 
-    /// Grava os pedaços num arquivo já criado, confere, faz flush e relê do
-    /// disco conferindo de novo.
+    /// Grava os pedaços num arquivo já criado (para leitura e escrita),
+    /// confere, faz flush e relê pelo mesmo handle conferindo de novo.
     fn write_verified(
         &self,
         mut f: std::fs::File,
-        path: &Path,
         segments: &[Segment],
         expected_size: u64,
         expected: &str,
@@ -764,26 +771,11 @@ impl Job<'_> {
         }
         f.sync_all()
             .map_err(|e| RestoreError::io("flush do fluxo", e))?;
-        drop(f);
         if size != expected_size || hasher.finalize().to_hex().as_str() != expected {
             return Err(RestoreError::ContentMismatch(shown.to_owned()));
         }
-        let mut f = as_client_io(|| std::fs::File::open(path))
-            .map_err(|e| RestoreError::io("reler fluxo", e))?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; REREAD_BUF];
-        let mut size: u64 = 0;
-        loop {
-            let n = match f.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(RestoreError::io("reler fluxo", e)),
-            };
-            hasher.update(&buf[..n]);
-            size += n as u64;
-        }
-        if size != expected_size || hasher.finalize().to_hex().as_str() != expected {
+        let (size, hash) = reread(&mut f).map_err(|e| RestoreError::io("reler fluxo", e))?;
+        if size != expected_size || hash.to_hex().as_str() != expected {
             return Err(RestoreError::ContentMismatch(shown.to_owned()));
         }
         Ok(())
@@ -841,6 +833,26 @@ impl Job<'_> {
             ));
         }
     }
+}
+
+/// Relê do começo, pelo mesmo handle, um arquivo gravado e com flush:
+/// tamanho e BLAKE3 do que ficou nele.
+fn reread(f: &mut std::fs::File) -> std::io::Result<(u64, blake3::Hash)> {
+    f.seek(std::io::SeekFrom::Start(0))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; REREAD_BUF];
+    let mut size: u64 = 0;
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((size, hasher.finalize()))
 }
 
 /// Diferença entre 1601-01-01 (FILETIME) e 1970-01-01, em 100 ns.

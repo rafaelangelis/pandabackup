@@ -355,6 +355,54 @@ fn corrupt_existing_object_is_never_overwritten() {
 
 // ---------------------------------------------------- falhas e recuperação
 
+/// Fase 13e: a releitura do objeto acontece antes de publicar. Se o que
+/// ficou no temporário não confere, o objeto não ganha nome definitivo, o
+/// temporário some e o snapshot não é concluído.
+#[test]
+fn object_that_does_not_read_back_is_never_published() {
+    let (_d, root) = new_repo();
+    let (mut repo, _) = Repository::open(&root).unwrap();
+    let before = snapshot(&mut repo, &[("base", b"base")]);
+    let objects_before = object_files(&repo);
+    repo.set_fault_plan(Some(FaultPlan {
+        point: FaultPoint::ObjectTempWritten,
+        skip: 1,
+        action: FaultAction::CorruptReadBack,
+    }));
+    let id = sid();
+    let mut w = repo.begin_snapshot(&id, APP).unwrap();
+    // 1º objeto passa (skip 1); o 2º é corrompido na releitura.
+    w.add_file(name("um"), &mut &b"primeiro"[..]).unwrap();
+    let err = w.add_file(name("dois"), &mut &b"segundo"[..]).unwrap_err();
+    assert_eq!(err.code(), "repo.verify_after_write_failed", "{err}");
+    w.abandon().unwrap();
+    let after = object_files(&repo);
+    assert_eq!(after.len(), objects_before.len() + 1, "só o 1º publicado");
+    assert!(
+        read_dir(&repo.paths().tmp).unwrap().is_empty(),
+        "temporário removido"
+    );
+    assert!(!committed_ids(&repo).contains(&id));
+    assert!(committed_ids(&repo).contains(&before));
+    drop(repo);
+    let (repo, _) = Repository::open(&root).unwrap();
+    assert_eq!(repo.verify(VerifyLevel::Full).unwrap().problems.len(), 0);
+}
+
+fn object_files(repo: &Repository) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for d in std::fs::read_dir(&repo.paths().objects).unwrap() {
+        let d = d.unwrap().path();
+        if !d.is_dir() {
+            continue;
+        }
+        for f in std::fs::read_dir(d).unwrap() {
+            out.push(f.unwrap().path());
+        }
+    }
+    out
+}
+
 #[test]
 fn injected_error_at_each_point_never_publishes_a_false_snapshot() {
     for point in FaultPoint::ALL {

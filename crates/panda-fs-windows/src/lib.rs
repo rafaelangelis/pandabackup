@@ -35,6 +35,7 @@ pub mod lock;
 pub mod medium;
 pub mod netuse;
 pub mod ntfs;
+pub mod perf;
 pub mod pipe;
 pub mod power;
 pub mod process;

@@ -43,9 +43,9 @@ use crate::journal::{self, Scope};
 use crate::{EngineError, finish_snapshot, source_err};
 use panda_catalog::Catalog;
 use panda_fs_windows::identity::{FileIdentity, identity_of, identity_of_file};
-use panda_fs_windows::ntfs;
 use panda_fs_windows::reparse::{FILE_ATTRIBUTE_REPARSE_POINT, is_name_surrogate, reparse_tag};
 use panda_fs_windows::vss::{ShadowCopy, VssError};
+use panda_fs_windows::{ntfs, perf};
 use panda_repository::format::{self, ATTRIBUTE_MASK, Entry, Manifest};
 use panda_repository::{
     AddedEntry, CapturedFile, CommitOutcome, EntryMeta, Name, RepoError, Repository, SkipReason,
@@ -477,11 +477,13 @@ pub fn backup_folder(
         Ok(Written::Committed(c, out)) => Ok((*c, out)),
         Err(e) => Err(e),
     };
+    let catalog_time = perf::span(perf::Stage::Catalog);
     let (commit, out) = finish_snapshot(catalog, repo, &snapshot_id, written, |w| {
         (&w.0, Some(w.1.skipped.len() as u64))
     })?;
     crate::history::index_after_commit(catalog, repo);
     record_vss(catalog, &snapshot_id, req.vss, &vss);
+    drop(catalog_time);
     tracing::info!(
         snapshot = %snapshot_id,
         files = out.files,
@@ -621,6 +623,7 @@ struct Lister {
 
 impl Lister {
     fn list(&self, dir: &Path, from_live: bool) -> std::io::Result<Vec<Child>> {
+        let _s = perf::span(perf::Stage::ListDir);
         let mut children = list_dir(dir)?;
         if from_live {
             for c in &mut children {
@@ -1740,6 +1743,7 @@ pub(crate) fn capture_read(
     listed_attrs: u32,
 ) -> Result<Captured, EngineError> {
     let listed_reparse = listed_attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let opening = perf::span(perf::Stage::SourceOpen);
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
@@ -1784,6 +1788,7 @@ pub(crate) fn capture_read(
     // com data mais nova e é relido no próximo backup.
     let mut nt = NtfsMeta::default();
     read_info(&file, &mut nt);
+    drop(opening);
     // As amostras da detecção (Fase 11) saem desta mesma leitura.
     let mut sampler = Sampler::new(&mut file, before.len());
     let captured = match writer.capture_file(rel, &mut sampler)? {
@@ -1815,8 +1820,10 @@ pub(crate) fn capture_read(
         changed: nt.change_time,
         ..times_of(&before)
     };
+    let meta = perf::span(perf::Stage::SourceMeta);
     read_security(&file, &mut nt);
     read_streams(writer, &file, path, &mut nt)?;
+    drop(meta);
     Ok(Ok(CaptureOk {
         captured,
         times,

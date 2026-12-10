@@ -101,6 +101,10 @@ pub enum FaultAction {
     /// destrutores nem fechar nada de forma ordenada (simula uma queda).
     /// Usa `exit` e não `abort` para não abrir o relatório de erro do Windows.
     Crash,
+    /// Só em [`FaultPoint::ObjectTempWritten`]: troca um byte do que foi
+    /// relido do temporário (simula o arquivo não guardar o que foi
+    /// gravado). Fase 13e: a conferência precisa recusar antes de publicar.
+    CorruptReadBack,
 }
 
 #[cfg(any(test, feature = "fault-injection"))]
@@ -132,6 +136,7 @@ impl Faults {
         #[cfg(any(test, feature = "fault-injection"))]
         if let Some(plan) = &mut self.plan
             && plan.point == point
+            && plan.action != FaultAction::CorruptReadBack
         {
             if plan.skip > 0 {
                 plan.skip -= 1;
@@ -142,10 +147,34 @@ impl Faults {
                         return Err(RepoError::FaultInjected(point.name()));
                     }
                     FaultAction::Crash => std::process::exit(CRASH_EXIT_CODE),
+                    FaultAction::CorruptReadBack => {}
                 }
             }
         }
         let _ = point;
         Ok(())
+    }
+
+    /// `true` se o plano manda corromper a releitura nesta passagem por
+    /// `point` (ver [`FaultAction::CorruptReadBack`]).
+    #[cfg_attr(
+        not(any(test, feature = "fault-injection")),
+        allow(clippy::unused_self, clippy::missing_const_for_fn)
+    )]
+    pub(crate) fn corrupt_read_back(&mut self, point: FaultPoint) -> bool {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(plan) = &mut self.plan
+            && plan.point == point
+            && plan.action == FaultAction::CorruptReadBack
+        {
+            if plan.skip > 0 {
+                plan.skip -= 1;
+                return false;
+            }
+            self.plan = None;
+            return true;
+        }
+        let _ = point;
+        false
     }
 }

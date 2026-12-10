@@ -84,7 +84,9 @@ commit.
   restaurou), se o backup tinha permissões não aplicadas, e qualquer
   metadado que não pôde ser aplicado. A auditoria registra
   `restore.completed` / `restore.failed` com contagens, sem caminhos.
-- Verificação da restauração: releitura do arquivo gravado. A releitura
+- Verificação da restauração: releitura do arquivo gravado, depois do
+  flush, pelo mesmo handle (Fase 13e, ADR-038: reabrir um arquivo
+  recém-gravado faz o antivírus examiná-lo antes, R124). A releitura
   pode vir do cache do Windows (não prova que o setor físico está bom);
   um restore drill completo com mídia separada é da Fase 11/13.
 
