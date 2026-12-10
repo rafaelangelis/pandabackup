@@ -44,55 +44,67 @@ repositório para um disco deste computador (pelo Explorador de Arquivos)
 e use essa cópia nos passos seguintes. Assim, o original fica guardado
 sem nenhuma mudança.
 
-**Servidor SFTP ou bucket S3:** o PANDA BACKUP só baixa uma cópia que
-esteja cadastrada no computador, e o cadastro ficou no computador
-antigo. Neste caso, copie a pasta inteira da cópia (com tudo o que estiver
-dentro) do servidor ou do bucket para uma pasta deste computador, usando
-um programa de transferência de arquivos ou a ferramenta do seu provedor.
-A pasta da cópia tem o mesmo conteúdo de um repositório. Se precisar de
-ajuda, peça ao administrador do servidor ou a um técnico.
+**Servidor SFTP ou bucket S3:** não precisa copiar nada antes. O
+programa baixa a cópia no passo 3, conferindo cada arquivo. Tenha em
+mãos:
 
-> **Importante:** se houve um ataque e o bucket S3 tem versões, peça para
-> baixar os arquivos **como eram antes do ataque**.
+- **SFTP:** o endereço da cópia (`usuario@servidor:porta/pasta`), a
+  senha do servidor (ou o arquivo da chave SSH) e a **impressão digital**
+  do servidor (`SHA256:...`), que o administrador do servidor informa;
+- **S3:** o endereço da cópia no bucket (`https://...`), a região, a
+  chave de acesso e o segredo dela.
 
-## Passo 3: apresentar o repositório ao programa
+Essas senhas do servidor são usadas só para baixar e **não ficam
+guardadas** neste computador.
 
-Este passo usa a **linha de comando**, porque a janela ainda não tem um
-botão para abrir um repositório que já existe.
+> **Importante:** se houve um ataque e o bucket S3 tem versões, informe
+> a data e a hora **de antes do ataque** em "Como a cópia era em". O
+> programa baixa a cópia como ela estava naquele momento.
 
-1. Abra o menu Iniciar, digite **PowerShell** e abra o **Windows
-   PowerShell** (não precisa ser como administrador).
-2. Digite o comando abaixo, trocando `F:\PandaRepositorio` pelo caminho
-   do seu repositório, e aperte Enter:
+## Passo 3: abrir o repositório no programa
 
-   ```powershell
-   & "C:\Program Files\PANDA BACKUP\pandabackup-cli.exe" catalog sync F:\PandaRepositorio
-   ```
+1. No PANDA BACKUP, clique em **Meus backups** e depois em **Abrir
+   repositório existente**.
+2. Em **Onde ele está**:
+   - **Pasta:** em **Pasta do repositório**, clique em **Escolher…** e
+     escolha a pasta do repositório (por exemplo, `F:\PandaRepositorio`);
+   - **Servidor SFTP** ou **Bucket S3:** preencha os dados do passo 2 e,
+     em **Pasta onde baixar a cópia**, escolha uma pasta **vazia** num
+     disco deste computador. Ela vira o repositório aqui.
+3. Em **Como abrir**:
+   - **Com a senha:** digite a senha do repositório;
+   - **Esqueci a senha: usar a chave de recuperação:** digite a chave
+     de recuperação, como foi anotada.
+4. Deixe **Lembrar a chave neste computador** marcado se quiser backup
+   automático sem digitar a senha.
+5. Clique em **Abrir** (ou **Baixar e abrir**, para servidor). Baixar
+   pode demorar, conforme o tamanho da cópia e a internet. A janela
+   mostra quantas versões foram encontradas. Pronto: o repositório agora aparece em **Meus backups** e
+   em **Restaurar**. Nada dentro do repositório é alterado.
 
-3. O programa pede **Senha do repositório**. Digite a senha (as letras não
-   aparecem enquanto você digita) e aperte Enter.
-
-   **Só tem a chave de recuperação?** Use este comando no lugar do
-   anterior. Ele pede **Chave de recuperação**:
-
-   ```powershell
-   & "C:\Program Files\PANDA BACKUP\pandabackup-cli.exe" --chave-recuperacao catalog sync F:\PandaRepositorio
-   ```
-
-4. No fim aparece uma linha começando com **Sincronização:**, com quantos
-   backups foram encontrados. Pronto: o repositório agora está no
-   catálogo deste computador.
+Se a senha ou a chave estiverem erradas, a janela avisa e nada é
+registrado: confira e tente de novo (a cópia já baixada não é baixada
+outra vez). Se a cópia não vier inteira (conexão caiu, arquivo
+corrompido no servidor), nada é aberto; tentar de novo continua de onde
+parou.
 
 ## Passo 4: definir uma senha nova (só se você usou a chave de recuperação)
 
-A janela do programa pede a **senha**. Se você não lembra a senha:
+Se você não lembra a senha, crie uma nova agora:
 
-1. Abra o PANDA BACKUP e vá em **Configurações > Senha**.
+1. Vá em **Configurações > Senha**.
 2. Em **Esqueci a senha**, clique em **Redefinir…**.
 3. Em **Chave de recuperação**, digite a chave. Em **Senha nova** e
    **Repita a senha nova**, digite a senha nova (pelo menos 10
    caracteres).
 4. Clique em **Definir a senha nova**.
+
+**Pela linha de comando** (para técnicos): `pandabackup-cli repo abrir
+F:\PandaRepositorio --lembrar` (pede a senha; com `--chave-recuperacao`
+antes de `repo`, pede a chave). De um servidor, antes:
+`pandabackup-cli destino recuperar D:\Baixada --sftp usuario@servidor:22/pasta
+--impressao SHA256:...` ou `... --s3 https://... --regiao ... --chave-acesso ...
+[--em "AAAA-MM-DD HH:MM"]`.
 
 ## Passo 5: restaurar
 
@@ -133,8 +145,8 @@ computador:
   **nova e vazia** (capítulo 5);
 - **regras de retenção**: em **Configurações > Retenção e limpeza**
   (capítulo 6);
-- **lembrar a senha**: em **Configurações > Senha > Lembrar…**, se quiser
-  backup automático;
+- **lembrar a senha**: se não marcou no passo 3, em **Configurações >
+  Senha > Lembrar…**, para backup automático;
 - **serviço**: se quiser, entregue os backups ao serviço (capítulo 4).
 
 Se o repositório estiver num disco externo que você vai continuar usando,

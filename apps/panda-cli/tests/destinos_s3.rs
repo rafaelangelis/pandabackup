@@ -531,3 +531,151 @@ fn an_immutable_s3_destination_through_the_cli() {
         vec![9u8; 300_000]
     );
 }
+
+/// R135: computador novo, sem cadastro, só com a cópia no bucket S3.
+#[test]
+fn a_new_computer_recovers_from_the_bucket_copy_alone() {
+    let Some(srv) = server() else { return };
+    let old = tempfile::tempdir().unwrap();
+    let b = old.path();
+    let (repo, snap) = repo_with_snapshot(b);
+    let loc = srv.fresh("recuperar");
+    let secret = format!("{}\n", srv.secret);
+    let o = cli(
+        b,
+        &[
+            "--senha-stdin",
+            "destino",
+            "adicionar",
+            repo.to_str().unwrap(),
+            "--s3",
+            &loc,
+            "--regiao",
+            &srv.region,
+            "--chave-acesso",
+            &srv.access,
+            "--enderecamento",
+            "caminho",
+        ],
+        &secret,
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let o = cli(b, &["destino", "enviar", &loc], "");
+    assert!(o.status.success(), "{}", out(&o));
+
+    let new = tempfile::tempdir().unwrap();
+    let n = new.path();
+    let to = n.join("baixada");
+    let to_s = to.to_str().unwrap();
+    let recover = |input: &str| {
+        cli(
+            n,
+            &[
+                "--senha-stdin",
+                "--json",
+                "destino",
+                "recuperar",
+                to_s,
+                "--s3",
+                &loc,
+                "--regiao",
+                &srv.region,
+                "--chave-acesso",
+                &srv.access,
+                "--enderecamento",
+                "caminho",
+            ],
+            input,
+        )
+    };
+    let o = recover("segredo-errado-da-cli\n");
+    assert_eq!(err_code(&o), "destination.auth_failed", "{}", out(&o));
+    assert!(!out(&o).contains("segredo-errado-da-cli"));
+    assert!(!to.join("PANDA-REPOSITORY").exists());
+    let o = recover(&secret);
+    assert!(o.status.success(), "{}", out(&o));
+    let v = json(&o);
+    assert_eq!(v["complete"], true, "{v}");
+    assert_eq!(v["snapshots"], 1, "{v}");
+    assert!(!out(&o).contains(&srv.secret));
+
+    let o = cli(
+        n,
+        &["--senha-stdin", "repo", "abrir", to_s],
+        &format!("{PW}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let back = n.join("restaurado");
+    let o = cli(
+        n,
+        &[
+            "--senha-stdin",
+            "restore",
+            to_s,
+            &snap,
+            "--to",
+            back.to_str().unwrap(),
+        ],
+        &format!("{PW}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(
+        std::fs::read(back.join("doc.txt")).unwrap(),
+        b"documento importante"
+    );
+}
+
+/// R135: sem cadastro não há repositório esperado; um servidor que sirva
+/// uma cópia SEM criptografia (que abriria sem senha, com o conteúdo que
+/// o servidor quisesse) é recusado antes de baixar qualquer coisa.
+#[test]
+fn recovering_an_unencrypted_copy_is_refused() {
+    use panda_storage::StorageProvider;
+    let Some(srv) = server() else { return };
+    let base = tempfile::tempdir().unwrap();
+    let b = base.path();
+    let plain = b.join("sem-cripto");
+    let o = cli(
+        b,
+        &["repo", "init", "--formato", "2", plain.to_str().unwrap()],
+        "",
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let loc = srv.fresh("sem-cripto");
+    let target =
+        panda_storage::S3Target::parse(&loc, &srv.region, Some(panda_storage::Addressing::Path))
+            .unwrap();
+    let auth = panda_storage::S3Auth {
+        access_key: srv.access.clone(),
+        secret: zeroize::Zeroizing::new(srv.secret.clone()),
+    };
+    let p = panda_storage::S3Provider::connect(target, auth, "tmp").unwrap();
+    let header = std::fs::read(plain.join("PANDA-REPOSITORY")).unwrap();
+    p.put_new(
+        &panda_storage::Key::new("PANDA-REPOSITORY").unwrap(),
+        &header,
+    )
+    .unwrap();
+    let to = b.join("baixada");
+    let o = cli(
+        b,
+        &[
+            "--senha-stdin",
+            "--json",
+            "destino",
+            "recuperar",
+            to.to_str().unwrap(),
+            "--s3",
+            &loc,
+            "--regiao",
+            &srv.region,
+            "--chave-acesso",
+            &srv.access,
+            "--enderecamento",
+            "caminho",
+        ],
+        &format!("{}\n", srv.secret),
+    );
+    assert_eq!(err_code(&o), "destination.copy_unencrypted", "{}", out(&o));
+    assert!(!to.join("PANDA-REPOSITORY").exists());
+}

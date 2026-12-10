@@ -13,7 +13,7 @@ Não substitui a revisão profissional da criptografia (R45).
 | R7 (USN e VSS exigem administrador) | De projeto. USN lido sem administrador (ADR-033); VSS só pelo serviço ou com o processo elevado (ADR-018, ADR-027). Sem ação. |
 | R16 (repositório sem criptografia, formatos 1 e 2) | Repositórios novos são formato 3 (cifrado); o formato 2 só sai de uma opção oculta de compatibilidade/teste e o 1 não é mais criado; os antigos continuam legíveis. Sem ação. |
 | R44 (senha **e** chave de recuperação perdidas = irrecuperável) | De propósito. Chave conferida ao criar; ensaio de restauração na CI recupera só com a chave (TESTING §22). Sem ação. |
-| R45 (criptografia sem revisão profissional) | **Aberto. Bloqueia o uso com dados reais**, pelo próprio registro. Conferido nesta revisão: a coluna de mitigação dizia que um aviso "não use para dados importantes" aparecia em toda gravação; **esse aviso não existe mais** na CLI nem na janela (só o campo `experimental-encrypted` no cabeçalho do repositório). Registro corrigido; decisão do usuário (ver §3). |
+| R45 (criptografia sem revisão profissional) | **Aberto. Bloqueia o uso com dados reais**, pelo próprio registro. A CLI mostra o aviso em toda gravação (`ENCRYPTED_WARNING`); a **janela não mostrava nenhum**. *Correção (13d): a primeira versão deste relatório dizia que o aviso não existia mais em lugar nenhum; a busca usou o texto errado. Só a janela estava sem aviso.* Decisão do usuário (ver §3). |
 | R57 (cópia em pasta pode ser apagada por quem tem acesso) | Mitigado pelo destino S3 imutável (Fase 11b); validação na AWS pendente (R89). |
 | R79 (malware com os direitos do usuário) | Mitigado pela entrega ao serviço (ADR-025). Os achados 1 e 2 abaixo **quebravam** essa mitigação: corrigidos. |
 | R97 (serviço lê tudo) | De projeto. Achado 3 abaixo (pipe) corrigido; o resto da superfície conferido sem problema. |
@@ -76,4 +76,4 @@ manifest) e blocos `unsafe`.
 2. **Recuperação sem a janela**: abrir um repositório que já existe
    (computador novo) e recuperar só de uma cópia SFTP/S3 sem o cadastro
    do computador antigo ainda exigem linha de comando ou programa de
-   terceiros (R134, R135).
+   terceiros (R134, R135; resolvidos na 13d, ADR-037).

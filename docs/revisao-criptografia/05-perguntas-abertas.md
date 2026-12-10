@@ -1,0 +1,247 @@
+# 05 — Perguntas abertas para os revisores
+
+Pontos em que o desenho fez escolhas não óbvias. Cada pergunta traz o
+contexto, onde está no código e nos documentos, e o que queremos saber.
+Além destas, pedimos qualquer achado fora da lista.
+
+ADRs de onde saem as decisões: **ADR-017** (Fase 7, formato 3,
+`DECISIONS.md:513-596`), **ADR-024** (Fase 11b, S3 imutável,
+`DECISIONS.md:1229-1384`), ADR-007 (catálogo SQLCipher, `DECISIONS.md:108-152`),
+ADR-016 (CDC e HMAC, `DECISIONS.md:449-511`), ADR-025 (serviço e adoção,
+`DECISIONS.md:1386-1540`).
+
+## A. Vazamentos por tamanho e deduplicação (R43)
+
+**P1 — Semente da divisão por conteúdo.** A tabela GEAR do FastCDC 2020 é
+personalizada por repositório com uma semente de 64 bits (8 bytes de um HMAC
+da chave de índice). A biblioteca não embaralha a tabela: faz XOR de cada
+entrada com a semente (`fastcdc` 5.0.0, `src/v2020/mod.rs:268-285`;
+`crates/panda-repository/src/chunker.rs:109-115, 138-148`). Os documentos
+dizem ao mesmo tempo que isso impede reconhecer conteúdo pelos tamanhos
+(`REPOSITORY_FORMAT.md:488-490`) e que ataques publicados contra CDC com
+chave funcionam mesmo com semente secreta (`REPOSITORY_FORMAT.md:776-779`)
+(divergências D2 e D3 no `README.md`).
+Perguntas: (a) com tamanhos de objetos observáveis e algum texto conhecido,
+dá para recuperar a semente ou as fronteiras? (b) Que proteção vocês
+recomendam com custo razoável (tabela derivada inteira de um PRF,
+preenchimento, packs, tamanhos em buckets)? (c) A mesma chave de índice
+gera os ids (HMAC) e a semente, com separação de domínio — algum problema?
+
+**P2 — Compressão antes de cifrar.** Zstandard nível 3 só quando reduz
+(`crates/panda-repository/src/codec.rs:12-21`), sem preenchimento; o
+tamanho de cada objeto no disco é visível sem a senha
+(`REPOSITORY_FORMAT.md:773-775`). Há um cenário realista de ataque de
+compressão (estilo CRIME) quando o atacante influencia parte de um arquivo
+de origem e observa o repositório ou a cópia remota? Recomendam desligar a
+compressão para algum tipo de dado ou acrescentar preenchimento?
+
+**P3 — Deduplicação observável.** Quem consegue pôr um arquivo na origem e
+ver o repositório descobre se o conteúdo já existia (nenhum objeto novo)
+(R43, `docs/RISKS.md:49`). O reaproveitamento é por repositório (ids com
+chave própria). Isso é aceitável para um backup de uso pessoal/pequena
+empresa, ou recomendam mitigação?
+
+## B. Composição da AEAD
+
+**P4 — Nonce aleatório de 192 bits sem contador** (ADR-017 decisão 2,
+`DECISIONS.md:524-527`; `crates/panda-crypto/src/lib.rs:102-130`). Uma
+chave de dados por repositório (sem rotação por comando) e uma chave de
+metadados para a vida toda do repositório. Confirmam que os limites de uso
+por chave do XChaCha20-Poly1305 com nonce aleatório não preocupam nesse
+volume (milhões de objetos)? A auditoria de nonces na verificação completa
+(`crates/panda-repository/src/verify.rs:526-584`) acrescenta algo ou é só
+higiene?
+
+**P5 — Formato do contexto autenticado.** Contexto =
+`"panda-backup/envelope/v2\0" ‖ rótulo ‖ 0x00 ‖ id do repositório ‖ 0x00 ‖ nome`
+(`crates/panda-repository/src/envelope.rs:174-185`), sem prefixo de
+tamanho; a AAD é `bytes[0..16) do envelope ‖ contexto` e o campo de
+tamanho (bytes 16..24) fica fora da AAD (`envelope.rs:204-206, 277-283`). O
+id é UUID canônico e os nomes são hex ou UUID. Há alguma ambiguidade de
+codificação explorável? Recomendam codificação com tamanhos?
+
+**P6 — Falta de compromisso com a chave (key commitment).**
+XChaCha20-Poly1305 não compromete a chave. O slot da senha é aberto com uma
+KEK derivada da senha, e um servidor malicioso (A3) pode entregar um
+`keys\password` (e um `keys\keyset`) feitos por ele quando o usuário abre
+ou baixa uma cópia, observando se a abertura deu certo. Existe risco de
+ataque de oráculo de partição (testar muitas senhas candidatas com um só
+slot) nesse fluxo? A abertura do keyset depois do slot
+(`crates/panda-repository/src/lib.rs:876-884`) e os tetos do Argon2id
+mudam a análise? Recomendam um compromisso explícito (por exemplo, um valor
+de conferência da KEK) no slot?
+
+**P7 — Regra de chave por tipo antes de decifrar.** Objetos só com chave de
+dados (id ≥ 1), demais registros só com a de metadados (id 0)
+(`crates/panda-repository/src/lib.rs:1088-1095`). O id da chave está na
+AAD. Está suficiente, ou deveria haver separação adicional (por exemplo,
+subchaves por tipo de registro)?
+
+## C. Integridade do repositório como um todo
+
+**P8 — Completude e atualidade.** Cada registro é autenticado
+isoladamente; não existe um estado do repositório autenticado e monotônico
+(lista de snapshots, contador, "último commit"). Um atacante com acesso à
+pasta ou ao servidor (A1, A3) pode apagar um snapshot inteiro (commit +
+manifest + objetos só dele) ou servir versões antigas de arquivos
+mutáveis (fatias de chave) sem que a criptografia acuse; quem percebe é o
+catálogo local, o alarme do repositório ou a linha do tempo do destino
+imutável (`SECURITY.md:384-401, 449-456`). Isso deveria ser objetivo da
+criptografia? Que desenho recomendam (MAC encadeado dos commits, contador
+no keyset, assinatura do estado)?
+
+**P9 — Cabeçalho em claro autenticado pelo keyset.** O cabeçalho é lido e
+validado **antes** de qualquer autenticação e só depois fica autenticado,
+pelo BLAKE3 (sem chave) dos bytes do arquivo no contexto do keyset
+(`crates/panda-repository/src/lib.rs:451-457, 871-884`;
+`REPOSITORY_FORMAT.md:659-662`). Os tamanhos dos pedaços e os algoritmos
+saem dele. Algum problema nessa ordem (por exemplo, recursos gastos antes
+da autenticação, ou uso de algum campo antes de o keyset abrir)?
+
+**P10 — Rebaixamento.** A recusa de abrir como formato 1/2 depende de
+rastros na pasta (`keys\` ou registros com magic de envelope cifrado) e do
+catálogo (id ou local) (`crates/panda-repository/src/lib.rs:1551-1585`;
+`crates/panda-engine/src/lib.rs:246-261`). Resta o caso do R44: apagar
+`keys\` e truncar todos os registros num computador cujo catálogo não
+conhece o local faz os backups seguintes irem sem cifra
+(`docs/RISKS.md:50`); o formato 2 ainda pode ser criado por uma opção
+oculta (`apps/panda-cli/src/repo_cmds.rs:35-37`). Recomendam fechar de
+outro jeito (por exemplo, nunca gravar sem cifra numa pasta que já teve
+formato 3, ou retirar o formato 2 da CLI)?
+
+## D. Senha, Argon2id e chave de recuperação
+
+**P11 — Parâmetros do Argon2id.** Calibração com 256 MiB, p=1 e t entre 3 e
+16 para ~1 s; piso aceito 64 MiB/t=3/p=1; tetos 1 GiB/t=16/p=4
+(`crates/panda-crypto/src/lib.rs:165-221`; ADR-017 decisão 3; tetos
+reduzidos de 4 GiB/t=64/p=16 na revisão interna, `DECISIONS.md:589-590`).
+O piso é aceito ao abrir mesmo que o app sempre grave 256 MiB, e a opção
+oculta `--kdf-minimo` grava o piso (`apps/panda-cli/src/repo_cmds.rs:31-34`).
+Perguntas: os valores são adequados? Deveria haver p > 1? O piso aceito ao
+abrir deveria subir? A opção oculta deveria sair do binário de produção? Um
+slot plantado com o teto (1 GiB) é aceitável como custo de negação de
+serviço?
+
+**P12 — Política de senha.** Só mínimo de 10 caracteres, sem medidor de
+força nem normalização Unicode (`crates/panda-repository/src/lib.rs:87, 429-440`;
+`DECISIONS.md:573-574`); a senha vai como bytes UTF-8 direto ao Argon2id. A
+falta de normalização (NFC) pode impedir abrir o repositório digitando a
+mesma senha em outro teclado/sistema. Recomendam normalizar? Recomendam
+outra regra mínima?
+
+**P13 — Chave de recuperação** (ADR-017 decisão 4). 256 bits aleatórios + 24
+bits de conferência (3 bytes de BLAKE3 com domínio), base32, KEK por
+HKDF-SHA-256 com o sal do slot e **sem** Argon2
+(`crates/panda-crypto/src/lib.rs:244-339, 433-447`). Confirmam que os 24
+bits de conferência (um hash curto da própria chave) não reduzem a
+segurança e que dispensar o Argon2 é correto? Exibição: uma vez, sem
+conferência com `--senha-stdin`/`--json` e pela saída padrão
+(`apps/panda-cli/src/repo_cmds.rs:176-204`; R133) — aceitável?
+
+**P14 — Comparações sem tempo constante.** Chaves, keyset e chave de
+recuperação usam igualdade derivada (`#[derive(PartialEq)]`,
+`crates/panda-crypto/src/lib.rs:62, 254, 525`), usada para conferir o que
+acabou de ser gravado (`crates/panda-repository/src/lib.rs:748, 752, 978`)
+e a chave digitada de volta (`apps/panda-cli/src/repo_cmds.rs:192`). Todas
+são locais e sem oráculo remoto, a nosso ver. Concordam que não importa, ou
+recomendam `subtle`/`ConstantTimeEq`?
+
+## E. Troca de senha, revogação e rotação (R46, R87)
+
+**P15 — Troca de senha não revoga** (ADR-017 decisão 7;
+`crates/panda-repository/src/lib.rs:948-983`; R46). A chave mestra continua
+a mesma, então cópias antigas (inclusive versões travadas no S3, R87)
+abrem com a senha antiga. Como a mestra só cifra o keyset, trocar só a
+mestra não basta: o keyset antigo tem as mesmas chaves de dados e de
+metadados. Qual é o desenho mínimo correto de revogação que vocês
+recomendam (nova mestra + novas chaves de dados e metadados para o que for
+gravado depois, com as antigas só para leitura)? Ele precisa também de uma
+chave de índice nova (que acaba com o reaproveitamento)?
+
+**P16 — Rotação só no formato.** A rotação da chave de dados existe no
+keyset (até 1024 chaves, ids ≥ 1) mas sem comando, e objetos existentes
+continuam com a chave antiga (`crates/panda-crypto/src/lib.rs:579-589`;
+`crates/panda-repository/src/lib.rs:1024-1040`); a chave de índice nunca
+roda (`REPOSITORY_FORMAT.md:815-818`). O formato do keyset e do envelope
+(id da chave na AAD) está pronto para uma rotação segura no futuro? Falta
+algo (por exemplo, marcar uma chave como "só leitura")?
+
+**P17 — Fatias de chave no destino S3 imutável** (ADR-024; R87,
+`docs/RISKS.md:94`). A extensão da trava estende **todas** as versões,
+inclusive fatias de chave antigas, para que as versões de antes de um
+ataque não percam a proteção; o preço é a senha antiga continuar abrindo a
+cópia para quem lê o bucket. A alternativa (não estender versões antigas
+de `keys/`) foi recusada pelo dono. Concordam com a troca de riscos?
+
+## F. Chaves guardadas no computador
+
+**P18 — Chave mestra lembrada (R42).** "Lembrar neste computador" guarda a
+**chave mestra** inteira com DPAPI do usuário e entropia fixa + id do
+repositório (`crates/panda-keystore/src/lib.rs:119-186`); com ela se abre
+tudo e se grava um slot de senha novo. Seria melhor guardar algo de menor
+poder (por exemplo, uma KEK própria com um slot `lembrada` no repositório,
+revogável sem trocar a mestra)? A entropia DPAPI fixa por aplicativo é
+útil contra outro programa do mesmo usuário, ou só separa domínios?
+
+**P19 — Catálogo SQLCipher** (ADR-007). Chave aleatória de 256 bits como
+chave bruta (sem PBKDF2), DPAPI do usuário com entropia fixa, padrões da
+compatibilidade 4 (`crates/panda-catalog/src/lib.rs:63, 495-528`;
+`crates/panda-keystore/src/lib.rs:26-36, 263-331`). O catálogo tem nomes e
+caminhos que o repositório formato 3 esconde, mas abre para qualquer
+programa do usuário. A ideia de envelopar a chave do catálogo com a chave
+mestra (`DECISIONS.md:144-145`) não foi feita. Recomendam? A configuração
+do SQLCipher (chave bruta, `cipher_compatibility = 4`, `cipher_log_level =
+NONE`) está correta?
+
+**P20 — Segredos de destinos.** Senha SFTP, frase SSH, segredo S3 e senha de
+pasta de rede ficam em DPAPI (usuário ou conta do serviço) com entropia
+ligada ao id do destino (`crates/panda-keystore/src/lib.rs:188-261`;
+R61, R106). Algum ponto a melhorar?
+
+**P21 — Adoção pelo serviço** (ADR-025). Chave de transporte K de 256 bits,
+passada em hex pelo pipe; duas chaves por HKDF sem sal; pacote
+XChaCha20-Poly1305 com AAD fixa, sem ligar a pasta de transferência nem o
+serviço (`apps/panda-cli/src/agente_cmds.rs:489, 539-548, 725-760, 860-930`).
+Algum problema (por exemplo, reaproveitar um pacote antigo, ou a falta de
+contexto na AAD)? Note a divergência D1 (o ADR diz AES-GCM).
+
+## G. Memória e erros
+
+**P22 — Zeragem.** Chaves em `Zeroizing`, `Debug` sem bytes; restam cópias
+conhecidas (R133, `docs/RISKS.md:139`; cópia da senha SSH no `russh`,
+`SECURITY.md:462-464`); o texto em claro dos registros volta como `Vec`
+comum depois de descomprimir (`crates/panda-repository/src/codec.rs:24-39`;
+`lib.rs:1097`). Isso é aceitável dado o modelo de ameaças (A2 já lê a
+memória do usuário)?
+
+**P23 — Mensagens de erro.** Erros distinguem corrupção (BLAKE3), falha de
+autenticação, chave desconhecida, senha errada e chave de recuperação
+errada (`crates/panda-repository/src/envelope.rs:150-172`;
+`crates/panda-repository/src/lib.rs:779-806`). Alguma distinção funciona
+como oráculo útil para um atacante (por exemplo, combinada com P6)?
+
+## H. S3 e assinatura
+
+**P24 — SigV4 própria** (ADR-021, `DECISIONS.md:880-992`): implementada com
+`hmac` + `sha2`, conferida com vetores oficiais
+(`crates/panda-storage/src/s3/sigv4.rs`). Pedimos revisão da canonização
+(URI, query, cabeçalhos assinados) e da derivação da chave de assinatura.
+
+**P25 — Prova do Object Lock por comportamento** (ADR-024 decisões 2, 4, 5;
+`crates/panda-storage/src/s3/mod.rs:941-1392`). A prova aceita "apagar
+versão recusado" só com HTTP 403 e confere modo e data em cada objeto
+relido. Um servidor que minta de forma consistente passa (R89). Há algo
+mais que o cliente possa conferir sem permissão de ler a configuração do
+bucket?
+
+## I. Riscos que pedimos para os revisores reavaliarem
+
+| Risco | Pergunta |
+|---|---|
+| R38 (`docs/RISKS.md:44`) | O formato 2 (chave de índice em claro na pasta) deve continuar podendo ser criado (opção oculta)? |
+| R42 (`docs/RISKS.md:48`) | Ver P18. |
+| R43 (`docs/RISKS.md:49`) | Ver P1–P3. A gravidade "Baixa" está certa? |
+| R44 (`docs/RISKS.md:50`) | Ver P10. |
+| R45 (`docs/RISKS.md:51`) | Esta revisão. Depois dela, o que falta para tirar o aviso "experimental"? |
+| R46 (`docs/RISKS.md:52`) | Ver P15. |
+| R87 (`docs/RISKS.md:94`) | Ver P17. |

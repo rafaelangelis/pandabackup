@@ -10,7 +10,11 @@
 #   3. computador novo: instala do zero, traz os snapshots para o catálogo
 #      com a chave de recuperação, verifica, restaura os dois e confere
 #      byte a byte; define uma senha nova com a chave e confere que ela
-#      abre o repositório.
+#      abre o repositório;
+#   5. com um servidor SFTP de teste (PANDA_SFTP_TEST_*, obrigatório com
+#      PANDA_REQUIRE_SFTP_TESTS=1): outro computador novo, SEM o
+#      repositório, só com a cópia que estava no servidor (R135): baixa
+#      sem cadastro, abre com a chave de recuperação e restaura.
 #
 # Apaga dados do usuário do Windows em que roda: SÓ na CI (runner
 # descartável), sem opção para forçar.
@@ -114,6 +118,32 @@ $r = Invoke-Panda @('snapshot', 'create', $repoAntigo, '--dir', $origem)
 Confere ($r.Codigo -eq 0) "segundo backup $($r.Erro)"
 $arvore2 = Arvore $origem
 
+# Cópia num servidor SFTP (cadastrada e enviada no computador antigo).
+$sftp = $null
+if ($env:PANDA_SFTP_TEST_HOST) {
+    $sftp = [pscustomobject]@{
+        Local = "$($env:PANDA_SFTP_TEST_USER)@$($env:PANDA_SFTP_TEST_HOST):$($env:PANDA_SFTP_TEST_PORT)$($env:PANDA_SFTP_TEST_DIR)/ensaio-$PID"
+        Senha = (Get-Content $env:PANDA_SFTP_TEST_PASSWORD_FILE -Raw -Encoding utf8).Trim()
+        Impressao = $null
+    }
+    # A impressão digital viria do administrador do servidor; aqui, a que o
+    # servidor apresenta (o app mostra a verdadeira quando a dada não bate).
+    $r = Invoke-Panda @('--senha-stdin', 'destino', 'adicionar', $repoAntigo, '--sftp', $sftp.Local, '--impressao', 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA') "$($sftp.Senha)`n"
+    $m = [regex]::Matches($r.Saida + $r.Erro, 'SHA256:[A-Za-z0-9+/]{43}') | Where-Object { $_.Value -notmatch '^SHA256:A{43}$' } | Select-Object -First 1
+    Exige ($null -ne $m) "impressão digital do servidor SFTP ($($r.Erro.Trim()))"
+    $sftp.Impressao = $m.Value
+    $r = Invoke-Panda @('--senha-stdin', 'destino', 'adicionar', $repoAntigo, '--sftp', $sftp.Local, '--impressao', $sftp.Impressao) "$($sftp.Senha)`n"
+    Exige ($r.Codigo -eq 0) "cópia SFTP cadastrada $($r.Erro)"
+    # O cadastro guarda o caminho canônico do servidor: envia pelo id.
+    $id = @((Invoke-Panda @('--json', 'destino', 'listar')).Saida | ConvertFrom-Json)[0].id
+    $r = Invoke-Panda @('destino', 'enviar', $id)
+    Exige ($r.Codigo -eq 0) "cópia SFTP enviada $($r.Erro)"
+} elseif ($env:PANDA_REQUIRE_SFTP_TESTS -eq '1') {
+    Exige $false 'PANDA_REQUIRE_SFTP_TESTS=1 mas o servidor SFTP de teste não foi configurado'
+} else {
+    Write-Host '  (sem servidor SFTP de teste: passo 5 pulado)'
+}
+
 Write-Host '== 2. Perda do computador'
 Confere ((Desinstalar) -eq 0) 'desinstalado'
 Remove-Item $dados -Recurse -Force
@@ -126,8 +156,10 @@ Write-Host '== 3. Computador novo, só com o repositório e a chave de recupera�
 $cronometro = [System.Diagnostics.Stopwatch]::StartNew()
 Exige ((Instalar) -eq 0) 'instalado do zero'
 Confere ((Invoke-Panda @('catalog', 'init')).Codigo -eq 0) 'catálogo novo'
-$r = Invoke-Panda @('--chave-recuperacao', '--senha-stdin', 'catalog', 'sync', $repoNovo) "$chave`n"
-Exige ($r.Codigo -eq 0) "snapshots trazidos para o catálogo com a chave $($r.Erro)"
+# Como o guia (passo 3): abrir o repositório existente com a chave.
+$r = Invoke-Panda @('--chave-recuperacao', '--senha-stdin', 'repo', 'abrir', $repoNovo) "$chave`n"
+Exige ($r.Codigo -eq 0) "repositório aberto com a chave $($r.Erro)"
+Confere ($r.Saida -match '2 versão\(ões\) concluída\(s\)') "as 2 versões encontradas ao abrir"
 $r = Invoke-Panda @('--senha-stdin', 'repo', 'verify', $repoNovo) "$senha-errada`n"
 Confere ($r.Codigo -ne 0 -and $r.Erro -match 'senha|password') "senha errada não abre ($($r.Erro.Trim()))"
 # Computador novo: nenhuma chave lembrada; abrir pede a chave.
@@ -158,6 +190,40 @@ $r = Invoke-Panda @('--senha-stdin', 'repo', 'verify', $repoNovo) "$senha`n"
 Confere ($r.Codigo -ne 0) 'a senha antiga não abre mais'
 $r = Invoke-Panda @('--chave-recuperacao', '--senha-stdin', 'repo', 'verify', $repoNovo) "$chave`n"
 Confere ($r.Codigo -eq 0) 'a chave de recuperação continua abrindo'
+
+if ($sftp) {
+    Write-Host '== 5. Outro computador novo, só com a cópia no servidor SFTP'
+    $cronometro = [System.Diagnostics.Stopwatch]::StartNew()
+    Remove-Item $dados -Recurse -Force
+    Remove-Item $repoNovo -Recurse -Force
+    Exige (-not (Test-Path $dados) -and -not (Test-Path $repoNovo)) 'catálogo e repositório apagados: só sobrou o servidor'
+    Confere ((Invoke-Panda @('catalog', 'init')).Codigo -eq 0) 'catálogo novo'
+    $baixada = Join-Path $base 'baixada-do-servidor'
+    $r = Invoke-Panda @('--senha-stdin', 'destino', 'recuperar', $baixada, '--sftp', $sftp.Local, '--impressao', $sftp.Impressao) "senha-errada-do-servidor`n"
+    Confere ($r.Codigo -ne 0 -and -not (Test-Path (Join-Path $baixada 'PANDA-REPOSITORY'))) 'senha do servidor errada: nada baixado'
+    $r = Invoke-Panda @('--senha-stdin', '--json', 'destino', 'recuperar', $baixada, '--sftp', $sftp.Local, '--impressao', $sftp.Impressao) "$($sftp.Senha)`n"
+    Exige ($r.Codigo -eq 0) "cópia baixada sem cadastro $($r.Erro)"
+    $d = $r.Saida | ConvertFrom-Json
+    Confere ($d.complete -and $d.snapshots -eq 2) "cópia completa com 2 snapshots ($($d.snapshots))"
+    # A cópia saiu antes da senha nova: a chave de recuperação abre.
+    $r = Invoke-Panda @('--chave-recuperacao', '--senha-stdin', 'repo', 'abrir', $baixada) "$chave`n"
+    Exige ($r.Codigo -eq 0) "cópia baixada aberta com a chave $($r.Erro)"
+    $r = Invoke-Panda @('--json', '--chave-recuperacao', '--senha-stdin', 'snapshot', 'list', $baixada) "$chave`n"
+    $lista = @($r.Saida | ConvertFrom-Json | Where-Object { $_.status -eq 'committed' })
+    Exige ($lista.Count -eq 2) "os 2 snapshots aparecem na cópia baixada ($($lista.Count))"
+    $restaurados = @()
+    foreach ($s in $lista) {
+        $dest = Join-Path $base "restaurado-do-servidor-$($s.id)"
+        $r = Invoke-Panda @('--chave-recuperacao', '--senha-stdin', 'restore', $baixada, $s.id, '--to', $dest) "$chave`n"
+        Confere ($r.Codigo -eq 0) "restauração de $($s.id) $($r.Erro)"
+        $restaurados += , (Arvore $dest)
+    }
+    $iguais1 = @($restaurados | Where-Object { $null -eq (Compare-Object $_ $arvore1) }).Count
+    $iguais2 = @($restaurados | Where-Object { $null -eq (Compare-Object $_ $arvore2) }).Count
+    Confere ($iguais1 -eq 1 -and $iguais2 -eq 1) 'cada snapshot da cópia restaurou exatamente a pasta do seu momento'
+    $cronometro.Stop()
+    Write-Host ("MEDIDA recuperação só do servidor SFTP (baixar, abrir, restaurar 2 snapshots): {0:N1} s" -f $cronometro.Elapsed.TotalSeconds)
+}
 
 Confere ((Desinstalar) -eq 0) 'desinstalado no fim'
 if ($falhas.Count -gt 0) {

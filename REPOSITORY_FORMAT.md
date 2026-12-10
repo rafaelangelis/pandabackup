@@ -482,12 +482,15 @@ pastas. Diferente:
   `select_masks`, normalização nível 1), versão **fixada exata**; a
   leitura do arquivo é nossa, com buffer do tamanho máximo do pedaço
   (memória limitada: 1 pedaço por vez).
-- A tabela GEAR é embaralhada com uma semente de 64 bits =
-  primeiros 8 bytes (little-endian) de
+- A tabela GEAR pública recebe um XOR de cada entrada com uma semente de
+  64 bits = primeiros 8 bytes (little-endian) de
   HMAC-SHA-256(chave, `"panda-backup/cdc-seed/v1\0"`) (nunca 0, que
-  seria a tabela pública). Assim as fronteiras dependem da chave e, com
-  a criptografia da Fase 7, os tamanhos dos pedaços não identificam
-  conteúdo conhecido.
+  seria a tabela pública), como faz `fastcdc::v2020::get_gear_with_seed`.
+  Não é um embaralhamento (permutação) da tabela: a mesma semente entra
+  em todas as entradas. As fronteiras dependem da chave, mas **isso não
+  impede** reconhecer arquivos conhecidos pela sequência de tamanhos
+  (§12.6, RISKS R43). *Correção (13d): versões anteriores diziam
+  "embaralhada" e que os tamanhos não identificam conteúdo conhecido.*
 - As fronteiras não dependem de como a origem é lida (teste com leituras
   de 1000 bytes). Fronteiras, semente, valor de conferência e primeiro
   identificador são fixados por teste "golden"
@@ -777,7 +780,9 @@ reler e comparar (§11.5), agora decifrando.
   publicado contra divisão por conteúdo com chave, mesmo com a semente
   secreta), e quem consegue pôr um arquivo na origem e ver o repositório
   descobre se aquele conteúdo já estava lá (nenhum objeto novo). Packs e
-  preenchimento ficam para a Fase 9 (RISKS R43).
+  preenchimento **não foram implementados** (estavam previstos para a
+  Fase 9, que terminou sem eles; RISKS R43, pergunta aos revisores em
+  `docs/revisao-criptografia/`).
 
 ### 12.7 Senha, recuperação e "lembrar neste computador"
 

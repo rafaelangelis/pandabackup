@@ -12,6 +12,7 @@ import { Destinations } from "./pages/Destinations";
 import { Restore } from "./pages/Restore";
 import { Security, type RestoreFrom } from "./pages/Security";
 import { Settings } from "./pages/Settings";
+import { AUDIT_NOTICE } from "./notices";
 import { applyTheme } from "./theme";
 
 type Catalog = "checking" | "missing" | "ready" | { error: string };
@@ -100,6 +101,9 @@ export function App() {
           Para começar, o aplicativo prepara o catálogo: um banco de dados
           cifrado, nesta conta do Windows, que lembra os repositórios, as pastas
           e os destinos. Nada é enviado para fora deste computador.
+        </p>
+        <p className="alert alert-warn" role="note">
+          {AUDIT_NOTICE}
         </p>
         <button
           type="button"

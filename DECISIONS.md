@@ -1494,7 +1494,7 @@ conta virtual própria, sem ser administrador, com `SeBackupPrivilege`
   não estiver presente, estiver em rede, ou for cifrado e monitorado sem
   chave lembrada. Gera uma chave de transporte aleatória K; o catálogo é
   copiado (SQLCipher → SQLCipher, chave derivada de K) e as chaves
-  lembradas e senhas de destino vão num pacote AES-GCM (chave derivada
+  lembradas e senhas de destino vão num pacote XChaCha20-Poly1305 (*correção 13d: dizia AES-GCM*; chave derivada
   de K) para uma pasta de transferência dentro dos dados do serviço; K só
   passa pelo pipe. O serviço importa com uma chave DPAPI **dele**,
   verifica o catálogo e registra `agent.adopted`. Depois a CLI troca a
@@ -2463,3 +2463,72 @@ gerar a versão candidata assim mesmo (rejeitada, decisão 11).
 **Consequências.** Riscos R131–R135; R45 corrigido no registro (o aviso
 citado na mitigação não existia mais). Nenhuma mudança de formato nem de
 catálogo. Testes em TESTING.md §22.
+
+**Correção (13d).** A afirmação acima sobre o R45 estava errada: a
+CLI mostra o aviso de criptografia não auditada em toda gravação
+(`panda_engine::ENCRYPTED_WARNING`); a busca da 13c usou o texto errado.
+Só a **janela** não mostrava aviso nenhum (corrigido na 13d). O mesmo
+vale para "R45 sem aviso" na decisão 11.
+
+## ADR-037 --- Aviso do R45, pacote para revisores e recuperação pela janela (Fase 13d, aceito)
+
+**Contexto.** Antes da versão candidata, o usuário pediu (2026-12-10)
+o aviso de criptografia não auditada (R45) e o pacote para os revisores
+externos, mais R134 (abrir repositório existente pela janela) e R135
+(recuperar só de uma cópia SFTP/S3). Plano da 13d aprovado em
+2026-12-10, com R135 também na janela e o texto do aviso aprovado.
+
+**Decisões.**
+
+1.  **Aviso na janela** (`apps/desktop/src/notices.ts`): "A criptografia
+    do PANDA BACKUP ainda não foi auditada por especialistas
+    independentes. Mantenha sempre outra cópia dos seus dados
+    importantes." Na tela de boas-vindas, na criação e na abertura de
+    repositório, no manual e no README. A CLI já mostrava o equivalente
+    em toda gravação (`ENCRYPTED_WARNING`); não foi duplicado. Sai quando
+    a auditoria fechar o R45.
+2.  **Pacote para revisores** em `docs/revisao-criptografia/` (desenho,
+    ameaças, mapa do código, testes e vetores, 25 perguntas). Montado por
+    um agente a partir do código; as divergências que ele achou foram
+    conferidas e as 7 confirmadas corrigidas nos documentos (nenhuma
+    mudança de código ou formato). A mais séria: a tabela GEAR não é
+    "embaralhada", recebe XOR com uma semente de 64 bits, e os documentos
+    afirmavam que os tamanhos dos pedaços não identificam conteúdo
+    conhecido (R43 corrigido; pergunta central para os revisores).
+3.  **`repo abrir <pasta> [--lembrar]`**: confere senha ou chave de
+    recuperação, registra, conta as versões, não altera o repositório.
+    Comando próprio em vez de reaproveitar `catalog sync` (nome claro
+    para o guia; conta versões e lembra a chave). Pelo serviço exige
+    administrador, como `catalog sync`.
+4.  **`destino recuperar`** sem cadastro, reaproveitando o download
+    conferido (`fetch_copy`, parte comum de `download_copy`): só cópia
+    cifrada (sem repositório esperado, uma cópia em claro abriria sem
+    senha com o conteúdo do servidor); SFTP só com a impressão digital
+    confirmada; credencial pedida e não guardada (não há destino
+    cadastrado onde guardar); a pasta local não pode ser nem conter
+    repositório registrado; recusado pelo serviço (computador novo, antes
+    da entrega ao serviço). Não abre a cópia sozinho: o passo seguinte é
+    `repo abrir`, que confere a senha.
+5.  **Janela**: "Abrir repositório existente" em Meus backups, com a
+    origem Pasta, Servidor SFTP ou Bucket S3 (com data opcional para
+    bucket com versões). Com servidor, baixa e abre em sequência; se a
+    senha estiver errada, a nova tentativa não baixa de novo; cópia
+    incompleta não é aberta. Pela chave de recuperação, a janela lembra
+    de criar senha nova.
+6.  **Ensaio de restauração** segue o guia (`repo abrir`) e ganha o
+    passo 5, "só com a cópia no servidor SFTP" (servidor de teste no job
+    Instalador, obrigatório na CI). S3 fica nos testes da CLI contra o
+    servidor S3 de teste (job Windows).
+
+**Alternativas.** `catalog sync` com texto novo no guia (rejeitada: não
+conta versões nem lembra a chave, e "sync" não diz nada a um leigo);
+cadastrar o destino na recuperação (rejeitada: o cadastro exige o
+repositório local, que ainda não existe, e guardaria a credencial antes
+de a pessoa decidir); abrir a cópia remota sem baixar (rejeitada: o
+motor só abre repositório local; baixar conferindo é o caminho já
+testado).
+
+**Consequências.** R134 e R135 resolvidos; R39, R43 e R45 corrigidos no
+registro. Nenhuma mudança de formato nem de catálogo (eventos de
+auditoria novos: `repository.opened_existing`, `copy.recovered`). Testes
+em TESTING.md §23.

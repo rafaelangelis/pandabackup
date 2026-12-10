@@ -21,6 +21,10 @@ Para ter uma cópia fora do computador também, cadastre depois um
 
 ## Passo 1: criar o repositório
 
+A janela **Novo repositório** começa com o aviso de que a criptografia
+ainda não foi auditada por especialistas independentes: mantenha sempre
+outra cópia dos seus dados importantes.
+
 1. No menu da esquerda, clique em **Meus backups**.
 2. Clique em **Novo repositório** (na primeira vez, o botão também
    aparece como **Criar o primeiro**).

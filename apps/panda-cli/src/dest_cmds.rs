@@ -130,6 +130,54 @@ pub enum DestCmd {
         #[arg(long, value_name = "DATA")]
         em: Option<String>,
     },
+    /// Computador novo: baixa uma cópia que está num servidor SFTP ou num
+    /// bucket S3 SEM cadastro (o cadastro ficou no computador perdido),
+    /// conferindo cada arquivo. Só cópia de repositório cifrado. Não
+    /// cadastra nada; depois abra a pasta com `repo abrir`. Código de
+    /// saída 2 se algo não veio.
+    Recuperar {
+        /// Pasta local: vazia, inexistente ou de um download anterior da
+        /// mesma cópia (que é retomado).
+        pasta: PathBuf,
+        /// Cópia num servidor SFTP: usuario@servidor[:porta]/caminho. Sem
+        /// --chave, pede a senha do servidor (não é guardada).
+        #[arg(
+            long,
+            value_name = "USUARIO@SERVIDOR[:PORTA]/CAMINHO",
+            required_unless_present = "s3",
+            conflicts_with = "s3"
+        )]
+        sftp: Option<String>,
+        /// Arquivo da chave SSH (ed25519) para entrar no servidor.
+        #[arg(long, value_name = "ARQUIVO", requires = "sftp")]
+        chave: Option<PathBuf>,
+        /// Impressão digital da chave do servidor, conferida com o
+        /// administrador (SHA256:...). Sem ela, a impressão é mostrada e é
+        /// preciso digitar "sim". Obrigatória com --senha-stdin.
+        #[arg(long, value_name = "SHA256:...", requires = "sftp")]
+        impressao: Option<String>,
+        /// Cópia num bucket S3: https://servidor[:porta]/bucket[/pasta]. Pede
+        /// o segredo da chave de acesso (não é guardado).
+        #[arg(
+            long,
+            value_name = "HTTPS://SERVIDOR/BUCKET[/PASTA]",
+            requires_all = ["regiao", "chave_acesso"]
+        )]
+        s3: Option<String>,
+        /// Região do bucket S3 (ex.: us-east-1, sa-east-1, auto).
+        #[arg(long, value_name = "REGIAO", requires = "s3")]
+        regiao: Option<String>,
+        /// Identificador da chave de acesso S3 (Access Key ID).
+        #[arg(long, value_name = "ID", requires = "s3")]
+        chave_acesso: Option<String>,
+        /// caminho (servidor/bucket) ou subdominio (bucket.servidor).
+        #[arg(long, value_name = "caminho|subdominio", requires = "s3")]
+        enderecamento: Option<String>,
+        /// Bucket S3 com versões: baixa a cópia como ela era nesta data
+        /// ("AAAA-MM-DD HH:MM", hora local), por ex. antes de um ataque.
+        #[arg(long, value_name = "DATA", requires = "s3")]
+        em: Option<String>,
+    },
     /// Destino S3 com versões: linha do tempo da cópia (o que apareceu, foi
     /// gravado por cima ou apagado, por minuto). O app só cria arquivos
     /// novos: gravação por cima ou exclusão veio de fora. Código de saída 2
@@ -267,6 +315,37 @@ pub fn run(json: bool, dirs: &AppDirs, cmd: &DestCmd) -> CmdResult {
         DestCmd::Baixar { destino, pasta, em } => {
             download(json, &cat, destino, pasta, em.as_deref())
         }
+        DestCmd::Recuperar {
+            pasta,
+            sftp,
+            chave,
+            impressao,
+            s3,
+            regiao,
+            chave_acesso,
+            enderecamento,
+            em,
+        } => {
+            let copy = match (sftp, s3) {
+                (Some(sftp), _) => remote_sftp(sftp, chave.as_deref(), impressao.as_deref())?,
+                (None, Some(s3)) => {
+                    let target = S3Target::parse(
+                        s3,
+                        regiao.as_deref().unwrap_or_default(),
+                        addressing_arg(enderecamento.as_deref())?,
+                    )
+                    .map_err(|e| (e.code(), e.to_string()))?;
+                    let auth = s3_auth(chave_acesso.as_deref().unwrap_or_default())?;
+                    destination::RemoteCopy::S3 {
+                        target,
+                        auth,
+                        as_of: em.as_deref().map(parse_as_of).transpose()?,
+                    }
+                }
+                (None, None) => return Err(("cli.args", "informe --sftp ou --s3".into())),
+            };
+            recover(json, &cat, &copy, pasta, em.is_some())
+        }
         DestCmd::Historico { destino } => history(json, &cat, destino),
         DestCmd::Confiar { destino, impressao } => trust(json, &cat, destino, impressao.as_deref()),
         DestCmd::Senha { destino } => new_secret(json, &cat, destino),
@@ -316,7 +395,31 @@ fn add_sftp(
 ) -> CmdResult {
     let target = SftpTarget::parse(location).map_err(|e| (e.code(), e.to_string()))?;
     secrets::require_fingerprint_with_stdin(fingerprint)?;
-    let (auth, secret) = match key {
+    let (auth, secret) = sftp_login(&target, key)?;
+    let d = destination::add_sftp_destination(cat, repo, &target, &auth, |hk| {
+        secrets::confirm_host_key(
+            hk,
+            fingerprint,
+            &format!(
+                "Primeira conexão com {}:{}. A chave do servidor é:",
+                target.host, target.port
+            ),
+        )
+    })
+    .map_err(eng_err)?;
+    add_sftp_finish(json, cat, &d, key.is_some(), secret.as_ref())
+}
+
+/// Credencial e o segredo digitado (senha ou frase da chave), se houver.
+type SftpLogin = (SftpAuth, Option<zeroize::Zeroizing<String>>);
+
+/// Credencial SFTP: chave SSH (com a frase, se tiver) ou senha. Devolve
+/// também o segredo digitado, se houver.
+fn sftp_login(
+    target: &SftpTarget,
+    key: Option<&Path>,
+) -> Result<SftpLogin, (&'static str, String)> {
+    Ok(match key {
         Some(k) => {
             let path = std::path::absolute(k).map_err(|e| ("cli.path", e.to_string()))?;
             let locked = panda_storage::sftp::key_needs_passphrase(&path)
@@ -344,19 +447,17 @@ fn add_sftp(
             ))?;
             (SftpAuth::Password(pw.clone()), Some(pw))
         }
-    };
-    let d = destination::add_sftp_destination(cat, repo, &target, &auth, |hk| {
-        secrets::confirm_host_key(
-            hk,
-            fingerprint,
-            &format!(
-                "Primeira conexão com {}:{}. A chave do servidor é:",
-                target.host, target.port
-            ),
-        )
     })
-    .map_err(eng_err)?;
-    if let Some(secret) = &secret
+}
+
+fn add_sftp_finish(
+    json: bool,
+    cat: &Catalog,
+    d: &panda_catalog::DestinationRecord,
+    with_key: bool,
+    secret: Option<&zeroize::Zeroizing<String>>,
+) -> CmdResult {
+    if let Some(secret) = secret
         && let Err(e) = secrets::remember_destination_secret(&d.id, secret)
     {
         // Sem a senha guardada o destino não funcionaria: desfaz o cadastro.
@@ -387,7 +488,7 @@ fn add_sftp(
     if secret.is_some() {
         println!(
             "  {} guardada só para este usuário neste computador (protegida pelo Windows).",
-            if key.is_some() {
+            if with_key {
                 "Frase da chave SSH"
             } else {
                 "Senha do servidor"
@@ -410,6 +511,93 @@ struct S3Args<'a> {
     immutable_days: Option<u32>,
 }
 
+/// `--enderecamento` da CLI.
+fn addressing_arg(a: Option<&str>) -> Result<Option<Addressing>, (&'static str, String)> {
+    match a {
+        None => Ok(None),
+        Some("caminho") => Ok(Some(Addressing::Path)),
+        Some("subdominio" | "subdomínio") => Ok(Some(Addressing::VirtualHost)),
+        Some(o) => Err((
+            "cli.args",
+            format!("--enderecamento \"{o}\": use caminho ou subdominio"),
+        )),
+    }
+}
+
+/// Chave de acesso S3: o identificador vem do argumento, o segredo é pedido.
+fn s3_auth(access_key: &str) -> Result<S3Auth, (&'static str, String)> {
+    let access_key = access_key.trim();
+    if access_key.is_empty() {
+        return Err(("cli.args", "--chave-acesso vazia".into()));
+    }
+    let secret = secrets::read_secret(&format!("Segredo da chave de acesso {access_key}: "))?;
+    Ok(S3Auth {
+        access_key: access_key.to_owned(),
+        secret,
+    })
+}
+
+/// Cópia SFTP sem cadastro: credencial e chave do servidor confirmada.
+fn remote_sftp(
+    location: &str,
+    key: Option<&Path>,
+    fingerprint: Option<&str>,
+) -> Result<destination::RemoteCopy, (&'static str, String)> {
+    let target = SftpTarget::parse(location).map_err(|e| (e.code(), e.to_string()))?;
+    secrets::require_fingerprint_with_stdin(fingerprint)?;
+    let hk = panda_storage::sftp::probe_host_key(&target).map_err(|e| (e.code(), e.to_string()))?;
+    let ok = secrets::confirm_host_key(
+        &hk,
+        fingerprint,
+        &format!(
+            "Conexão com {}:{} (sem cadastro neste computador). A chave do servidor é:",
+            target.host, target.port
+        ),
+    );
+    if !ok {
+        return Err((
+            "destination.host_key_not_confirmed",
+            "a chave do servidor não foi confirmada; nada foi baixado".into(),
+        ));
+    }
+    let (auth, _) = sftp_login(&target, key)?;
+    Ok(destination::RemoteCopy::Sftp {
+        target,
+        host_key: hk.fingerprint,
+        auth,
+    })
+}
+
+/// `destino recuperar`.
+fn recover(
+    json: bool,
+    cat: &Catalog,
+    copy: &destination::RemoteCopy,
+    to: &Path,
+    dated: bool,
+) -> CmdResult {
+    let r = destination::recover_copy(cat, copy, to).map_err(eng_err)?;
+    if json {
+        print_json(&r);
+    } else {
+        if dated && let destination::RemoteCopy::S3 { as_of: Some(t), .. } = copy {
+            println!("Cópia como era em {}:", as_of_text(*t));
+        }
+        print_download(&r);
+        if r.complete {
+            println!(
+                "Para abrir: pandabackup-cli repo abrir \"{}\" --lembrar",
+                r.target
+            );
+        }
+    }
+    Ok(if r.complete {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
+
 fn add_s3(json: bool, cat: &Catalog, repo: &Path, a: &S3Args<'_>) -> CmdResult {
     let S3Args {
         location,
@@ -418,28 +606,10 @@ fn add_s3(json: bool, cat: &Catalog, repo: &Path, a: &S3Args<'_>) -> CmdResult {
         addressing,
         immutable_days,
     } = *a;
-    let addressing = match addressing {
-        None => None,
-        Some("caminho") => Some(Addressing::Path),
-        Some("subdominio" | "subdomínio") => Some(Addressing::VirtualHost),
-        Some(o) => {
-            return Err((
-                "cli.args",
-                format!("--enderecamento \"{o}\": use caminho ou subdominio"),
-            ));
-        }
-    };
-    let target =
-        S3Target::parse(location, region, addressing).map_err(|e| (e.code(), e.to_string()))?;
-    let access_key = access_key.trim();
-    if access_key.is_empty() {
-        return Err(("cli.args", "--chave-acesso vazia".into()));
-    }
-    let secret = secrets::read_secret(&format!("Segredo da chave de acesso {access_key}: "))?;
-    let auth = S3Auth {
-        access_key: access_key.to_owned(),
-        secret: secret.clone(),
-    };
+    let target = S3Target::parse(location, region, addressing_arg(addressing)?)
+        .map_err(|e| (e.code(), e.to_string()))?;
+    let auth = s3_auth(access_key)?;
+    let secret = auth.secret.clone();
     let d = destination::add_s3_destination_with(cat, repo, &target, &auth, immutable_days)
         .map_err(eng_err)?;
     if let Err(e) = secrets::remember_destination_secret(&d.id, &secret) {

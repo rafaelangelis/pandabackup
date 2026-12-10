@@ -36,6 +36,18 @@ pub enum RepoCmd {
         #[arg(long, hide = true, value_parser = clap::value_parser!(u16).range(2..=2))]
         formato: Option<u16>,
     },
+    /// Abre um repositório que já existe (computador novo, catálogo
+    /// perdido, disco levado para outro computador): confere a senha (ou a
+    /// chave de recuperação, com `--chave-recuperacao`), registra no
+    /// catálogo e lista as versões encontradas. Não altera o repositório.
+    Abrir {
+        /// Pasta do repositório.
+        repo: PathBuf,
+        /// Lembrar a chave neste computador (protegida pelo Windows para
+        /// este usuário), para o backup automático.
+        #[arg(long)]
+        lembrar: bool,
+    },
     /// Senha do repositório: trocar, redefinir com a chave de recuperação,
     /// lembrar ou esquecer neste computador.
     #[command(subcommand)]
@@ -505,6 +517,7 @@ pub fn run_repo(json: bool, dirs: &AppDirs, cmd: &RepoCmd) -> CmdResult {
             }
             init_repo(json, &cat, repo, *lembrar, *kdf_minimo, *formato)
         }
+        RepoCmd::Abrir { repo, lembrar } => open_existing(json, &cat, repo, *lembrar),
         RepoCmd::Senha(cmd) => run_senha(json, &cat, cmd),
         RepoCmd::Verify { repo, full } => {
             let opened = open_repo(json, &cat, repo)?;
@@ -1052,6 +1065,77 @@ fn run_senha(json: bool, cat: &Catalog, cmd: &SenhaCmd) -> CmdResult {
             repository_id: &repo,
             action,
         });
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `repo abrir`: registra um repositório existente neste computador.
+fn open_existing(json: bool, cat: &Catalog, repo: &Path, lembrar: bool) -> CmdResult {
+    let creds = crate::secrets::credentials_for(repo)?;
+    let opened = open_with_hint(cat, repo, &creds)?;
+    let list = panda_engine::list_snapshots(cat, &opened.repo).map_err(eng_err)?;
+    let versions = list
+        .iter()
+        .filter(|s| s.status == SnapshotStatus::Committed)
+        .count();
+    let _ = cat.record_audit("repository.opened_existing", true, Some(opened.repo.id()));
+    // O repositório já está registrado: lembrar a chave que falhe vira
+    // aviso, não erro (a pessoa pode lembrar depois).
+    let mut warnings: Vec<String> = Vec::new();
+    let remembered = if lembrar {
+        match remember(&opened.repo) {
+            Ok(_) => {
+                let _ = cat.record_audit("repository.key_remembered", true, Some(opened.repo.id()));
+                true
+            }
+            Err((code, msg)) => {
+                warnings.push(format!(
+                    "a chave não foi lembrada neste computador ({code}: {msg}); use depois: repo senha lembrar"
+                ));
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if json {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Out<'a> {
+            repository_id: &'a str,
+            format_version: u16,
+            versions: usize,
+            moved_from: Option<&'a str>,
+            remembered: bool,
+            recovery: &'a RecoveryReport,
+            sync: &'a panda_engine::SyncReport,
+            warnings: &'a [String],
+        }
+        print_json(&Out {
+            repository_id: opened.repo.id(),
+            format_version: opened.repo.format_version(),
+            versions,
+            moved_from: opened.moved_from.as_deref(),
+            remembered,
+            recovery: &opened.recovery,
+            sync: &opened.sync,
+            warnings: &warnings,
+        });
+    } else {
+        println!("{}", warning_for(opened.repo.format_version()));
+        print_recovery(&opened.recovery);
+        println!("Repositório aberto: {}", opened.repo.id());
+        println!("Pasta: {}", repo.display());
+        if let Some(from) = &opened.moved_from {
+            println!("Estava registrado em: {from} (local atualizado)");
+        }
+        println!("{versions} versão(ões) concluída(s) encontrada(s).");
+        if remembered {
+            println!("Chave lembrada neste computador, protegida pelo Windows para este usuário.");
+        }
+        for w in &warnings {
+            eprintln!("ATENÇÃO: {w}");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

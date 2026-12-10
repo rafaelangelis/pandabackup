@@ -37,6 +37,37 @@ fn requests_become_fixed_arguments() {
         ["--senha-stdin", "repo", "init", "--lembrar", "C:\\Novo"]
     );
     assert_eq!(p.stdin.as_str(), "s3nha\ns3nha\n");
+    let p = req(serde_json::json!({
+        "op": "repoOpen", "path": "E:\\Velho", "secret": "s3nha", "recovery": false, "remember": true
+    }))
+    .unwrap();
+    assert_eq!(
+        p.args,
+        ["--senha-stdin", "repo", "abrir", "--lembrar", "E:\\Velho"]
+    );
+    assert_eq!(p.stdin.as_str(), "s3nha\n");
+    let p = req(serde_json::json!({
+        "op": "repoOpen", "path": "E:\\Velho", "secret": "AAAA-BBBB", "recovery": true, "remember": false
+    }))
+    .unwrap();
+    assert_eq!(
+        p.args,
+        [
+            "--senha-stdin",
+            "--chave-recuperacao",
+            "repo",
+            "abrir",
+            "E:\\Velho"
+        ]
+    );
+    assert_eq!(p.stdin.as_str(), "AAAA-BBBB\n");
+    // Pasta relativa ou segredo com quebra de linha: recusados.
+    for v in [
+        serde_json::json!({"op": "repoOpen", "path": "Velho", "secret": "x", "recovery": false, "remember": false}),
+        serde_json::json!({"op": "repoOpen", "path": "E:\\V", "secret": "a\nb", "recovery": false, "remember": false}),
+    ] {
+        assert!(req(v.clone()).is_err(), "{v}");
+    }
 }
 
 #[test]
@@ -1011,5 +1042,71 @@ fn real_cli_security_and_audit_end_to_end() {
         std::fs::read_to_string(&file).unwrap(),
         text,
         "não sobrescreve"
+    );
+}
+
+#[test]
+fn recovering_a_server_copy_becomes_fixed_arguments() {
+    let p = req(serde_json::json!({
+        "op": "copyRecoverSftp", "to": "D:\\Baixada", "target": "ana@srv:2222/backup",
+        "fingerprint": "SHA256:abc", "keyFile": null, "secret": "senha-do-servidor"
+    }))
+    .unwrap();
+    assert_eq!(
+        p.args,
+        [
+            "--senha-stdin",
+            "destino",
+            "recuperar",
+            "D:\\Baixada",
+            "--sftp",
+            "ana@srv:2222/backup",
+            "--impressao",
+            "SHA256:abc"
+        ]
+    );
+    assert_eq!(p.stdin.as_str(), "senha-do-servidor\n");
+    let p = req(serde_json::json!({
+        "op": "copyRecoverS3", "to": "D:\\Baixada", "url": "https://s3.exemplo/balde",
+        "region": "sa-east-1", "accessKey": "AKIA", "addressing": "caminho",
+        "at": "2026-12-01 09:30", "secret": "segredo"
+    }))
+    .unwrap();
+    assert_eq!(
+        p.args,
+        [
+            "--senha-stdin",
+            "destino",
+            "recuperar",
+            "D:\\Baixada",
+            "--s3",
+            "https://s3.exemplo/balde",
+            "--regiao",
+            "sa-east-1",
+            "--chave-acesso",
+            "AKIA",
+            "--enderecamento",
+            "caminho",
+            "--em",
+            "2026-12-01 09:30"
+        ]
+    );
+    assert_eq!(p.stdin.as_str(), "segredo\n");
+    for v in [
+        // Pasta relativa, impressão fora do formato, endereço que vira opção,
+        // bucket sem https, data fora do formato.
+        serde_json::json!({"op": "copyRecoverSftp", "to": "Baixada", "target": "a@b/c", "fingerprint": "SHA256:x", "keyFile": null, "secret": null}),
+        serde_json::json!({"op": "copyRecoverSftp", "to": "D:\\B", "target": "a@b/c", "fingerprint": "abc", "keyFile": null, "secret": null}),
+        serde_json::json!({"op": "copyRecoverSftp", "to": "D:\\B", "target": "--x", "fingerprint": "SHA256:x", "keyFile": null, "secret": null}),
+        serde_json::json!({"op": "copyRecoverS3", "to": "D:\\B", "url": "http://s3.exemplo/b", "region": "r", "accessKey": "k", "addressing": null, "at": null, "secret": "s"}),
+        serde_json::json!({"op": "copyRecoverS3", "to": "D:\\B", "url": "https://s3.exemplo/b", "region": "r", "accessKey": "k", "addressing": null, "at": "ontem", "secret": "s"}),
+        serde_json::json!({"op": "copyRecoverS3", "to": "D:\\B", "url": "https://s3.exemplo/b", "region": "r", "accessKey": "k", "addressing": null, "at": "2026-12-01 09:30 --x", "secret": "s"}),
+    ] {
+        assert!(req(v.clone()).is_err(), "{v}");
+    }
+    // Nunca como administrador.
+    assert!(
+        !r(serde_json::json!({"op": "copyRecoverS3", "to": "D:\\B", "url": "https://s3.exemplo/b", "region": "r", "accessKey": "k", "addressing": null, "at": null, "secret": "s"}))
+            .may_elevate()
     );
 }

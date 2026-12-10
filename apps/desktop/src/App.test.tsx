@@ -101,6 +101,9 @@ describe("App", () => {
     });
     render(<App />);
     const btn = await screen.findByRole("button", { name: "Preparar" });
+    expect(text(screen.getByRole("note"))).toContain(
+      "ainda não foi auditada por especialistas independentes",
+    );
     expect(ops()).not.toContain("catalogInit");
     await userEvent.click(btn);
     await screen.findByRole("heading", { name: "Painel" });
@@ -232,6 +235,9 @@ describe("Meus backups", () => {
     const user = await open();
     await user.click(screen.getByRole("button", { name: "Novo repositório" }));
     const dlg = await screen.findByRole("dialog", { name: "Novo repositório" });
+    expect(text(within(dlg).getByRole("note"))).toContain(
+      "Mantenha sempre outra cópia",
+    );
     await user.click(within(dlg).getByRole("button", { name: "Escolher…" }));
     await user.type(within(dlg).getByLabelText("Senha"), "uma-senha-longa");
     await user.type(
@@ -271,6 +277,278 @@ describe("Meus backups", () => {
       password: "uma-senha-longa",
       remember: true,
     });
+  });
+
+  it("abre um repositório existente pela senha ou pela chave de recuperação", async () => {
+    state.handler = defaultHandler({
+      repoOpen: () => ({
+        repositoryId: "r-velho",
+        versions: 3,
+        movedFrom: null,
+        remembered: true,
+        warnings: [],
+      }),
+    });
+    pick.mockResolvedValue("E:\\Velho");
+    const user = await open();
+    await user.click(
+      screen.getByRole("button", { name: "Abrir repositório existente" }),
+    );
+    let dlg = await screen.findByRole("dialog", {
+      name: "Abrir repositório existente",
+    });
+    expect(text(within(dlg).getByRole("note"))).toContain(
+      "ainda não foi auditada",
+    );
+    const go = () => within(dlg).getByRole("button", { name: "Abrir" });
+    expect(disabled(go())).toBe(true);
+    await user.click(within(dlg).getByRole("button", { name: "Escolher…" }));
+    expect(disabled(go())).toBe(true);
+    await user.type(
+      within(dlg).getByLabelText("Senha do repositório"),
+      "uma-senha-longa",
+    );
+    await user.click(go());
+    const done = await screen.findByRole("dialog", {
+      name: "Repositório aberto",
+    });
+    expect(within(done).getByText(/3 versões encontradas/)).toBeTruthy();
+    expect(within(done).queryByText(/Esqueci a senha/)).toBeNull();
+    expect(state.calls.find((c) => c.op === "repoOpen")).toEqual({
+      op: "repoOpen",
+      path: "E:\\Velho",
+      secret: "uma-senha-longa",
+      recovery: false,
+      remember: true,
+    });
+    await user.click(within(done).getByRole("button", { name: "Concluir" }));
+
+    // Pela chave de recuperação (espaços em volta ignorados).
+    state.calls = [];
+    await user.click(
+      screen.getByRole("button", { name: "Abrir repositório existente" }),
+    );
+    dlg = await screen.findByRole("dialog", {
+      name: "Abrir repositório existente",
+    });
+    await user.click(within(dlg).getByRole("button", { name: "Escolher…" }));
+    await user.click(within(dlg).getByLabelText(/usar a chave de recuperação/));
+    await user.type(
+      within(dlg).getByLabelText("Chave de recuperação"),
+      "  AAAA-BBBB  ",
+    );
+    await user.click(within(dlg).getByRole("checkbox"));
+    await user.click(go());
+    const done2 = await screen.findByRole("dialog", {
+      name: "Repositório aberto",
+    });
+    expect(within(done2).getByText(/Esqueci a senha/)).toBeTruthy();
+    expect(state.calls.find((c) => c.op === "repoOpen")).toEqual({
+      op: "repoOpen",
+      path: "E:\\Velho",
+      secret: "AAAA-BBBB",
+      recovery: true,
+      remember: false,
+    });
+  });
+
+  it("recupera de um bucket S3 sem cadastro: baixa, confere e abre", async () => {
+    let complete = false;
+    let wrong = true;
+    state.handler = defaultHandler({
+      copyRecoverS3: () => ({
+        source: "https://s3.exemplo/balde/pc1",
+        target: "D:\\Baixada",
+        filesDownloaded: 10,
+        bytesDownloaded: 1000,
+        filesAlreadyThere: 0,
+        snapshots: 2,
+        problems: complete
+          ? []
+          : [{ code: "x", file: "objects/ab", detail: "não veio" }],
+        complete,
+      }),
+      repoOpen: () => {
+        if (wrong) {
+          wrong = false;
+          throw new CliFailure("repo.wrong_password", "senha incorreta");
+        }
+        return {
+          repositoryId: "r",
+          versions: 2,
+          movedFrom: null,
+          remembered: true,
+          warnings: [],
+        };
+      },
+    });
+    pick.mockResolvedValue("D:\\Baixada");
+    const user = await open();
+    await user.click(
+      screen.getByRole("button", { name: "Abrir repositório existente" }),
+    );
+    const dlg = await screen.findByRole("dialog", {
+      name: "Abrir repositório existente",
+    });
+    await user.click(within(dlg).getByLabelText("Bucket S3"));
+    await user.type(
+      within(dlg).getByLabelText("Endereço da cópia no bucket"),
+      "https://s3.exemplo/balde/pc1",
+    );
+    await user.type(within(dlg).getByLabelText("Região"), "sa-east-1");
+    await user.type(within(dlg).getByLabelText("Chave de acesso"), "AKIA");
+    await user.type(
+      within(dlg).getByLabelText("Segredo da chave de acesso"),
+      "segredo",
+    );
+    await user.type(within(dlg).getByLabelText(/Como a cópia era em/), "ontem");
+    await user.click(within(dlg).getByRole("button", { name: "Escolher…" }));
+    await user.type(
+      within(dlg).getByLabelText("Senha do repositório"),
+      "uma-senha-longa",
+    );
+    const go = () =>
+      within(dlg).getByRole("button", { name: /Baixar e abrir|Abrir/ });
+    expect(within(dlg).getByText(/AAAA-MM-DD HH:MM \(ou deixe vazio\)/));
+    expect(disabled(go())).toBe(true);
+    await user.clear(within(dlg).getByLabelText(/Como a cópia era em/));
+    await user.type(
+      within(dlg).getByLabelText(/Como a cópia era em/),
+      "2026-12-01 09:30",
+    );
+
+    // Cópia incompleta: nada é aberto.
+    await user.click(go());
+    expect(text(await within(dlg).findByRole("alert"))).toContain(
+      "não veio inteira",
+    );
+    expect(ops()).not.toContain("repoOpen");
+    expect(state.calls.find((c) => c.op === "copyRecoverS3")).toEqual({
+      op: "copyRecoverS3",
+      to: "D:\\Baixada",
+      url: "https://s3.exemplo/balde/pc1",
+      region: "sa-east-1",
+      accessKey: "AKIA",
+      addressing: null,
+      at: "2026-12-01 09:30",
+      secret: "segredo",
+    });
+
+    // Completa, senha errada: não baixa de novo na segunda tentativa.
+    complete = true;
+    await user.click(go());
+    expect(text(await within(dlg).findByRole("alert"))).toContain(
+      "senha incorreta",
+    );
+    expect(ops().filter((o) => o === "copyRecoverS3")).toHaveLength(2);
+    expect(go().textContent).toBe("Abrir");
+    await user.click(go());
+    const done = await screen.findByRole("dialog", {
+      name: "Repositório aberto",
+    });
+    expect(within(done).getByText(/2 versões encontradas/)).toBeTruthy();
+    expect(ops().filter((o) => o === "copyRecoverS3")).toHaveLength(2);
+    expect(state.calls.filter((c) => c.op === "repoOpen").at(-1)).toEqual({
+      op: "repoOpen",
+      path: "D:\\Baixada",
+      secret: "uma-senha-longa",
+      recovery: false,
+      remember: true,
+    });
+  });
+
+  it("recupera de um servidor SFTP com a impressão digital conferida", async () => {
+    state.handler = defaultHandler({
+      copyRecoverSftp: () => ({
+        source: "ana@srv:22/b",
+        target: "D:\\Baixada",
+        filesDownloaded: 3,
+        bytesDownloaded: 10,
+        filesAlreadyThere: 0,
+        snapshots: 1,
+        problems: [],
+        complete: true,
+      }),
+      repoOpen: () => ({
+        repositoryId: "r",
+        versions: 1,
+        movedFrom: null,
+        remembered: false,
+        warnings: [],
+      }),
+    });
+    pick.mockResolvedValue("D:\\Baixada");
+    const user = await open();
+    await user.click(
+      screen.getByRole("button", { name: "Abrir repositório existente" }),
+    );
+    const dlg = await screen.findByRole("dialog", {
+      name: "Abrir repositório existente",
+    });
+    await user.click(within(dlg).getByLabelText("Servidor SFTP"));
+    await user.type(
+      within(dlg).getByLabelText("Endereço da cópia"),
+      "ana@srv:22/b",
+    );
+    await user.type(
+      within(dlg).getByLabelText(/Impressão digital do servidor/),
+      "SHA256:abc",
+    );
+    await user.type(within(dlg).getByLabelText("Senha do servidor"), "pw-srv");
+    const folderPick = within(dlg)
+      .getAllByRole("button", { name: "Escolher…" })
+      .at(-1);
+    if (!folderPick) throw new Error("sem botão de pasta");
+    await user.click(folderPick);
+    await user.click(within(dlg).getByLabelText(/usar a chave de recuperação/));
+    await user.type(
+      within(dlg).getByLabelText("Chave de recuperação"),
+      "AAAA-BBBB",
+    );
+    await user.click(within(dlg).getByRole("checkbox"));
+    await user.click(
+      within(dlg).getByRole("button", { name: "Baixar e abrir" }),
+    );
+    await screen.findByRole("dialog", { name: "Repositório aberto" });
+    expect(state.calls.find((c) => c.op === "copyRecoverSftp")).toEqual({
+      op: "copyRecoverSftp",
+      to: "D:\\Baixada",
+      target: "ana@srv:22/b",
+      fingerprint: "SHA256:abc",
+      keyFile: null,
+      secret: "pw-srv",
+    });
+    expect(state.calls.find((c) => c.op === "repoOpen")).toMatchObject({
+      path: "D:\\Baixada",
+      secret: "AAAA-BBBB",
+      recovery: true,
+      remember: false,
+    });
+  });
+
+  it("senha errada ao abrir aparece na janela, sem fechar", async () => {
+    state.handler = defaultHandler({
+      repoOpen: () => {
+        throw new CliFailure("repo.wrong_password", "senha incorreta");
+      },
+    });
+    pick.mockResolvedValue("E:\\Velho");
+    const user = await open();
+    await user.click(
+      screen.getByRole("button", { name: "Abrir repositório existente" }),
+    );
+    const dlg = await screen.findByRole("dialog", {
+      name: "Abrir repositório existente",
+    });
+    await user.click(within(dlg).getByRole("button", { name: "Escolher…" }));
+    await user.type(
+      within(dlg).getByLabelText("Senha do repositório"),
+      "errada-errada",
+    );
+    await user.click(within(dlg).getByRole("button", { name: "Abrir" }));
+    expect(text(await within(dlg).findByRole("alert"))).toContain(
+      "senha incorreta",
+    );
   });
 
   it("backup agora mostra o progresso real e o resultado", async () => {

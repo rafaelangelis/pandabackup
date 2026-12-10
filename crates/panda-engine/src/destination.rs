@@ -1996,7 +1996,171 @@ pub fn download_copy(
         }
     }
     let dest = open_dest(catalog, &d, access)?;
-    let p = dest.p();
+    let mut rep = fetch_copy(
+        catalog,
+        dest.p(),
+        CopySource {
+            expected_id: Some(&d.repository_id),
+            location: &d.location,
+            originals: std::slice::from_ref(&repo_path),
+        },
+        &abs,
+        text,
+    )?;
+    rep.destination_id = d.id.clone();
+    catalog.record_audit(
+        "destination.downloaded",
+        rep.complete,
+        Some(&format!(
+            "{}: {} baixados, {} já existiam, {} problemas, {} snapshots",
+            d.id,
+            rep.files_downloaded,
+            rep.files_already_there,
+            rep.problems.len(),
+            rep.snapshots
+        )),
+    )?;
+    Ok(rep)
+}
+
+/// Cópia num servidor, sem cadastro neste computador (computador novo,
+/// R135). A chave do servidor SFTP precisa ter sido confirmada antes
+/// (impressão digital conferida com o administrador).
+pub enum RemoteCopy {
+    Sftp {
+        target: SftpTarget,
+        host_key: String,
+        auth: SftpAuth,
+    },
+    S3 {
+        target: S3Target,
+        auth: S3Auth,
+        /// Como a cópia era nesta data (bucket com versões).
+        as_of: Option<time::OffsetDateTime>,
+    },
+}
+
+impl RemoteCopy {
+    pub fn location(&self) -> String {
+        match self {
+            Self::Sftp { target, .. } => target.location(),
+            Self::S3 { target, .. } => target.location(),
+        }
+    }
+}
+
+/// Sem segredos: só o tipo e o endereço.
+impl std::fmt::Debug for RemoteCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sftp { .. } => write!(f, "RemoteCopy::Sftp({})", self.location()),
+            Self::S3 { as_of, .. } => {
+                write!(f, "RemoteCopy::S3({}, {as_of:?})", self.location())
+            }
+        }
+    }
+}
+
+/// Baixa uma cópia que está num servidor SFTP ou S3 sem que ela esteja
+/// cadastrada (o catálogo ficou no computador perdido). Mesmas regras de
+/// [`download_copy`] (cada arquivo conferido antes de gravar, commits por
+/// último, download retomável), mais: só cópia de repositório cifrado, e a
+/// pasta local não pode ser nem conter um repositório registrado. Não
+/// cadastra nada; depois, a pasta baixada é aberta como repositório.
+pub fn recover_copy(
+    catalog: &Catalog,
+    copy: &RemoteCopy,
+    target_dir: &Path,
+) -> Result<DownloadReport, EngineError> {
+    let (abs, text) = absolute_text(target_dir)?;
+    let originals: Vec<PathBuf> = catalog
+        .repositories()?
+        .into_iter()
+        .map(|r| PathBuf::from(r.location))
+        .collect();
+    let target_cmp = comparable(&abs);
+    for o in &originals {
+        let o = comparable(o);
+        if inside(&target_cmp, &o) || inside(&o, &target_cmp) {
+            return Err(dest_err(
+                "destination.download_overlaps",
+                "a pasta do download não pode ser um repositório registrado, ficar dentro dele nem contê-lo",
+            ));
+        }
+    }
+    let dest = match copy {
+        RemoteCopy::Sftp {
+            target,
+            host_key,
+            auth,
+        } => Dest::Sftp(Box::new(SftpProvider::connect(
+            target.clone(),
+            host_key,
+            auth,
+            TEMP_DIR,
+        )?)),
+        RemoteCopy::S3 {
+            target,
+            auth,
+            as_of,
+        } => {
+            let p = S3Provider::connect(target.clone(), auth.clone(), TEMP_DIR)?;
+            if let Some(t) = as_of {
+                p.view_as_of(*t)?;
+            }
+            Dest::S3(Box::new(p))
+        }
+    };
+    let location = copy.location();
+    let rep = fetch_copy(
+        catalog,
+        dest.p(),
+        CopySource {
+            expected_id: None,
+            location: &location,
+            originals: &originals,
+        },
+        &abs,
+        text,
+    )?;
+    catalog.record_audit(
+        "copy.recovered",
+        rep.complete,
+        Some(&format!(
+            "{location}: {} baixados, {} já existiam, {} problemas, {} snapshots",
+            rep.files_downloaded,
+            rep.files_already_there,
+            rep.problems.len(),
+            rep.snapshots
+        )),
+    )?;
+    Ok(rep)
+}
+
+/// De onde vem a cópia baixada.
+struct CopySource<'a> {
+    /// Repositório esperado (destino cadastrado); `None` = recuperação sem
+    /// cadastro, que só aceita cópia cifrada.
+    expected_id: Option<&'a str>,
+    location: &'a str,
+    /// Repositórios locais que a pasta do download não pode ser.
+    originals: &'a [PathBuf],
+}
+
+/// Parte comum do download: confere e baixa a cópia de `p` para `abs`.
+fn fetch_copy(
+    catalog: &Catalog,
+    p: &dyn StorageProvider,
+    src: CopySource<'_>,
+    abs: &Path,
+    text: String,
+) -> Result<DownloadReport, EngineError> {
+    let overlap = |what: &str| {
+        dest_err(
+            "destination.download_overlaps",
+            format!("a pasta do download não pode ser {what}, ficar dentro dele nem contê-lo"),
+        )
+    };
     p.check()?;
     let _lock = p.lock(&key(LOCK_FILE)?)?;
     let header_bytes = match p.get(&key(HEADER_FILE)?, FileClass::Header.limit()) {
@@ -2010,14 +2174,26 @@ pub fn download_copy(
         Err(e) => return Err(e.into()),
     };
     let header = Repository::header_from_bytes(&header_bytes)?;
-    if header.repository_id != d.repository_id {
-        return Err(dest_err(
-            "destination.other_repository",
-            "o destino tem a cópia de OUTRO repositório; nada foi baixado",
-        ));
+    match src.expected_id {
+        Some(id) if header.repository_id != id => {
+            return Err(dest_err(
+                "destination.other_repository",
+                "o destino tem a cópia de OUTRO repositório; nada foi baixado",
+            ));
+        }
+        // Sem cadastro (R135): cópia em servidor só existe cifrada. Uma
+        // sem criptografia abriria sem senha, com o conteúdo que o
+        // servidor quisesse.
+        None if !header.is_encrypted() => {
+            return Err(dest_err(
+                "destination.copy_unencrypted",
+                "a cópia no servidor não é de um repositório cifrado; nada foi baixado",
+            ));
+        }
+        _ => {}
     }
-    refuse_downgrade(catalog, &d.location, &header)?;
-    let t = FolderProvider::new(&abs, TEMP_DIR)?;
+    refuse_downgrade(catalog, src.location, &header)?;
+    let t = FolderProvider::new(abs, TEMP_DIR)?;
     match t.check() {
         Ok(()) => match t.head(&key(HEADER_FILE)?)? {
             Some(_) => {
@@ -2039,7 +2215,7 @@ pub fn download_copy(
         Err(StorageError::RootMissing) => {
             t.create_root()?;
             if t.medium() != Medium::Network
-                && let Err(e) = panda_fs_windows::acl::restrict_to_current_user(&abs)
+                && let Err(e) = panda_fs_windows::acl::restrict_to_current_user(abs)
             {
                 tracing::info!(error = %e, "permissão restrita não aplicada na pasta do download");
             }
@@ -2048,15 +2224,15 @@ pub fn download_copy(
     }
     t.ensure_dir(&key(TEMP_DIR)?)?;
     // A pasta local é a própria cópia, ou o repositório, por outro nome?
-    if marker_seen_by(&abs, p, false)?.is_some() {
+    if marker_seen_by(abs, p, false)?.is_some() {
         return Err(overlap("a própria cópia"));
     }
-    if marker_visible(&abs, &[repo_path])?.is_some() {
+    if marker_visible(abs, src.originals)?.is_some() {
         return Err(overlap("o repositório original"));
     }
     let mut rep = DownloadReport {
-        destination_id: d.id.clone(),
-        source: d.location.clone(),
+        destination_id: String::new(),
+        source: src.location.to_owned(),
         target: text,
         files_downloaded: 0,
         bytes_downloaded: 0,
@@ -2113,18 +2289,6 @@ pub fn download_copy(
     }
     rep.snapshots = t.list(&key("commits")?)?.len() as u64;
     rep.complete = rep.problems.is_empty();
-    catalog.record_audit(
-        "destination.downloaded",
-        rep.complete,
-        Some(&format!(
-            "{}: {} baixados, {} já existiam, {} problemas, {} snapshots",
-            d.id,
-            rep.files_downloaded,
-            rep.files_already_there,
-            rep.problems.len(),
-            rep.snapshots
-        )),
-    )?;
     Ok(rep)
 }
 

@@ -8,6 +8,11 @@ TypeScript. O sistema deverá monitorar alterações continuamente, manter
 versões recuperáveis, reduzir armazenamento por deduplicação e
 compressão, criptografar dados e permitir restauração verificável.
 
+> **Aviso:** a criptografia do PANDA BACKUP ainda não foi auditada por
+> especialistas independentes (RISKS R45). Mantenha sempre outra cópia
+> dos dados importantes. Pacote para os revisores em
+> `docs/revisao-criptografia/`.
+
 ## Documentos
 
 -   `CLAUDE.md`: instruções obrigatórias para Claude Code.

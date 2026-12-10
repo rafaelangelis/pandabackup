@@ -12,6 +12,12 @@ que embaralha os seus arquivos e pede resgate). Restaurar nunca apaga nem
 sobrescreve nada: os arquivos voltam sempre numa pasta nova, conferidos um
 a um.
 
+> **Importante:** a criptografia do PANDA BACKUP ainda não foi auditada
+> por especialistas independentes. Mantenha sempre outra cópia dos seus
+> dados importantes. O programa mostra este aviso na tela de boas-vindas
+> e ao criar um repositório; a linha de comando mostra o equivalente a
+> cada gravação.
+
 ## Capítulos
 
 1. [Instalar](01-instalar.md): requisitos, o aviso do Windows

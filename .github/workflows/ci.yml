@@ -208,9 +208,16 @@ jobs:
         shell: pwsh
         run: scripts/instalador/teste-instalacao.ps1 -Antigo "$env:RUNNER_TEMP/antigo-setup.exe" -Novo "$env:RUNNER_TEMP/novo-setup.exe" -Impressao $env:PANDA_CERT_IMPRESSAO
 
+      - name: Servidor SFTP de teste para o ensaio (só 127.0.0.1)
+        shell: powershell
+        run: scripts/sftp-teste/windows-ci.ps1 -Out "$env:RUNNER_TEMP\panda-sftp"
+
       - name: Ensaio de restauração (perdi o computador)
         # Fase 13c: só com o repositório e a chave de recuperação, num
         # "computador novo" (catálogo e chaves apagados, instalação do zero).
+        # Fase 13d: e só com a cópia num servidor SFTP (R135).
+        env:
+          PANDA_REQUIRE_SFTP_TESTS: "1"
         shell: pwsh
         run: scripts/ensaio/ensaio-restauracao.ps1 -Instalador "$env:RUNNER_TEMP/novo-setup.exe"
 

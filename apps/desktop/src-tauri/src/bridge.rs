@@ -39,6 +39,14 @@ pub enum CliRequest {
         password: String,
         remember: bool,
     },
+    /// Repositório que já existe (computador novo): `secret` é a senha
+    /// ou, com `recovery`, a chave de recuperação.
+    RepoOpen {
+        path: String,
+        secret: String,
+        recovery: bool,
+        remember: bool,
+    },
     RepoStats {
         repo: String,
         password: Option<String>,
@@ -86,6 +94,26 @@ pub enum CliRequest {
         access_key: String,
         addressing: Option<String>,
         immutable_days: Option<u32>,
+        secret: String,
+    },
+    /// Computador novo: baixa sem cadastro a cópia de um servidor SFTP
+    /// (R135). Depois, `repoOpen` na pasta baixada.
+    CopyRecoverSftp {
+        to: String,
+        target: String,
+        fingerprint: String,
+        key_file: Option<String>,
+        secret: Option<String>,
+    },
+    /// Como [`CliRequest::CopyRecoverSftp`], de um bucket S3; `at` =
+    /// como a cópia era nesta data ("AAAA-MM-DD HH:MM").
+    CopyRecoverS3 {
+        to: String,
+        url: String,
+        region: String,
+        access_key: String,
+        addressing: Option<String>,
+        at: Option<String>,
         secret: String,
     },
     DestSend {
@@ -371,6 +399,7 @@ impl CliRequest {
             R::Summary => "summary",
             R::RepoList => "repoList",
             R::RepoInit { .. } => "repoInit",
+            R::RepoOpen { .. } => "repoOpen",
             R::RepoStats { .. } => "repoStats",
             R::SnapshotList { .. } => "snapshotList",
             R::SnapshotCreate { .. } => "snapshotCreate",
@@ -384,6 +413,8 @@ impl CliRequest {
             R::DestAddFolder { .. } => "destAddFolder",
             R::DestAddSftp { .. } => "destAddSftp",
             R::DestAddS3 { .. } => "destAddS3",
+            R::CopyRecoverSftp { .. } => "copyRecoverSftp",
+            R::CopyRecoverS3 { .. } => "copyRecoverS3",
             R::DestSend { .. } => "destSend",
             R::DestVerify { .. } => "destVerify",
             R::DestRemove { .. } => "destRemove",
@@ -574,6 +605,55 @@ fn every(v: &str) -> Result<String, BridgeError> {
 
 /// Senhas opcionais: sem ela, a CLI usa a chave lembrada; se precisar e não
 /// tiver, responde com o erro de senha e a tela pede.
+/// Servidor SFTP: endereço, impressão digital conferida e chave SSH.
+fn sftp_args(
+    target: String,
+    fingerprint: String,
+    key_file: Option<String>,
+) -> Result<Vec<String>, BridgeError> {
+    no_dash(&target, "endereço SFTP")?;
+    if !fingerprint.starts_with("SHA256:") {
+        return Err(bad("impressão digital: use o formato SHA256:..."));
+    }
+    no_dash(&fingerprint, "impressão digital")?;
+    let mut a = vec!["--sftp".into(), target, "--impressao".into(), fingerprint];
+    if let Some(k) = key_file {
+        a.push("--chave".into());
+        a.push(abs_path(&k, "arquivo da chave SSH")?);
+    }
+    Ok(a)
+}
+
+/// Bucket S3: endereço, região, chave de acesso e endereçamento.
+fn s3_args(
+    url: String,
+    region: String,
+    access_key: String,
+    addressing: Option<String>,
+) -> Result<Vec<String>, BridgeError> {
+    if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") {
+        return Err(bad("endereço do bucket: use https://"));
+    }
+    no_dash(&region, "região")?;
+    no_dash(&access_key, "chave de acesso")?;
+    let mut a = vec![
+        "--s3".into(),
+        url,
+        "--regiao".into(),
+        region,
+        "--chave-acesso".into(),
+        access_key,
+    ];
+    if let Some(e) = addressing {
+        if e != "caminho" && e != "subdominio" {
+            return Err(bad("endereçamento: caminho ou subdominio"));
+        }
+        a.push("--enderecamento".into());
+        a.push(e);
+    }
+    Ok(a)
+}
+
 fn with_secrets(mut p: Plan, secrets: &[&str]) -> Result<Plan, BridgeError> {
     for s in secrets {
         secret_line(s)?;
@@ -608,6 +688,25 @@ impl CliRequest {
                 }
                 a.push(&path);
                 with_secrets(plan(&a, false), &[&password, &password])?
+            }
+            R::RepoOpen {
+                path,
+                secret,
+                recovery,
+                remember,
+            } => {
+                let secret = Zeroizing::new(secret);
+                let path = abs_path(&path, "pasta do repositório")?;
+                let mut a = vec!["--senha-stdin"];
+                if recovery {
+                    a.push("--chave-recuperacao");
+                }
+                a.extend(["repo", "abrir"]);
+                if remember {
+                    a.push("--lembrar");
+                }
+                a.push(&path);
+                with_secrets(plan(&a, false), &[&secret])?
             }
             R::RepoStats { repo, password } => {
                 let password = password.map(Zeroizing::new);
@@ -670,25 +769,13 @@ impl CliRequest {
             } => {
                 let secret = secret.map(Zeroizing::new);
                 let repo = abs_path(&repo, "repositório")?;
-                no_dash(&target, "endereço SFTP")?;
-                if !fingerprint.starts_with("SHA256:") {
-                    return Err(bad("impressão digital: use o formato SHA256:..."));
-                }
-                no_dash(&fingerprint, "impressão digital")?;
                 let mut a = vec![
                     "--senha-stdin".to_owned(),
                     "destino".into(),
                     "adicionar".into(),
                     repo,
-                    "--sftp".into(),
-                    target,
-                    "--impressao".into(),
-                    fingerprint,
                 ];
-                if let Some(k) = key_file {
-                    a.push("--chave".into());
-                    a.push(abs_path(&k, "arquivo da chave SSH")?);
-                }
+                a.extend(sftp_args(target, fingerprint, key_file)?);
                 let refs: Vec<&str> = a.iter().map(String::as_str).collect();
                 with_secrets(
                     plan(&refs, false),
@@ -706,33 +793,73 @@ impl CliRequest {
             } => {
                 let secret = Zeroizing::new(secret);
                 let repo = abs_path(&repo, "repositório")?;
-                if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") {
-                    return Err(bad("endereço do bucket: use https://"));
-                }
-                no_dash(&region, "região")?;
-                no_dash(&access_key, "chave de acesso")?;
                 let mut a = vec![
                     "--senha-stdin".to_owned(),
                     "destino".into(),
                     "adicionar".into(),
                     repo,
-                    "--s3".into(),
-                    url,
-                    "--regiao".into(),
-                    region,
-                    "--chave-acesso".into(),
-                    access_key,
                 ];
-                if let Some(e) = addressing {
-                    if e != "caminho" && e != "subdominio" {
-                        return Err(bad("endereçamento: caminho ou subdominio"));
-                    }
-                    a.push("--enderecamento".into());
-                    a.push(e);
-                }
+                a.extend(s3_args(url, region, access_key, addressing)?);
                 if let Some(d) = immutable_days {
                     a.push("--imutavel-dias".into());
                     a.push(d.to_string());
+                }
+                let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+                with_secrets(plan(&refs, false), &[&secret])?
+            }
+            R::CopyRecoverSftp {
+                to,
+                target,
+                fingerprint,
+                key_file,
+                secret,
+            } => {
+                let secret = secret.map(Zeroizing::new);
+                let to = abs_path(&to, "pasta do download")?;
+                let mut a = vec![
+                    "--senha-stdin".to_owned(),
+                    "destino".into(),
+                    "recuperar".into(),
+                    to,
+                ];
+                a.extend(sftp_args(target, fingerprint, key_file)?);
+                let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+                with_secrets(
+                    plan(&refs, false),
+                    &secret.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                )?
+            }
+            R::CopyRecoverS3 {
+                to,
+                url,
+                region,
+                access_key,
+                addressing,
+                at,
+                secret,
+            } => {
+                let secret = Zeroizing::new(secret);
+                let to = abs_path(&to, "pasta do download")?;
+                let mut a = vec![
+                    "--senha-stdin".to_owned(),
+                    "destino".into(),
+                    "recuperar".into(),
+                    to,
+                ];
+                a.extend(s3_args(url, region, access_key, addressing)?);
+                if let Some(t) = at {
+                    let ok = t.len() == 16
+                        && t.chars().enumerate().all(|(i, c)| match i {
+                            4 | 7 => c == '-',
+                            10 => c == ' ',
+                            13 => c == ':',
+                            _ => c.is_ascii_digit(),
+                        });
+                    if !ok {
+                        return Err(bad("data da cópia: use AAAA-MM-DD HH:MM"));
+                    }
+                    a.push("--em".into());
+                    a.push(t);
                 }
                 let refs: Vec<&str> = a.iter().map(String::as_str).collect();
                 with_secrets(plan(&refs, false), &[&secret])?

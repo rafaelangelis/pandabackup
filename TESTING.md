@@ -1042,3 +1042,25 @@ quatro jobs verdes. Ensaio de restauração: todas as conferências;
 `MEDIDA recuperação completa (instalar, sincronizar, verificar, restaurar
 2 snapshots): 3.1 s` (61 arquivos pequenos; não é medida de desempenho
 geral, ver R124). Rollback para a versão anterior: todas as conferências.
+
+## 23. Fase 13d — abrir repositório existente e recuperar de servidor (ADR-037)
+
+| Teste | O que confere |
+|---|---|
+| `crypto.rs::an_existing_repository_opens_on_a_new_computer` | catálogo vazio: senha errada não registra nada; pela senha registra, mostra 1 versão e o aviso de criptografia experimental, sem lembrar a chave; noutro catálogo, pela chave de recuperação com `--lembrar`, depois abre sem pedir nada; a chave não aparece na saída |
+| `destinos_sftp.rs::a_new_computer_recovers_from_the_server_copy_alone` | servidor SFTP real: sem impressão digital (com entrada padrão), impressão errada e senha do servidor errada não baixam nada; certo baixa 1 snapshot completo, de novo retoma sem baixar; `repo abrir` + restauração igual ao original; download dentro de repositório registrado recusado |
+| `destinos_s3.rs::a_new_computer_recovers_from_the_bucket_copy_alone` | S3 real: segredo errado não baixa nada nem aparece; certo baixa, abre e restaura igual |
+| `destinos_s3.rs::recovering_an_unencrypted_copy_is_refused` | bucket com o cabeçalho de um repositório sem criptografia: `destination.copy_unencrypted`, nada baixado |
+| `bridge::tests::requests_become_fixed_arguments` (repoOpen) e `recovering_a_server_copy_becomes_fixed_arguments` | argumentos fixos, segredo só pela entrada padrão, pasta relativa, impressão fora do formato, endereço que vira opção, bucket sem https e data fora do formato recusados; nunca como administrador |
+| `App.test.tsx` (Meus backups) | aviso na tela de boas-vindas e nas janelas de criar e abrir; abrir pela senha e pela chave (espaços ignorados); senha errada aparece sem fechar; S3: data inválida bloqueia, cópia incompleta não abre, senha errada não baixa de novo; SFTP com impressão digital e chave de recuperação |
+| Ensaio de restauração (job Instalador) | passo 3 pelo `repo abrir` do guia; passo 5: catálogo e repositório apagados, só a cópia no servidor SFTP: senha do servidor errada não baixa, certa baixa 2 snapshots, abre com a chave, restaura os dois iguais; linha `MEDIDA` |
+
+**Não coberto por teste automático:** a janela contra a CLI real com
+servidor (a ponte é testada com a CLI real em outras operações; esta
+usa os mesmos caminhos) e o S3 imutável real na recuperação (R89).
+
+**Resultado na CI** (2026-12-10, run 48630108725, `windows-latest`): os
+quatro jobs verdes; testes SFTP e S3 reais da recuperação passaram.
+Ensaio: `MEDIDA recuperação completa ... 2.8 s` e `MEDIDA recuperação só
+do servidor SFTP (baixar, abrir, restaurar 2 snapshots): 1.7 s` (61
+arquivos pequenos, servidor local; não é medida de desempenho geral).

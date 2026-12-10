@@ -3,10 +3,11 @@
 //!
 //! - **Divisão:** só a função de corte (`cut_gear`) e a escolha de máscaras
 //!   vêm do crate `fastcdc` (versão fixada); a leitura é feita aqui, com
-//!   buffer do tamanho máximo do pedaço (memória limitada). A tabela GEAR é
-//!   embaralhada por uma semente derivada da chave do repositório, para que
-//!   os tamanhos dos pedaços não revelem conteúdo conhecido quando houver
-//!   criptografia (Fase 7). Fronteiras fixadas por teste "golden".
+//!   buffer do tamanho máximo do pedaço (memória limitada). Cada entrada da
+//!   tabela GEAR recebe um XOR com uma semente derivada da chave do
+//!   repositório: as fronteiras dependem da chave, mas a sequência de
+//!   tamanhos ainda pode reconhecer conteúdo conhecido (RISKS R43).
+//!   Fronteiras fixadas por teste "golden".
 //! - **Identificador:** `HMAC-SHA-256(chave, DOMAIN || pedaço)`, 32 bytes,
 //!   sem truncamento. Não é o hash público do conteúdo; repositórios
 //!   diferentes têm chaves diferentes.
@@ -115,7 +116,7 @@ impl IndexKey {
     }
 }
 
-/// Divisor de conteúdo de um repositório (parâmetros + tabela embaralhada).
+/// Divisor de conteúdo de um repositório (parâmetros + tabela com a semente).
 #[derive(Clone)]
 pub struct Chunker {
     params: ChunkParams,

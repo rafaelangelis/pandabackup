@@ -46,6 +46,27 @@ export interface RepoInitResult {
   warnings: string[];
 }
 
+/** `repo abrir --json`: repositório que já existia, agora registrado. */
+export interface RepoOpenResult {
+  repositoryId: string;
+  versions: number;
+  movedFrom: string | null;
+  remembered: boolean;
+  warnings: string[];
+}
+
+/** `destino recuperar --json` (o mesmo relatório de `destino baixar`). */
+export interface DownloadReport {
+  source: string;
+  target: string;
+  filesDownloaded: number;
+  bytesDownloaded: number;
+  filesAlreadyThere: number;
+  snapshots: number;
+  problems: { code: string; file: string; detail: string }[];
+  complete: boolean;
+}
+
 export interface RepoStats {
   repositoryId: string;
   snapshots: number;

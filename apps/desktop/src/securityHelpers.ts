@@ -160,6 +160,7 @@ export const AUDIT_LABEL: Record<string, string> = {
   "monitor.folder_removed": "Pasta monitorada removida",
   "monitor.elevated_confirmation": "Monitor como administrador confirmado",
   "repository.created": "Repositório criado",
+  "repository.opened_existing": "Repositório existente aberto neste computador",
   "repository.password_changed": "Senha trocada",
   "repository.recovered": "Senha redefinida com a chave de recuperação",
   "repository.recovery_key_replaced": "Chave de recuperação trocada",

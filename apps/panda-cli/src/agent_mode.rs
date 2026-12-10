@@ -90,6 +90,9 @@ pub(crate) fn policy(ctx: &ChildContext, cmd: &Command) -> Result<Policy, Err> {
         Command::Repo(r) => match r {
             // A pasta é criada como o administrador, já só do serviço.
             RepoCmd::Init { .. } => ADMIN,
+            // Registra um repositório no catálogo do serviço (como
+            // `catalog sync`).
+            RepoCmd::Abrir { .. } => ADMIN,
             RepoCmd::Verify { .. } | RepoCmd::List | RepoCmd::Estatisticas { .. } => USER,
             RepoCmd::Gc { .. } => ADMIN,
             RepoCmd::Esquecer { desfazer, .. } => {
@@ -136,6 +139,12 @@ pub(crate) fn policy(ctx: &ChildContext, cmd: &Command) -> Result<Policy, Err> {
             | DestCmd::Baixar { .. }
             | DestCmd::Historico { .. } => USER,
             DestCmd::Confiar { .. } | DestCmd::Senha { .. } | DestCmd::Remover { .. } => ADMIN,
+            // Computador novo, antes de entregar os backups ao serviço.
+            DestCmd::Recuperar { .. } => {
+                return Err(refused(
+                    "recuperar uma cópia é feito como o usuário, antes de entregar os backups ao serviço",
+                ));
+            }
         },
         Command::Seguranca(s) => match s {
             SegurancaCmd::Status { .. } => USER,

@@ -414,3 +414,96 @@ fn a_byte_order_mark_from_powershell_is_not_part_of_the_password() {
         assert!(o.status.success(), "{}", out(&o));
     }
 }
+
+/// R134: computador novo (catálogo vazio, nenhuma chave lembrada) abre o
+/// repositório que já existe, pela senha ou pela chave de recuperação.
+#[test]
+fn an_existing_repository_opens_on_a_new_computer() {
+    let old = tempfile::tempdir().unwrap();
+    let repo = old.path().join("repo");
+    let repo_s = repo.to_str().unwrap();
+    let src = old.path().join("origem");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"conteudo").unwrap();
+    let o = cli(
+        old.path(),
+        &[
+            "--senha-stdin",
+            "--json",
+            "repo",
+            "init",
+            "--kdf-minimo",
+            repo_s,
+        ],
+        &format!("{PW}\n{PW}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let rk = json(&o)["recoveryKey"].as_str().unwrap().to_owned();
+    let o = cli(
+        old.path(),
+        &[
+            "--senha-stdin",
+            "snapshot",
+            "create",
+            repo_s,
+            "--dir",
+            src.to_str().unwrap(),
+        ],
+        &format!("{PW}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+
+    // Senha errada: nada registrado.
+    let new = tempfile::tempdir().unwrap();
+    let n = new.path();
+    let o = cli(
+        n,
+        &["--senha-stdin", "repo", "abrir", repo_s],
+        "senha-errada-999\n",
+    );
+    assert!(out(&o).contains("repo.wrong_password"), "{}", out(&o));
+    let o = cli(n, &["--json", "repo", "list"], "");
+    assert_eq!(json(&o).as_array().map(Vec::len), Some(0), "{}", out(&o));
+
+    // Pela senha, sem lembrar: registrado, a versão aparece, o aviso
+    // da criptografia não auditada também.
+    let o = cli(
+        n,
+        &["--senha-stdin", "repo", "abrir", repo_s],
+        &format!("{PW}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let text = out(&o);
+    assert!(text.contains("1 versão(ões) concluída(s)"), "{text}");
+    assert!(text.contains("EXPERIMENTAL"), "{text}");
+    let o = cli(n, &["--json", "repo", "list"], "");
+    assert_eq!(json(&o).as_array().map(Vec::len), Some(1), "{}", out(&o));
+    let o = cli(n, &["repo", "verify", repo_s], "");
+    assert!(out(&o).contains("cli.no_console"), "{}", out(&o));
+
+    // Outro computador novo, pela chave de recuperação, lembrando a chave:
+    // depois abre sem pedir nada.
+    let other = tempfile::tempdir().unwrap();
+    let m = other.path();
+    let o = cli(
+        m,
+        &[
+            "--json",
+            "--chave-recuperacao",
+            "--senha-stdin",
+            "repo",
+            "abrir",
+            "--lembrar",
+            repo_s,
+        ],
+        &format!("{rk}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let v = json(&o);
+    assert_eq!(v["versions"], 1, "{v}");
+    assert_eq!(v["remembered"], true, "{v}");
+    assert_eq!(v["formatVersion"], 3, "{v}");
+    assert!(!out(&o).contains(&rk));
+    let o = cli(m, &["repo", "verify", repo_s], "");
+    assert!(o.status.success(), "{}", out(&o));
+}

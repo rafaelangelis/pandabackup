@@ -23,6 +23,8 @@ import {
   useLoad,
 } from "../data";
 import { formatAgo, formatBytes } from "../format";
+import { AUDIT_NOTICE } from "../notices";
+import { OpenRepo } from "./OpenRepo";
 import { ConfirmDialog, useOperation } from "../useOperation";
 
 /** Mínimo de caracteres da senha nova: o mesmo do motor (MIN_PASSWORD_CHARS), que confere de novo. */
@@ -32,6 +34,7 @@ export function Backups() {
   const { value: ov, error, reload } = useLoad(loadOverview);
   const op = useOperation();
   const [creating, setCreating] = useState(false);
+  const [opening, setOpening] = useState(false);
   const [done, setDone] = useState<string | null>(null);
   const [removing, setRemoving] = useState<MonitoredFolder | null>(null);
 
@@ -102,15 +105,26 @@ export function Backups() {
     <div className="page">
       <header className="page-head">
         <h1>Meus backups</h1>
-        <button
-          type="button"
-          className="btn"
-          onClick={() => {
-            setCreating(true);
-          }}
-        >
-          <IconPlus /> Novo repositório
-        </button>
+        <div className="actions">
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              setOpening(true);
+            }}
+          >
+            <IconFolder /> Abrir repositório existente
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setCreating(true);
+            }}
+          >
+            <IconPlus /> Novo repositório
+          </button>
+        </div>
       </header>
       <p className="muted">
         Um repositório é a pasta cifrada onde as versões ficam guardadas.
@@ -132,6 +146,10 @@ export function Backups() {
       {ov.repos.length === 0 && (
         <div className="card empty">
           <p>Nenhum repositório ainda.</p>
+          <p className="muted small">
+            Já tem backups de outro computador ou de um disco externo? Use
+            “Abrir repositório existente”.
+          </p>
           <button
             type="button"
             className="btn"
@@ -270,6 +288,14 @@ export function Backups() {
           }}
         />
       )}
+      {opening && (
+        <OpenRepo
+          onClose={(opened) => {
+            setOpening(false);
+            if (opened) void reload();
+          }}
+        />
+      )}
       {removing && (
         <ConfirmDialog
           title="Parar de monitorar?"
@@ -388,6 +414,9 @@ export function CreateRepo({
       closable={!busy}
     >
       <form className="form" onSubmit={(e) => void submit(e)}>
+        <p className="alert alert-warn small" role="note">
+          {AUDIT_NOTICE}
+        </p>
         <div className="field">
           <span>Pasta do repositório (vazia)</span>
           <div className="row">

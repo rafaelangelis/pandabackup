@@ -467,3 +467,129 @@ fn key_destination_asks_to_confirm_the_server_key() {
     );
     assert_eq!(err_code(&o), "cli.args", "{}", out(&o));
 }
+
+/// R135: computador novo, sem cadastro, só com a cópia no servidor SFTP.
+#[test]
+fn a_new_computer_recovers_from_the_server_copy_alone() {
+    let Some(srv) = server() else { return };
+    let old = tempfile::tempdir().unwrap();
+    let b = old.path();
+    let (repo, snap) = repo_with_snapshot(b);
+    let loc = srv.fresh("recuperar");
+    let fp = srv.fingerprint();
+    let server_pw = format!("{}\n", srv.password);
+    let o = cli(
+        b,
+        &[
+            "--senha-stdin",
+            "destino",
+            "adicionar",
+            repo.to_str().unwrap(),
+            "--sftp",
+            &loc,
+            "--impressao",
+            &fp,
+        ],
+        &server_pw,
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let o = cli(b, &["--json", "destino", "listar"], "");
+    let id = json(&o)[0]["id"].as_str().unwrap().to_owned();
+    let o = cli(b, &["destino", "enviar", &id], "");
+    assert!(o.status.success(), "{}", out(&o));
+
+    let new = tempfile::tempdir().unwrap();
+    let n = new.path();
+    let to = n.join("baixada");
+    let to_s = to.to_str().unwrap();
+    let recover = |extra: &[&str], input: &str| {
+        let mut args = vec![
+            "--senha-stdin",
+            "--json",
+            "destino",
+            "recuperar",
+            to_s,
+            "--sftp",
+            &loc,
+        ];
+        args.extend_from_slice(extra);
+        cli(n, &args, input)
+    };
+    // Sem a impressão digital (entrada padrão), com a errada, com a senha
+    // do servidor errada: nada baixado.
+    let o = recover(&[], &server_pw);
+    assert_eq!(err_code(&o), "cli.fingerprint_required", "{}", out(&o));
+    let o = recover(
+        &[
+            "--impressao",
+            "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ],
+        &server_pw,
+    );
+    assert_eq!(
+        err_code(&o),
+        "destination.host_key_not_confirmed",
+        "{}",
+        out(&o)
+    );
+    let o = recover(&["--impressao", &fp], "senha-errada-do-servidor\n");
+    assert_eq!(err_code(&o), "destination.auth_failed", "{}", out(&o));
+    assert!(!out(&o).contains("senha-errada-do-servidor"));
+    assert!(!to.join("PANDA-REPOSITORY").exists());
+
+    // Certo; de novo, retomado sem baixar nada.
+    let o = recover(&["--impressao", &fp], &server_pw);
+    assert!(o.status.success(), "{}", out(&o));
+    let v = json(&o);
+    assert_eq!(v["complete"], true, "{v}");
+    assert_eq!(v["snapshots"], 1, "{v}");
+    assert!(!out(&o).contains(&srv.password));
+    let o = recover(&["--impressao", &fp], &server_pw);
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(json(&o)["filesDownloaded"], 0, "{}", out(&o));
+
+    // Abrir e restaurar: igual ao original.
+    let o = cli(
+        n,
+        &["--senha-stdin", "repo", "abrir", to_s],
+        &format!("{PW}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(out(&o).contains("1 versão(ões)"), "{}", out(&o));
+    let back = n.join("restaurado");
+    let o = cli(
+        n,
+        &[
+            "--senha-stdin",
+            "restore",
+            to_s,
+            &snap,
+            "--to",
+            back.to_str().unwrap(),
+        ],
+        &format!("{PW}\n"),
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(
+        std::fs::read(back.join("doc.txt")).unwrap(),
+        b"documento importante"
+    );
+
+    // Nunca por cima de um repositório registrado.
+    let o = cli(
+        n,
+        &[
+            "--senha-stdin",
+            "--json",
+            "destino",
+            "recuperar",
+            to.join("dentro").to_str().unwrap(),
+            "--sftp",
+            &loc,
+            "--impressao",
+            &fp,
+        ],
+        &server_pw,
+    );
+    assert_eq!(err_code(&o), "destination.download_overlaps", "{}", out(&o));
+}

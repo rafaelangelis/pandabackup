@@ -38,10 +38,12 @@ credenciais separadas e retenção/imutabilidade do lado do provedor.
 
 Implementado na Fase 7 (formato 3, REPOSITORY_FORMAT §12, ADR-017):
 XChaCha20-Poly1305 com nonce aleatório de 192 bits por gravação e
-auditoria de nonces na verificação completa; Argon2id calibrado (~1 s,
-mínimo 64 MiB/t=3) para a KEK da senha; chave mestra aleatória que só
-cifra o keyset; chaves independentes de índice (HMAC), metadados e
-dados (com id, para rotação); subchaves HKDF-SHA-256 por finalidade;
+auditoria de nonces na verificação completa; Argon2id calibrado (256 MiB,
+passadas para ~1 s neste computador, entre 3 e 16; ao abrir, aceita a
+partir de 64 MiB/t=3) para a KEK da senha; chave mestra aleatória que só
+cifra o keyset (por uma subchave HKDF-SHA-256 dela); chaves aleatórias e
+independentes de índice (HMAC), metadados e dados (com id, para
+rotação);
 contexto autenticado com tipo, id do repositório, nome lógico, versão,
 codec e id da chave. **Ainda sem revisão profissional independente**
 (RISKS R45).
@@ -62,7 +64,8 @@ codec e id da chave. **Ainda sem revisão profissional independente**
     irrecuperável.
 
 Fase 7: chave de recuperação obrigatória (256 bits + conferência,
-mostrada uma vez e digitada de volta); troca de senha regrava só o
+mostrada uma vez; digitada de volta só no console interativo, não com
+`--senha-stdin`/`--json` nem na janela, que pede só a confirmação "guardei"); troca de senha regrava só o
 slot da senha; "lembrar neste computador" opcional guarda a chave
 mestra com DPAPI **fora** do repositório (RISKS R42); senha nunca por
 argumento ou variável de ambiente; rotação da chave de dados prevista
@@ -314,6 +317,27 @@ Relatório completo em `docs/REVISAO_SEGURANCA_13C.md`. Mudanças:
 - Modo filho do serviço só em conta de serviço; `--canal*` recusado nos
   pedidos ao serviço; bandeja sem ponteiro em mensagem de janela.
 - Restauração em caminhos `\\?\` (nomes de dispositivo como arquivos).
+
+### 7.7 Computador novo: abrir e recuperar sem cadastro (Fase 13d, ADR-037)
+
+- Aviso de criptografia não auditada (R45) também na janela: tela de
+  boas-vindas, criação e abertura de repositório.
+- `repo abrir`: registra um repositório existente depois de conferir a
+  senha ou a chave de recuperação (AEAD do slot); senha errada não
+  registra nada; não altera o repositório. Pelo serviço exige
+  administrador, como `catalog sync`.
+- `destino recuperar` (R135): baixa sem cadastro uma cópia SFTP ou S3.
+  Mesmas regras do download de destino cadastrado (cada arquivo
+  conferido antes de gravar, commits por último, nada sobrescrito), e
+  ainda: **só cópia cifrada** (sem repositório esperado, uma cópia sem
+  criptografia abriria sem senha com o conteúdo que o servidor
+  quisesse); SFTP só com a impressão digital da chave do servidor
+  confirmada (`--impressao` ou "sim" no console, obrigatória com
+  `--senha-stdin`); credenciais do servidor pedidas e **não guardadas**;
+  a pasta local não pode ser nem conter um repositório registrado;
+  recusado pelo serviço (roda como o usuário). Um servidor malicioso
+  pode servir a cópia de outro repositório cifrado: ela não abre com a
+  senha nem com a chave de recuperação do usuário.
 
 ## 8. Ransomware e imutabilidade
 
