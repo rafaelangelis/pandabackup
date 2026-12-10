@@ -10,6 +10,7 @@
 //! - [`ntfs`]: permissões, fluxos alternativos, hard links e data de
 //!   mudança (manifest v4, R24).
 //! - [`watch`]: vigia de pasta (`ReadDirectoryChangesW`).
+//! - [`usn`]: leitura (só leitura, sem administrador) do USN Journal.
 //! - [`console`]: Ctrl+C vira pedido de parada ordenada.
 //! - [`vss`]: cópia de sombra do volume (arquivos em uso; exige administrador).
 //! - [`token`], [`pipe`], [`svc`], [`authz`]: serviço do agente (tokens e
@@ -40,6 +41,7 @@ pub mod process;
 pub mod reparse;
 pub mod svc;
 pub mod token;
+pub mod usn;
 pub mod vss;
 pub mod watch;
 mod wide;

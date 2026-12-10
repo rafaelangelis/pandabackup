@@ -122,6 +122,16 @@ $soSystem = Join-Path $origem 'so-system.txt'
 Set-Content $soSystem 'o usuario nao pode ler'
 icacls $soSystem /inheritance:r /grant:r '*S-1-5-18:F' | Out-Null
 
+# USN Journal (parte B, ADR-033): o PANDA só LÊ o journal, nunca o cria.
+# Se o disco da pasta de teste não tiver um, o runner descartável cria
+# aqui, para a prova de que a conta do serviço lê sem administrador.
+$volume = Split-Path -Qualifier $origem
+fsutil usn queryjournal $volume *> $null
+if ($LASTEXITCODE -ne 0) {
+    fsutil usn createjournal m=33554432 a=4194304 $volume | Out-Null
+    Write-Host "  (journal criado em $volume só para este teste)"
+}
+
 Write-Host '== Preparação (modo local)'
 Confere ((Invoke-Panda @('catalog', 'init')).Codigo -eq 0) 'catálogo local criado'
 $r = Invoke-Panda @('--senha-stdin', 'repo', 'init', '--kdf-minimo', '--lembrar', $repo) "$senha`n$senha`n"
@@ -188,6 +198,17 @@ for ($i = 0; $i -lt 60 -and $depois -le $antes; $i++) {
     $depois = ((Invoke-Panda @('--json', 'snapshot', 'list', $repo)).Saida | ConvertFrom-Json).Count
 }
 Confere ($depois -gt $antes) "o monitor do serviço gravou um snapshot ($antes -> $depois)"
+# O ciclo seguinte ao primeiro (que confere a pasta inteira) usa o USN
+# Journal, lido pela conta virtual do serviço, sem administrador.
+$jornal = $null
+for ($i = 0; $i -lt 30; $i++) {
+    $st = (Invoke-Panda @('--json', 'monitor', 'status')).Saida | ConvertFrom-Json
+    $jornal = @($st | Where-Object { $_.folder.sourcePath -eq $origem })[0].journal
+    if ($jornal -and $jornal.lastByJournal) { break }
+    Set-Content (Join-Path $origem 'c.txt') "mais um $i"
+    Start-Sleep -Seconds 2
+}
+Confere ($jornal -and $jornal.lastByJournal) "ciclo do serviço pelo USN Journal ($($jornal | ConvertTo-Json -Compress))"
 $logServico = Join-Path $env:ProgramData "$Servico\agente.log"
 # Maiúsculas contam: "administrador: true/false" aparece em toda linha de pedido.
 Confere (-not (Select-String -Path $logServico -Pattern 'ADMINISTRADOR' -SimpleMatch -CaseSensitive -Quiet)) 'monitor do serviço não se diz administrador'

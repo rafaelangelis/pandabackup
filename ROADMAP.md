@@ -240,8 +240,10 @@ antes/depois); restauração devolve ACLs/streams/hard links conferidos.
 Dividida em duas partes com aprovações separadas (plano aprovado em
 2026-12-09): **parte A — R24** (manifest v4, ADR-032) aprovada em
 2026-12-09; **parte B — USN** (leitura sem administrador por
-`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, cursor no catálogo, ciclo que
-relista só as pastas sujas) depois.
+`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, posição no catálogo, ciclo que
+relista só as pastas que mudaram; ADR-033) aprovada em 2026-12-10
+(CI verde; medido: 50 000 arquivos com 10 mudados, 1 051 → 10 pastas
+listadas, ciclo ~8,1 s → ~4,9 s). **Fase "USN + R24" concluída.**
 
 ## Fase 13 --- Qualidade e lançamento
 

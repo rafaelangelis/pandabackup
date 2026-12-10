@@ -39,6 +39,7 @@ use crate::activity::{
     ActivityExclusions, ActivityObserver, ActivitySignals, ContentSample, ObservedFile, Sampler,
     extension_of,
 };
+use crate::journal::{self, Scope};
 use crate::{EngineError, finish_snapshot, source_err};
 use panda_catalog::Catalog;
 use panda_fs_windows::identity::{FileIdentity, identity_of, identity_of_file};
@@ -95,6 +96,9 @@ pub struct FolderSnapshotOutcome {
     pub unchanged_files: u64,
     /// Arquivos/pastas com a versão anterior mantida (não puderam ser lidos).
     pub kept_previous: u64,
+    /// Pastas listadas do disco (num ciclo pelo journal, só as que
+    /// mudaram; as outras vieram do snapshot-base).
+    pub listed_directories: u64,
     pub commit: CommitOutcome,
     pub vss: VssReport,
     /// Sinais de atividade suspeita (Fase 11): só num backup incremental
@@ -152,6 +156,10 @@ pub struct FolderBackup<'a> {
     /// Medir sinais de atividade suspeita (Fase 11), com estas exceções.
     /// Só vale com snapshot-base.
     pub activity: Option<&'a ActivityExclusions>,
+    /// Só relistar estas pastas (USN Journal, ADR-033); o resto vem do
+    /// snapshot-base sem tocar no disco. Só vale com snapshot-base e sem
+    /// cópia de sombra; `None` = percorre tudo.
+    pub scope: Option<&'a Scope>,
 }
 
 impl<'a> FolderBackup<'a> {
@@ -166,6 +174,7 @@ impl<'a> FolderBackup<'a> {
             stop: None,
             vss: VssMode::Never,
             activity: None,
+            scope: None,
         }
     }
 }
@@ -180,6 +189,8 @@ pub enum FolderBackupResult {
         skipped: Vec<SkippedItem>,
         kept_previous: u64,
         vss: VssReport,
+        /// Pastas listadas do disco neste ciclo.
+        listed_directories: u64,
     },
 }
 
@@ -252,6 +263,8 @@ pub fn create_snapshot_from_folder(
 struct Walked {
     files: u64,
     directories: u64,
+    /// Pastas listadas do disco (as outras vieram do snapshot-base).
+    listed_directories: u64,
     bytes: u64,
     unchanged: u64,
     kept_previous: u64,
@@ -318,9 +331,22 @@ pub fn backup_folder(
         read_root: read_root.clone(),
         live_root,
     };
-    let root_children = lister
-        .list(&read_root, false)
-        .map_err(|e| source_err(folder, e.to_string()))?;
+    let base = req.base.map(BaseIndex::new);
+    // Relistar só o que o journal apontou: precisa do snapshot-base e
+    // leitura direta da pasta (a cópia de sombra percorre tudo).
+    let scope = match (req.scope, &base, &shadow) {
+        (Some(s), Some(_), None) => Some(s),
+        _ => None,
+    };
+    let root_from_base = scope.is_some_and(|s| !s.dirs.contains(&Vec::new()));
+    let root_children = if root_from_base {
+        Vec::new()
+    } else {
+        lister
+            .list(&read_root, false)
+            .map_err(|e| source_err(folder, e.to_string()))?
+    };
+    let root_listed = u64::from(!root_from_base);
     let snapshot_id = uuid::Uuid::new_v4().to_string();
     let repo_id = repo.id().to_owned();
     let started_at = panda_repository::now_utc();
@@ -332,7 +358,6 @@ pub fn backup_folder(
         .file_name()
         .map(Name::from_os)
         .filter(|n| n.validate().is_ok());
-    let base = req.base.map(BaseIndex::new);
     // Manifest v3: identidade da pasta (liga os snapshots dela na linha do
     // tempo mesmo se o caminho mudar). Sem ela, o snapshot vale igual.
     let source_identity = live_identity.map(FileIdentity::to_text);
@@ -354,6 +379,7 @@ pub fn backup_folder(
             from_live: false,
             base: base.as_ref(),
             dirty: req.dirty,
+            scoped: scope.map(|s| Scoped::new(s, req.dirty, base.as_ref())),
             stop: req.stop,
             seen_keys: HashSet::new(),
             links: HashMap::new(),
@@ -361,6 +387,7 @@ pub fn backup_folder(
             out: Walked {
                 files: 0,
                 directories: 0,
+                listed_directories: root_listed,
                 bytes: 0,
                 unchanged: 0,
                 kept_previous: 0,
@@ -374,7 +401,7 @@ pub fn backup_folder(
             .set_source_label(label)
             .and_then(|()| walk.writer.set_source_identity(source_identity))
             .map_err(EngineError::from)
-            .and_then(|()| walk.run(root_children))
+            .and_then(|()| walk.run(root_children, root_from_base))
             .and_then(|()| shadow_still_valid(shadow.as_ref()))
             .and_then(|()| match req.expected_root {
                 // A pasta lida até o fim é a mesma do começo?
@@ -444,6 +471,7 @@ pub fn backup_folder(
                 skipped: out.skipped,
                 kept_previous: out.kept_previous,
                 vss,
+                listed_directories: out.listed_directories,
             });
         }
         Ok(Written::Committed(c, out)) => Ok((*c, out)),
@@ -473,6 +501,7 @@ pub fn backup_folder(
             skipped: out.skipped,
             unchanged_files: out.unchanged,
             kept_previous: out.kept_previous,
+            listed_directories: out.listed_directories,
             commit,
             vss,
             activity: out.activity,
@@ -808,6 +837,51 @@ impl<'m> BaseIndex<'m> {
 struct Frame {
     rel: Vec<Name>,
     children: Vec<Child>,
+    /// A lista de itens desta pasta não mudou (journal): os itens vêm do
+    /// snapshot-base, sem listar a pasta.
+    from_base: bool,
+}
+
+/// Ciclo guiado pelo journal: o que relistar e reler.
+struct Scoped<'m> {
+    scope: &'m Scope,
+    /// Ancestrais de tudo o que mudou: percorridos (sem listar, se a lista
+    /// deles não mudou) para chegar ao que mudou.
+    need: HashSet<Vec<Vec<u16>>>,
+    /// Pasta (chave) → entradas do snapshot-base diretamente dentro dela,
+    /// na ordem do manifest.
+    children: HashMap<Vec<Vec<u16>>, Vec<usize>>,
+}
+
+impl<'m> Scoped<'m> {
+    fn new(scope: &'m Scope, dirty: &HashSet<Vec<Vec<u16>>>, base: Option<&BaseIndex<'_>>) -> Self {
+        let need = journal::ancestors(scope.dirs.iter().chain(&scope.items).chain(dirty));
+        let mut children: HashMap<Vec<Vec<u16>>, Vec<usize>> = HashMap::new();
+        if let Some(b) = base {
+            for (k, &i) in &b.by_key {
+                if let Some((_, parent)) = k.split_last() {
+                    children.entry(parent.to_vec()).or_default().push(i);
+                }
+            }
+        }
+        for v in children.values_mut() {
+            v.sort_unstable();
+        }
+        Self {
+            scope,
+            need,
+            children,
+        }
+    }
+
+    /// O item precisa ser olhado no disco (mudou, ou está no caminho de
+    /// algo que mudou)?
+    fn touched(&self, key: &[Vec<u16>], dirty: &HashSet<Vec<Vec<u16>>>) -> bool {
+        self.scope.dirs.contains(key)
+            || self.scope.items.contains(key)
+            || self.need.contains(key)
+            || dirty.contains(key)
+    }
 }
 
 struct Walk<'w, 'r, 'm> {
@@ -818,6 +892,7 @@ struct Walk<'w, 'r, 'm> {
     from_live: bool,
     base: Option<&'m BaseIndex<'m>>,
     dirty: &'m HashSet<Vec<Vec<u16>>>,
+    scoped: Option<Scoped<'m>>,
     stop: Option<&'m AtomicBool>,
     /// Caminhos que entraram no manifest.
     seen_keys: HashSet<Vec<Vec<u16>>>,
@@ -1063,14 +1138,18 @@ impl Walk<'_, '_, '_> {
         None
     }
 
-    fn run(&mut self, root_children: Vec<Child>) -> Result<(), EngineError> {
+    fn run(&mut self, root_children: Vec<Child>, root_from_base: bool) -> Result<(), EngineError> {
         let mut stack = vec![Frame {
             rel: Vec::new(),
             children: root_children,
+            from_base: root_from_base,
         }];
         while let Some(frame) = stack.pop() {
             let mut subdirs = Vec::new();
             let mut seen = HashSet::new();
+            if frame.from_base {
+                self.run_from_base(&frame.rel, &mut subdirs, &mut seen)?;
+            }
             for child in frame.children {
                 if self.stopping() {
                     return Err(EngineError::Cancelled);
@@ -1085,6 +1164,129 @@ impl Walk<'_, '_, '_> {
             stack.extend(subdirs.into_iter().rev());
         }
         Ok(())
+    }
+
+    /// Itens de uma pasta cuja lista não mudou: do snapshot-base, sem tocar
+    /// no disco, exceto os que mudaram (ou levam ao que mudou).
+    fn run_from_base(
+        &mut self,
+        rel: &[Name],
+        subdirs: &mut Vec<Frame>,
+        seen: &mut HashSet<Vec<u16>>,
+    ) -> Result<(), EngineError> {
+        let (Some(base), Some(scoped)) = (self.base, &self.scoped) else {
+            return Ok(());
+        };
+        let list = scoped
+            .children
+            .get(&format::path_key(rel))
+            .cloned()
+            .unwrap_or_default();
+        for i in list {
+            if self.stopping() {
+                return Err(EngineError::Cancelled);
+            }
+            let e = &base.manifest.entries[i];
+            let key = format::path_key(&e.path);
+            let touched = self
+                .scoped
+                .as_ref()
+                .is_some_and(|s| s.touched(&key, self.dirty));
+            let sub = if touched {
+                self.stat_from_disk(e, seen)?
+            } else {
+                self.reuse(e, seen)?
+            };
+            if let Some(sub) = sub {
+                subdirs.push(sub);
+            }
+        }
+        Ok(())
+    }
+
+    /// Um item do snapshot-base olhado no disco (como se a pasta tivesse
+    /// sido listada).
+    fn stat_from_disk(
+        &mut self,
+        e: &Entry,
+        seen: &mut HashSet<Vec<u16>>,
+    ) -> Result<Option<Frame>, EngineError> {
+        let Some(name) = e.path.last().cloned() else {
+            return Ok(None);
+        };
+        let path = journal::join(&self.lister.read_root, &e.path);
+        let child = Child {
+            meta: std::fs::symlink_metadata(&path),
+            path,
+            name,
+            from_live: false,
+        };
+        self.child(child, e.path.clone(), seen)
+    }
+
+    /// Mantém um item do snapshot-base como estava (o journal não viu
+    /// mudança nele nem na pasta dele).
+    fn reuse(
+        &mut self,
+        e: &Entry,
+        seen: &mut HashSet<Vec<u16>>,
+    ) -> Result<Option<Frame>, EngineError> {
+        let key = format::path_key(&e.path);
+        if let Some(n) = e.path.last() {
+            seen.insert(n.collision_key());
+        }
+        if e.is_dir() {
+            self.writer
+                .add_directory(e.path.clone(), base_meta(self.base, e))?;
+            self.seen_keys.insert(key);
+            self.out.directories += 1;
+            return Ok(Some(Frame {
+                rel: e.path.clone(),
+                children: Vec::new(),
+                from_base: true,
+            }));
+        }
+        let mut meta = base_meta(self.base, e);
+        // O hard link vale se o alvo entrou neste snapshot com o mesmo
+        // conteúdo.
+        if let Some(t) = &e.hard_link
+            && self.writer.entry(t).is_some_and(|x| {
+                !x.is_dir() && x.size == e.size && x.content_hash == e.content_hash
+            })
+        {
+            meta.hard_link = Some(t.clone());
+        }
+        match self.writer.push_existing(e, meta) {
+            Ok(a) => {
+                if let Some(id) = base_id(e) {
+                    self.links.entry(id).or_insert_with(|| e.path.clone());
+                }
+                self.out.files += 1;
+                self.out.bytes += a.size;
+                self.out.unchanged += 1;
+                self.progress();
+                self.seen_keys.insert(key);
+                Ok(None)
+            }
+            // Objeto do snapshot-base ausente: lê da origem.
+            Err(RepoError::ObjectMissing(_)) => {
+                if let Some(n) = e.path.last() {
+                    seen.remove(&n.collision_key());
+                }
+                self.stat_from_disk(e, seen)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// O vigia ou o journal viu este item mudar: relido mesmo com tamanho
+    /// e datas iguais.
+    fn must_reread(&self, key: &[Vec<u16>]) -> bool {
+        self.dirty.contains(key)
+            || self
+                .scoped
+                .as_ref()
+                .is_some_and(|s| s.scope.items.contains(key))
     }
 
     fn base_entry(&self, key: &[Vec<u16>]) -> Option<&Entry> {
@@ -1208,15 +1410,29 @@ impl Walk<'_, '_, '_> {
                 self.skip(rel, SkipReason::Repository, None);
                 return Ok(None);
             }
-            let children = match self.lister.list(&child.path, child.from_live) {
-                Ok(c) => c,
-                Err(e) => {
-                    let reason = reason_for(&e);
-                    return self.unreadable(rel, &key, reason, e.to_string());
+            let base_dir = self.base_entry(&key).filter(|b| b.is_dir()).cloned();
+            // Ciclo pelo journal: pasta que já existia e cuja lista de
+            // itens não mudou não é listada.
+            let from_base = base_dir.is_some()
+                && self
+                    .scoped
+                    .as_ref()
+                    .is_some_and(|s| !s.scope.dirs.contains(&key));
+            let children = if from_base {
+                Vec::new()
+            } else {
+                match self.lister.list(&child.path, child.from_live) {
+                    Ok(c) => {
+                        self.out.listed_directories += 1;
+                        c
+                    }
+                    Err(e) => {
+                        let reason = reason_for(&e);
+                        return self.unreadable(rel, &key, reason, e.to_string());
+                    }
                 }
             };
             let a = attrs & ATTRIBUTE_MASK;
-            let base_dir = self.base_entry(&key).filter(|b| b.is_dir()).cloned();
             let mut nt = NtfsMeta::default();
             let mut reused = false;
             match ntfs::open_for_metadata(&child.path) {
@@ -1280,7 +1496,11 @@ impl Walk<'_, '_, '_> {
             self.gaps(&rel, &gaps);
             self.seen_keys.insert(key);
             self.out.directories += 1;
-            return Ok(Some(Frame { rel, children }));
+            return Ok(Some(Frame {
+                rel,
+                children,
+                from_base,
+            }));
         }
         if !meta.is_file() {
             self.skip(rel, SkipReason::Unsupported, None);
@@ -1305,7 +1525,7 @@ impl Walk<'_, '_, '_> {
             && !b.is_dir()
             && b.size == meta.len()
             && b.times.is_some_and(|t| t.same_content_times(&listed))
-            && !self.dirty.contains(&key)
+            && !self.must_reread(&key)
             && let Ok(h) = ntfs::open_for_metadata(&child.path)
         {
             let mut nt = NtfsMeta::default();

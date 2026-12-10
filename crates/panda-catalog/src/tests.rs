@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier};
 const APP: &str = "0.1.0-test";
 
 /// Última versão real do esquema e a próxima (usada por migrações de teste).
-const LATEST: u32 = 13;
+const LATEST: u32 = 14;
 const NEXT: u32 = LATEST + 1;
 
 const M2_OK: Migration = Migration {
@@ -814,7 +814,10 @@ fn queue_coalesces_by_path_and_cycle_only_removes_up_to_watermark() {
     let a = all.iter().find(|e| e.path == units("a.txt")).unwrap();
     assert!(a.id > w);
     assert_eq!(a.action, "modified");
-    assert_eq!(cat.finish_monitor_cycle(&f, None, Some(w)).unwrap(), 1);
+    assert_eq!(
+        cat.finish_monitor_cycle(&f, None, Some(w), None).unwrap(),
+        1
+    );
     let left = cat.monitor_events_up_to(&f, i64::MAX).unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].path, units("a.txt"));
@@ -859,6 +862,63 @@ fn full_queue_counts_rejections_but_still_updates_known_paths() {
 }
 
 #[test]
+fn journal_position_is_saved_with_the_cycle_and_goes_with_the_folder() {
+    let (_d, paths) = fresh();
+    let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
+    cat.upsert_repository(REPO, "x", 1, "t").unwrap();
+    let f = folder_for(&cat, r"D:\Fotos");
+    assert_eq!(cat.monitor_journal(&f).unwrap(), None);
+    let s = "33333333-3333-4333-8333-333333333333";
+    cat.put_snapshots(&[snap(s, SnapshotStatus::Committed)])
+        .unwrap();
+    // Conferência completa que gravou um snapshot: a posição vale com ele.
+    let full = JournalCycle {
+        position: Some((0xABCD, 4096)),
+        by_journal: false,
+        reason: Some("no_cursor".into()),
+        records: 0,
+        listed_dirs: 12,
+    };
+    cat.finish_monitor_cycle(&f, Some(s), None, Some(&full))
+        .unwrap();
+    let j = cat.monitor_journal(&f).unwrap().unwrap();
+    assert_eq!(j.position, Some((0xABCD, 4096)));
+    assert_eq!(j.base_snapshot_id.as_deref(), Some(s));
+    assert!(!j.last_by_journal);
+    assert_eq!(j.last_reason.as_deref(), Some("no_cursor"));
+    assert_eq!(j.last_listed_dirs, 12);
+    // Ciclo pelo journal sem snapshot novo: a base continua a mesma.
+    let by = JournalCycle {
+        position: Some((0xABCD, 8192)),
+        by_journal: true,
+        reason: None,
+        records: 40,
+        listed_dirs: 1,
+    };
+    cat.finish_monitor_cycle(&f, None, None, Some(&by)).unwrap();
+    let j = cat.monitor_journal(&f).unwrap().unwrap();
+    assert_eq!(j.position, Some((0xABCD, 8192)));
+    assert_eq!(j.base_snapshot_id.as_deref(), Some(s));
+    assert!(j.last_by_journal && j.last_reason.is_none());
+    assert_eq!(j.last_records, 40);
+    // Volume sem journal: sem posição.
+    let none = JournalCycle {
+        position: None,
+        by_journal: false,
+        reason: Some("not_supported".into()),
+        records: 0,
+        listed_dirs: 3,
+    };
+    cat.finish_monitor_cycle(&f, None, None, Some(&none))
+        .unwrap();
+    assert_eq!(cat.monitor_journal(&f).unwrap().unwrap().position, None);
+    // Sem o snapshot-base (coleta), a posição fica sem par: o monitor
+    // compara e confere tudo.
+    cat.remove_monitored_folder(&f).unwrap();
+    assert_eq!(cat.monitor_journal(&f).unwrap(), None);
+}
+
+#[test]
 fn cycle_records_base_snapshot_gaps_and_removal() {
     let (_d, paths) = fresh();
     let (cat, _) = Catalog::open_or_create(&paths, APP).unwrap();
@@ -866,11 +926,11 @@ fn cycle_records_base_snapshot_gaps_and_removal() {
     let f = folder_for(&cat, r"D:\Fotos");
     let s = "33333333-3333-4333-8333-333333333333";
     // A base precisa existir na tabela de snapshots.
-    assert!(cat.finish_monitor_cycle(&f, Some(s), None).is_err());
+    assert!(cat.finish_monitor_cycle(&f, Some(s), None, None).is_err());
     cat.put_snapshots(&[snap(s, SnapshotStatus::Committed)])
         .unwrap();
-    cat.finish_monitor_cycle(&f, Some(s), None).unwrap();
-    cat.finish_monitor_cycle(&f, None, None).unwrap();
+    cat.finish_monitor_cycle(&f, Some(s), None, None).unwrap();
+    cat.finish_monitor_cycle(&f, None, None, None).unwrap();
     let got = cat.monitored_folder(&f).unwrap().unwrap();
     assert_eq!(got.last_snapshot_id.as_deref(), Some(s));
     assert!(got.last_reconciled_at.is_some());
@@ -1680,7 +1740,8 @@ fn finishing_a_removal_takes_the_snapshot_and_its_indexes_out_of_the_catalog() {
         .unwrap();
     }
     let folder = folder_for(&cat, r"C:\Users\Ana\Documentos");
-    cat.finish_monitor_cycle(&folder, Some(S2), None).unwrap();
+    cat.finish_monitor_cycle(&folder, Some(S2), None, None)
+        .unwrap();
 
     // Sem marca: recusado e nada muda.
     assert!(cat.finish_removals(REPO, &[S2.to_owned()], T7).is_err());
@@ -2139,7 +2200,7 @@ fn v12_catalog_migrates_to_v13_with_default_schedules() {
         })
         .unwrap();
     drop(cat);
-    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    let (cat, rep) = open_or_create_with(&paths, APP, &MIGRATIONS[..13]).unwrap();
     assert_eq!(rep.migrations_applied, vec![13]);
     assert!(
         rep.pre_migration_backup
@@ -2156,7 +2217,7 @@ fn v12_catalog_migrates_to_v13_with_default_schedules() {
         assert_eq!(s.every_minutes, s.task.default_every_minutes());
     }
     assert!(cat.task_states(None).unwrap().is_empty());
-    assert!(cat.verify().unwrap().is_ok());
+    // (A verificação completa, na versão atual, fica no teste da 0014.)
 }
 
 #[test]
@@ -2310,4 +2371,31 @@ fn the_latest_commit_ignores_pending_and_failed_snapshots() {
         cat.latest_commit_at(REPO).unwrap().as_deref(),
         Some("2026-12-05T10:00:01.000000Z")
     );
+}
+
+// ------------------------------------------------- posição do journal (0014)
+
+#[test]
+fn v13_catalog_migrates_to_v14_and_the_first_cycle_checks_everything() {
+    let (_d, paths) = fresh();
+    let (cat, _) = open_or_create_with(&paths, APP, &MIGRATIONS[..13]).unwrap();
+    cat.upsert_repository(REPO, "x", 3, "t").unwrap();
+    let f = folder_for(&cat, r"D:\Fotos");
+    let s = "33333333-3333-4333-8333-333333333333";
+    cat.put_snapshots(&[snap(s, SnapshotStatus::Committed)])
+        .unwrap();
+    cat.finish_monitor_cycle(&f, Some(s), None, None).unwrap();
+    drop(cat);
+    let (cat, rep) = Catalog::open_or_create(&paths, APP).unwrap();
+    assert_eq!(rep.migrations_applied, vec![14]);
+    assert!(
+        rep.pre_migration_backup
+            .unwrap()
+            .starts_with("catalog-v13-pre-v14-")
+    );
+    // Cadastro e base intactos; sem posição: o próximo ciclo confere tudo.
+    let got = cat.monitored_folder(&f).unwrap().unwrap();
+    assert_eq!(got.last_snapshot_id.as_deref(), Some(s));
+    assert_eq!(cat.monitor_journal(&f).unwrap(), None);
+    assert!(cat.verify().unwrap().is_ok());
 }

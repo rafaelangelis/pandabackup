@@ -162,6 +162,36 @@ pub struct Gap {
     pub reason_text: &'static str,
 }
 
+/// Posição no USN Journal e último ciclo de uma pasta (migração 0014,
+/// ADR-033). Só um atalho: sem ela, o ciclo confere a pasta inteira.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalState {
+    /// `(id do journal, próxima posição)`; `None` = volume sem journal.
+    #[serde(skip)]
+    pub position: Option<(u64, i64)>,
+    /// Snapshot com o qual a posição vale.
+    pub base_snapshot_id: Option<String>,
+    /// Último ciclo só pelo que mudou (`true`) ou pela pasta inteira.
+    pub last_by_journal: bool,
+    /// Motivo da conferência completa (código estável).
+    pub last_reason: Option<String>,
+    pub last_records: u64,
+    pub last_listed_dirs: u64,
+    pub updated_at: String,
+}
+
+/// Como terminou um ciclo, para gravar com ele.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalCycle {
+    /// Posição lida antes do ciclo; `None` = volume sem journal.
+    pub position: Option<(u64, i64)>,
+    pub by_journal: bool,
+    pub reason: Option<String>,
+    pub records: u64,
+    pub listed_dirs: u64,
+}
+
 /// Resultado de gravar eventos na fila.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EnqueueOutcome {
@@ -301,6 +331,7 @@ impl Catalog {
         // Pausa e configuração da detecção vão junto; os alertas ficam no
         // histórico (sem chave estrangeira para a pasta).
         tx.execute("DELETE FROM monitor_pauses WHERE folder_id = ?1", [id])?;
+        tx.execute("DELETE FROM monitor_journal WHERE folder_id = ?1", [id])?;
         tx.execute("DELETE FROM security_settings WHERE folder_id = ?1", [id])?;
         tx.execute("DELETE FROM security_exclusions WHERE folder_id = ?1", [id])?;
         let n = tx.execute("DELETE FROM monitored_folders WHERE id = ?1", [id])?;
@@ -444,6 +475,7 @@ impl Catalog {
         folder_id: &str,
         snapshot: Option<&str>,
         watermark: Option<i64>,
+        journal: Option<&JournalCycle>,
     ) -> Result<u64, CatalogError> {
         let tx = self.conn.unchecked_transaction()?;
         let removed = match watermark {
@@ -459,8 +491,79 @@ impl Catalog {
              WHERE id = ?1",
             params![folder_id, snapshot, now_utc()],
         )?;
+        // A posição vale junto com o snapshot-base que fica valendo agora.
+        if let Some(j) = journal {
+            let base: Option<String> = tx.query_row(
+                "SELECT last_snapshot_id FROM monitored_folders WHERE id = ?1",
+                [folder_id],
+                |r| r.get(0),
+            )?;
+            let (id, usn) = match j.position {
+                Some((id, usn)) if usn >= 0 => (Some(format!("{id:016x}")), Some(usn)),
+                _ => (None, None),
+            };
+            tx.execute(
+                "INSERT INTO monitor_journal (folder_id, journal_id, next_usn, base_snapshot_id,
+                    last_mode, last_reason, last_records, last_listed_dirs, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT (folder_id) DO UPDATE SET
+                    journal_id = excluded.journal_id, next_usn = excluded.next_usn,
+                    base_snapshot_id = excluded.base_snapshot_id, last_mode = excluded.last_mode,
+                    last_reason = excluded.last_reason, last_records = excluded.last_records,
+                    last_listed_dirs = excluded.last_listed_dirs, updated_at = excluded.updated_at",
+                params![
+                    folder_id,
+                    id,
+                    usn,
+                    base,
+                    if j.by_journal { "journal" } else { "full" },
+                    j.reason
+                        .as_deref()
+                        .map(|r| r.chars().take(64).collect::<String>()),
+                    i64::try_from(j.records).unwrap_or(i64::MAX),
+                    i64::try_from(j.listed_dirs).unwrap_or(i64::MAX),
+                    now_utc()
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(removed as u64)
+    }
+
+    /// Posição no journal e último ciclo da pasta (`None`: nenhum ciclo
+    /// desde a migração 0014).
+    pub fn monitor_journal(&self, folder_id: &str) -> Result<Option<JournalState>, CatalogError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT journal_id, next_usn, base_snapshot_id, last_mode, last_reason,
+                        last_records, last_listed_dirs, updated_at
+                 FROM monitor_journal WHERE folder_id = ?1",
+                [folder_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        JournalState {
+                            position: None,
+                            base_snapshot_id: r.get(2)?,
+                            last_by_journal: r.get::<_, String>(3)? == "journal",
+                            last_reason: r.get(4)?,
+                            last_records: to_u64(r.get(5)?),
+                            last_listed_dirs: to_u64(r.get(6)?),
+                            updated_at: r.get(7)?,
+                        },
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(|(id, usn, mut st)| {
+            st.position = match (id.and_then(|i| u64::from_str_radix(&i, 16).ok()), usn) {
+                (Some(i), Some(u)) => Some((i, u)),
+                _ => None,
+            };
+            st
+        }))
     }
 
     /// Registra uma lacuna de `started_at` a `ended_at`; `None` = ainda

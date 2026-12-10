@@ -296,6 +296,13 @@ enum NoticeOut<'a> {
         folder: &'a str,
         files: u64,
     },
+    Scan {
+        folder: &'a str,
+        by_journal: bool,
+        listed_dirs: u64,
+        records: u64,
+        reason: Option<&'a str>,
+    },
     RetryScheduled {
         folder: &'a str,
         after_ms: u128,
@@ -359,6 +366,19 @@ fn print_notice(json: bool, n: &Notice) {
             Notice::Unchanged { folder, files } => NoticeOut::Unchanged {
                 folder,
                 files: *files,
+            },
+            Notice::Scan {
+                folder,
+                by_journal,
+                listed_dirs,
+                records,
+                reason,
+            } => NoticeOut::Scan {
+                folder,
+                by_journal: *by_journal,
+                listed_dirs: *listed_dirs,
+                records: *records,
+                reason: reason.as_deref(),
             },
             Notice::RetryScheduled { folder, after } => NoticeOut::RetryScheduled {
                 folder,
@@ -446,6 +466,23 @@ fn print_notice(json: bool, n: &Notice) {
         Notice::Unchanged { folder, files } => {
             format!("Conferido {folder}: {files} arquivo(s), nada mudou desde o último backup")
         }
+        Notice::Scan {
+            folder,
+            by_journal: true,
+            listed_dirs,
+            ..
+        } => format!(
+            "  ({folder}: pelo registro de mudanças do Windows, {listed_dirs} pasta(s) relistada(s))"
+        ),
+        Notice::Scan {
+            folder,
+            listed_dirs,
+            reason,
+            ..
+        } => format!(
+            "  ({folder}: pasta inteira conferida, {listed_dirs} pasta(s); {})",
+            reason.as_deref().unwrap_or("conferência completa")
+        ),
         Notice::RetryScheduled { folder, after } => format!(
             "Nova tentativa em {folder} daqui a {} s (arquivos em uso ou erro).",
             after.as_secs().max(1)
@@ -526,15 +563,19 @@ fn status(json: bool, dirs: &AppDirs) -> CmdResult {
         folder: MonitoredFolder,
         gaps: Vec<panda_catalog::Gap>,
         pause: Option<panda_catalog::MonitorPause>,
+        /// Último ciclo: pelo USN Journal ou pasta inteira (ADR-033).
+        journal: Option<panda_catalog::JournalState>,
     }
     let mut out = Vec::new();
     for f in folders {
         let gaps = cat.monitor_gaps(&f.id, 5).map_err(cat_err)?;
         let pause = cat.folder_pause(&f.id).map_err(cat_err)?;
+        let journal = cat.monitor_journal(&f.id).map_err(cat_err)?;
         out.push(Out {
             folder: f,
             gaps,
             pause,
+            journal,
         });
     }
     if json {
@@ -574,6 +615,18 @@ fn status(json: bool, dirs: &AppDirs) -> CmdResult {
             "  Última conferência: {}",
             f.last_reconciled_at.as_deref().unwrap_or("nunca")
         );
+        match &o.journal {
+            Some(j) if j.last_by_journal => println!(
+                "  Último ciclo: pelo registro de mudanças do Windows ({} pasta(s) relistada(s), {} registro(s))",
+                j.last_listed_dirs, j.last_records
+            ),
+            Some(j) => println!(
+                "  Último ciclo: pasta inteira conferida ({}; {} pasta(s))",
+                panda_engine::journal::reason_text(j.last_reason.as_deref().unwrap_or("")),
+                j.last_listed_dirs
+            ),
+            None => {}
+        }
         println!(
             "  Espera: {} ms sem alterações (teto {} ms); conferência a cada {} s",
             f.stability_ms, f.max_wait_ms, f.reconcile_interval_s

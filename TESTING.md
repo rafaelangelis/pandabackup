@@ -891,3 +891,15 @@ de tela de verdade (NVDA/Narrador).
 | Compatibilidade (`restore.rs`, `fixtures/repo-v3-fase12`) | repositório cifrado gravado pelo binário da Fase 12c2 de uma pasta com fluxo, hard link e permissão explícita: verifica OK e restaura só o conteúdo (sem fluxo, dois arquivos comuns), com e sem o pedido de permissões |
 | Ponte e interface | `--permissoes` só quando pedido; caixa desmarcada por padrão, texto do risco ao marcar; resultado com fluxos e o aviso de permissões não aplicadas |
 | Rollback (manual, binário `bfaff1e`, REPOSITORY_FORMAT.md §10.11) | snapshot v4 `DEGRADADO`, restauração recusada, coleta de lixo recusada, nada alterado (hash de todos os arquivos); backup antigo no repositório v4 grava v3 que o binário novo lê e verifica |
+
+## 19. Fase USN + R24, parte B (ADR-033)
+
+| Área | O que é testado |
+|---|---|
+| Journal (`panda-fs-windows`, `usn.rs`) | registros V2 e V3 lidos de um bloco; tamanho impossível, versão desconhecida e sobra curta recusados (nunca leitura parcial calada); na máquina de teste (sem administrador): arquivo novo aparece com o ID dele e o da pasta; limite de registros; posição já descartada pelo Windows → `RecordsLost` |
+| Pastas a relistar (`panda-engine`, `journal.rs`) | registro de arquivo da árvore marca o item (todos os nomes do hard link) e a pasta dele; registros de fora são ignorados; pasta criada depois leva ao ancestral da árvore pela cadeia dos registros; ciclo nos registros não trava; aviso do vigia relista só a pasta-mãe |
+| Motor (`tests/journal.rs`) | com o monitor "parado": edição com mesmo tamanho e mesma data, pasta nova com subpasta, arquivo apagado e pasta renomeada → ciclo pelo journal lista no máximo 8 de 38 pastas, chega ao mesmo snapshot que a conferência completa (que, com ele como base, não acha nada) e a restauração devolve a pasta; sem mudanças, nenhuma pasta listada; verificação completa OK. Na dúvida, tudo: journal recriado, posição à frente, registros descartados, snapshot sem IDs, registros demais (a posição nova continua valendo), sem snapshot-base. Item não copiado no snapshot anterior: a pasta dele é relistada e ele entra |
+| Catálogo (`tests.rs`) | posição gravada com o ciclo e válida com o snapshot-base certo; ciclo sem snapshot novo mantém a base; volume sem journal sem posição; apagada com a pasta; migração v13 → v14 com cópia prévia, cadastro e base intactos |
+| Monitor (`tests/journal.rs`) | monitor parado, mudanças (inclusive uma só visível no journal), monitor religado → primeiro ciclo pelo journal relista no máximo 5 de mais de 40 pastas e a restauração devolve a pasta; `monitor_journal` com a base nova; a conferência completa periódica continua (motivo "periódica") |
+| Serviço (CI, `scripts/agente-teste/aceitacao.ps1`) | o monitor dentro do serviço (conta virtual, sem administrador) faz o ciclo seguinte ao primeiro pelo journal (`monitor status --json`, campo `journal.lastByJournal`) |
+| Medição (manual, release, §12 de WINDOWS_MONITORING.md) | ciclo com o journal × conferência completa com 5 000 e 50 000 arquivos e 10 / 1 000 mudados |

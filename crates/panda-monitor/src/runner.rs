@@ -2,13 +2,17 @@
 //! decide quando rodar um ciclo e trata pastas que somem e voltam.
 
 use crate::MonitorError;
-use panda_catalog::{AlertKind, Catalog, GapReason, MonitorState, MonitoredFolder, PauseReason};
+use panda_catalog::{
+    AlertKind, Catalog, GapReason, JournalCycle, MonitorState, MonitoredFolder, PauseReason,
+};
 use panda_engine::activity::{ActivityExclusions, Thresholds, assess};
+use panda_engine::journal::{self, FullReason, JournalCursor};
 use panda_engine::{
     EngineError, FolderBackup, FolderBackupResult, VssMode, backup_folder, open_repository_with,
     security,
 };
 use panda_fs_windows::identity::{FileIdentity, identity_of};
+use panda_fs_windows::medium::{Medium, medium_of};
 use panda_fs_windows::watch::{DEFAULT_BUFFER_BYTES, DirWatcher, WatchMessage};
 use panda_repository::format::path_key;
 use panda_repository::{Id, Name, RepoError};
@@ -93,6 +97,9 @@ pub struct MonitorOptions {
     /// congelaria os programas com writers a cada poucos segundos).
     /// `Always`: em todo ciclo; sem VSS, o ciclo é um erro da pasta.
     pub vss: VssMode,
+    /// Registros do USN Journal lidos por ciclo, no máximo (além disso:
+    /// conferência completa).
+    pub journal_max_records: u64,
     #[cfg(feature = "fault-injection")]
     pub crash_at: Option<CrashPoint>,
     /// Atraso artificial ao entregar cada aviso do vigia (simula um
@@ -117,6 +124,7 @@ impl MonitorOptions {
             retry_max: Duration::from_secs(15 * 60),
             credentials: HashMap::new(),
             vss: VssMode::Never,
+            journal_max_records: journal::DEFAULT_MAX_RECORDS,
             #[cfg(feature = "fault-injection")]
             crash_at: None,
             #[cfg(feature = "fault-injection")]
@@ -177,6 +185,16 @@ pub enum Notice {
         folder: String,
         files: u64,
     },
+    /// Como o ciclo olhou a pasta: só o que o journal apontou, ou inteira
+    /// (com o motivo).
+    Scan {
+        folder: String,
+        by_journal: bool,
+        listed_dirs: u64,
+        records: u64,
+        /// Motivo da conferência completa, para exibição.
+        reason: Option<String>,
+    },
     RetryScheduled {
         folder: String,
         after: Duration,
@@ -236,6 +254,10 @@ struct Live {
     first_pending: Option<Instant>,
     last_event: Option<Instant>,
     reconcile_due: bool,
+    /// O próximo ciclo confere a pasta inteira mesmo com o journal (a
+    /// pasta voltou depois de sumir: o disco pode ter sido mexido em
+    /// outro computador, fora deste journal).
+    full_due: bool,
     next_reconcile: Instant,
     retry_at: Option<Instant>,
     /// A nova tentativa agendada é de itens que a cópia de sombra leria.
@@ -374,8 +396,14 @@ pub fn run(
             watcher: None,
             first_pending: None,
             last_event: None,
+            // O primeiro ciclo (ao iniciar) usa o journal se puder; a
+            // conferência completa periódica vem um intervalo depois.
             reconcile_due: true,
-            next_reconcile: now,
+            // Disco removível: pode ter sido mexido em outro computador
+            // enquanto o monitor estava desligado; o primeiro ciclo
+            // confere tudo.
+            full_due: medium_of(&root) == Medium::Removable,
+            next_reconcile: now + Duration::from_secs(rec.reconcile_interval_s),
             retry_at: None,
             retry_vss: false,
             retry_delay: opts.retry_min,
@@ -724,6 +752,12 @@ impl Runner<'_> {
         match started {
             Ok(w) => {
                 let id = self.lives[i].rec.id.clone();
+                if matches!(
+                    self.lives[i].status,
+                    MonitorState::Unavailable | MonitorState::VolumeMismatch
+                ) {
+                    self.lives[i].full_due = true;
+                }
                 self.catalog.close_monitor_gaps(&id)?;
                 self.catalog
                     .set_monitor_state(&id, MonitorState::Active, None)?;
@@ -939,7 +973,14 @@ impl Runner<'_> {
                     || (quiet && l.retry_at.is_some_and(|t| now >= t))
                     || now >= l.next_reconcile;
                 if due {
-                    let r = self.cycle(i);
+                    let full = if now >= self.lives[i].next_reconcile {
+                        Some(FullReason::Periodic)
+                    } else if self.lives[i].full_due {
+                        Some(FullReason::Reconnected)
+                    } else {
+                        None
+                    };
+                    let r = self.cycle(i, full);
                     // Os avisos das gravações deste ciclo chegam depois dele.
                     let path = self.lives[i].repo_path.clone();
                     let until = Instant::now() + self.opts.repo_check_delay;
@@ -979,7 +1020,7 @@ impl Runner<'_> {
 
     /// Um ciclo: confere a pasta contra o último snapshot e grava um novo
     /// se algo mudou. A fila só é limpa depois.
-    fn cycle(&mut self, i: usize) -> Result<(), MonitorError> {
+    fn cycle(&mut self, i: usize, force_full: Option<FullReason>) -> Result<(), MonitorError> {
         let (root, identity, repo_path, id) = {
             let l = &self.lives[i];
             (
@@ -1004,7 +1045,7 @@ impl Runner<'_> {
             ActivityExclusions::new(&sec.excluded_extensions, &sec.excluded_subfolders);
         let thresholds = Thresholds::for_sensitivity(sec.sensitivity);
         let watermark = self.catalog.monitor_event_watermark(&id)?;
-        let dirty: HashSet<Vec<Vec<u16>>> = match watermark {
+        let mut dirty: HashSet<Vec<Vec<u16>>> = match watermark {
             Some(w) => self
                 .catalog
                 .monitor_events_up_to(&id, w)?
@@ -1066,6 +1107,42 @@ impl Runner<'_> {
             VssMode::Auto if !self.lives[i].retry_vss => VssMode::Never,
             m => m,
         };
+        // USN Journal (ADR-033): a posição só vale com o snapshot-base com
+        // que foi gravada. Lida antes de percorrer a pasta.
+        let cursor = match self.catalog.monitor_journal(&id)? {
+            Some(j)
+                if base.is_some() && j.base_snapshot_id == self.lives[i].rec.last_snapshot_id =>
+            {
+                j.position.map(|(journal_id, next_usn)| JournalCursor {
+                    journal_id,
+                    next_usn,
+                })
+            }
+            _ => None,
+        };
+        let plan = journal::plan(
+            &root,
+            identity.file_id,
+            base.as_ref(),
+            cursor,
+            self.opts.journal_max_records,
+        );
+        let (scope, full_reason) = match plan.scope.clone() {
+            Ok(mut s) if force_full.is_none() && vss == VssMode::Never => {
+                // Avisos do vigia entram também (o item e a pasta dele).
+                for k in &dirty {
+                    s.add_watched(k);
+                }
+                (Some(s), None)
+            }
+            Ok(s) => {
+                // Conferência completa, mas o que o journal viu mudar é
+                // relido mesmo com tamanho e datas iguais.
+                dirty.extend(s.items);
+                (None, Some(force_full.unwrap_or(FullReason::ShadowCopy)))
+            }
+            Err(r) => (None, Some(r)),
+        };
         let req = FolderBackup {
             folder: &root,
             base: base.as_ref(),
@@ -1075,6 +1152,7 @@ impl Runner<'_> {
             stop: Some(self.stop),
             vss,
             activity: Some(&exclusions),
+            scope: scope.as_ref(),
         };
         let result = backup_folder(self.catalog, &mut repo, &req, &self.opts.app_version);
         drop(repo);
@@ -1125,11 +1203,35 @@ impl Runner<'_> {
                 }
             }
         }
+        let listed_dirs = match &outcome {
+            FolderBackupResult::Committed(o) => o.listed_directories,
+            FolderBackupResult::Unchanged {
+                listed_directories, ..
+            } => *listed_directories,
+        };
         if alert.is_none() {
-            self.catalog
-                .finish_monitor_cycle(&id, snapshot.as_deref(), watermark)?;
+            let journal_cycle = JournalCycle {
+                position: plan.next.map(|c| (c.journal_id, c.next_usn)),
+                by_journal: scope.is_some(),
+                reason: full_reason.as_ref().map(|r| r.code().to_owned()),
+                records: plan.records,
+                listed_dirs,
+            };
+            self.catalog.finish_monitor_cycle(
+                &id,
+                snapshot.as_deref(),
+                watermark,
+                Some(&journal_cycle),
+            )?;
             self.opts.crash_if(Point::CycleFinished);
         }
+        (self.notify)(Notice::Scan {
+            folder: folder.clone(),
+            by_journal: scope.is_some(),
+            listed_dirs,
+            records: plan.records,
+            reason: full_reason.as_ref().map(FullReason::describe),
+        });
         if vss != VssMode::Never {
             let report = match &outcome {
                 FolderBackupResult::Committed(o) => &o.vss,
@@ -1191,6 +1293,7 @@ impl Runner<'_> {
             return Ok(());
         }
         l.reconcile_due = false;
+        l.full_due = false;
         l.queue_full_noted = false;
         l.next_reconcile = now + l.reconcile_every;
         l.hold_until = None;

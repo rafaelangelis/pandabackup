@@ -712,6 +712,7 @@ pub fn run_snapshot(json: bool, dirs: &AppDirs, cmd: &SnapshotCmd) -> CmdResult 
                 let req = panda_engine::FolderBackup {
                     vss: crate::vss_mode(),
                     activity: None,
+                    scope: None,
                     ..panda_engine::FolderBackup::full(dir, &empty)
                 };
                 let out =

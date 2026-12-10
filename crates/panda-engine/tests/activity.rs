@@ -37,6 +37,7 @@ fn measure(
         stop: None,
         vss: VssMode::Never,
         activity: Some(exclusions),
+        scope: None,
     };
     let first = match backup_folder(&cat, &mut repo, &req(None), APP).unwrap() {
         FolderBackupResult::Committed(o) => o,

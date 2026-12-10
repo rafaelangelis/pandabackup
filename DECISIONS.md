@@ -2135,3 +2135,88 @@ a apagar ("não se sabe o que ele usa") e ele continua gravando
 snapshots v3 que o binário novo lê (conferido, REPOSITORY_FORMAT.md
 §10.11). Cada arquivo sem mudança custa uma abertura a mais no
 incremental (para ler a data de mudança) — medido em §10.11.
+
+## ADR-033 --- Retomada e ciclos pelo USN Journal (Fase "USN + R24", parte B, aceito)
+
+**Contexto.** Até aqui todo ciclo do monitor percorria a pasta inteira:
+listava cada subpasta e abria cada arquivo para comparar tamanho e
+datas com o snapshot anterior. Com o monitor desligado (computador
+desligado, serviço parado) o primeiro ciclo era sempre a pasta inteira,
+e uma edição que mantém tamanho e datas iguais só era percebida se o
+vigia estivesse rodando (WINDOWS_MONITORING.md §10, limites). O Windows
+mantém, por volume NTFS, o USN Journal: um registro de tudo o que muda.
+Aceite da fase: mudanças feitas com o monitor parado entram no backup
+sem varrer a pasta inteira (medição antes/depois).
+
+**Decisões.**
+
+1.  **Só leitura, sem administrador.** `FSCTL_QUERY_USN_JOURNAL` e
+    `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` (Windows 10 1709+) num handle
+    da própria pasta monitorada, aberto só para ler atributos. Nesse
+    modo os registros (V2/V3) vêm **sem nomes**: ID do item, ID da
+    pasta-mãe, motivo e atributos. O PANDA **nunca** cria, altera ou
+    apaga o journal; volume sem journal (FAT, exFAT, rede, journal
+    desligado) segue como antes.
+2.  **IDs → caminhos pelo snapshot anterior.** O manifest guarda o ID de
+    cada item desde a versão 3. Registro cuja pasta-mãe é uma pasta do
+    snapshot marca essa pasta para relistar; registro de um item do
+    snapshot marca o item para reler (todos os nomes, se for hard link).
+    Pasta criada ou trazida depois do snapshot é ligada à árvore pelos
+    próprios registros (cadeia filho → mãe); o que não leva à árvore é
+    de fora da pasta monitorada e é ignorado. Nada fora da pasta é
+    aberto (sem `OpenFileById`).
+3.  **Posição por pasta monitorada no catálogo** (migração 0014,
+    `monitor_journal`): ID do journal, próxima posição e o snapshot-base
+    com que ela vale. A posição é lida **antes** de percorrer a pasta e
+    gravada na mesma transação que fecha o ciclo; o que mudar durante o
+    ciclo fica para o próximo. Posição de outro snapshot-base (coleta,
+    alerta, queda entre o commit e o fechamento) = conferência completa.
+4.  **Ciclo pelo journal.** Só as pastas marcadas são listadas; os itens
+    marcados (e os que levam até eles) são relidos do disco, mesmo com
+    tamanho e datas iguais — o que melhora o limite antigo; o resto vem
+    do snapshot-base sem tocar na pasta (só a conferência de que os
+    objetos existem no repositório). Pastas com itens não copiados no
+    snapshot anterior são sempre relistadas (nova tentativa).
+5.  **Na dúvida, a pasta inteira.** Sem journal, journal recriado (outro
+    ID ou posição à frente), registros já descartados pelo Windows, mais
+    de 2 000 000 registros num ciclo, snapshot-base sem IDs de pasta,
+    sem posição, leitura pela cópia de sombra, **pasta que voltou**
+    depois de indisponível e **primeiro ciclo em disco removível** (pode
+    ter sido mexido em outro computador) → conferência completa, com o
+    motivo. A **conferência completa periódica** continua
+    (`--conferencia`, padrão 1 h) como rede de segurança; nela, os itens
+    que o journal viu mudar também são relidos.
+6.  **Avisos do vigia** somam-se ao journal: o item é relido e a pasta
+    dele relistada (uma pasta avisada como "alterada" não é relistada
+    por isso; o que entra ou sai dela tem aviso próprio).
+7.  **Primeiro ciclo ao iniciar** usa o journal (antes, sempre a pasta
+    inteira); a periódica vem um intervalo depois.
+8.  **Visível.** Cada ciclo diz como olhou a pasta (`monitor run`: pelo
+    journal com N pastas relistadas, ou inteira com o motivo); `monitor
+    status` (e o JSON, campo `journal`) mostra o último ciclo. Sem motivo
+    novo de lacuna: lacuna continua sendo período sem observar; o
+    journal só encurta a conferência.
+9.  **Sem dependências novas** (feature `Win32_System_Ioctl` do
+    `windows-sys` que já estava). Formato do repositório não muda.
+10. **Conta do serviço** (`NT SERVICE\…`, sem administrador): provada na
+    CI pelo teste de aceitação do agente (o ciclo seguinte ao primeiro
+    sai pelo journal). Se o disco do runner descartável não tiver
+    journal, o roteiro de teste o cria (o produto, nunca).
+
+**Alternativas.** `FSCTL_READ_USN_JOURNAL` no volume (rejeitada: exige
+administrador; o serviço não é); resolver IDs com `OpenFileById` +
+`FSCTL_ENUM_USN_DATA`/MFT (rejeitada: abre itens fora da pasta e exige
+mais privilégio; o snapshot já tem os IDs); confiar só no vigia
+(rejeitada: perde tudo com o monitor parado e não vê nomes curtos 8.3);
+posição por volume (rejeitada: pastas no mesmo disco teriam falhas
+dependentes; reler o journal por pasta custa pouco, medido); criar o
+journal quando falta (rejeitada: altera o sistema do usuário).
+
+**Consequências.** Riscos R118–R120. Catálogo v14; um binário anterior
+recusa o catálogo novo (como em toda migração) e volta pela cópia
+`catalog-v13-pre-v14-…` sem perder nada além da posição (o primeiro
+ciclo confere tudo). Repositório e snapshots não mudam. Medido
+(WINDOWS_MONITORING.md §12): 50 000 arquivos com 10 mudados, 1 051 → 10
+pastas listadas e ciclo de ~8,1 s → ~4,9 s (leitura do journal ~60 ms);
+o resto do ciclo continua proporcional ao tamanho da pasta, e mudanças
+espalhadas por todas as pastas não ganham nada.

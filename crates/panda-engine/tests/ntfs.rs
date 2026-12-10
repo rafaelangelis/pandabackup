@@ -73,6 +73,7 @@ fn folder<'a>(
         stop: None,
         vss: VssMode::Never,
         activity: None,
+        scope: None,
     }
 }
 

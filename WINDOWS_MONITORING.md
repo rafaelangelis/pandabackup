@@ -40,6 +40,11 @@ Atualizar cursor somente após persistência. Se journal foi recriado ou
 os registros foram descartados, fazer enumeração completa e
 reconciliação. Não alegar que o journal recupera histórico ilimitado.
 
+**Implementado na Fase USN + R24, parte B (ADR-033): ver §12.** A
+posição é por pasta monitorada (não por volume) e vale junto com o
+snapshot-base; os registros não são copiados para a fila: viram a
+lista de pastas a relistar do ciclo.
+
 ## 5. Estabilização
 
 -   Esperar janela configurável sem novas alterações.
@@ -155,7 +160,8 @@ backup dispararia outro).
 **Ciclo.** O backup roda quando a pasta fica `--estabilidade` sem
 avisos novos, ou depois de `--teto` mesmo que continue mudando, e a cada
 `--conferencia` (conferência completa). Cada ciclo percorre a pasta
-inteira e compara com o último snapshot: arquivo com tamanho e datas
+inteira (desde a parte B, só o que o USN Journal apontou; §12) e
+compara com o último snapshot: arquivo com tamanho e datas
 iguais **e** sem aviso do vigia é reaproveitado (objetos conferidos que
 existem no repositório); os demais são lidos de novo. Se nada mudou, nada
 é gravado. A fila só é limpa até a "marca d'água" lida no início do
@@ -187,7 +193,8 @@ que mudou com ele desligado.
 - Não há promessa de guardar cada gravação intermediária: guarda-se o
   estado depois que a pasta para de mudar.
 - Alteração que mantém tamanho **e** datas iguais só é percebida se o
-  vigia estava rodando quando ela aconteceu (com o monitor desligado,
+  vigia estava rodando quando ela aconteceu (desde a parte B, também se
+  o USN Journal a registrou: §12) (com o monitor desligado,
   a conferência compara tamanho e datas; a releitura completa de tudo é
   cara demais para cada ciclo).
 - O vigia pode informar nomes curtos 8.3 em alguns casos; o aviso então
@@ -237,3 +244,87 @@ estouro do buffer = abrir e sincronizar. A coleta legítima não gera
 alarme: o que ela apaga já não é usado (teste
 `a_legitimate_collection_does_not_raise_the_alarm`).
 
+
+## 12. USN Journal (Fase USN + R24, parte B, ADR-033)
+
+**Leitura.** Sem administrador: `FSCTL_QUERY_USN_JOURNAL` e
+`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` (Windows 10 1709+) num handle da
+pasta monitorada, aberto só para ler atributos. Os registros vêm sem
+nomes (ID do item, ID da pasta-mãe, motivo, atributos). O PANDA nunca
+cria, altera nem apaga o journal.
+
+**Antes de cada ciclo** o monitor consulta o journal e lê os registros
+desde a posição gravada no catálogo (`monitor_journal`, migração 0014)
+até o "agora". Com os IDs do snapshot anterior (manifest v3+):
+
+- pasta-mãe de cada registro que é pasta do snapshot → relistada;
+- item do snapshot que aparece num registro → relido do disco, mesmo
+  com tamanho e datas iguais;
+- pasta criada ou trazida depois do snapshot → ligada à árvore pelos
+  próprios registros (relistada a pasta da árvore onde ela está);
+- o que não leva à árvore é de fora da pasta e é ignorado;
+- pastas com itens não copiados no snapshot anterior → sempre
+  relistadas (nova tentativa);
+- avisos do vigia → o item é relido e a pasta dele relistada.
+
+O resto da árvore vem do snapshot anterior sem tocar na pasta (só a
+conferência de que os objetos existem no repositório). A posição nova
+(lida antes de percorrer a pasta) é gravada na transação que fecha o
+ciclo, junto com o snapshot-base que fica valendo.
+
+**Pasta inteira** (como antes desta fase), com o motivo em `monitor
+status` e no aviso do ciclo:
+
+| Situação | Motivo (`last_reason`) |
+|---|---|
+| primeira vez, ou o snapshot-base mudou (coleta, alerta, queda entre o commit e o fechamento) | `no_cursor` |
+| disco sem journal (FAT, exFAT, rede) ou journal desligado | `not_supported`, `journal_not_active`, `journal_being_deleted` |
+| journal recriado (outro ID, posição à frente) | `journal_replaced` |
+| o Windows já descartou registros desde a posição | `records_lost` |
+| mais de 2 000 000 registros num ciclo | `too_many_records` |
+| snapshot anterior sem IDs de pasta (manifest v1/v2) | `base_without_ids` |
+| leitura pela cópia de sombra (VSS) | `shadow_copy` |
+| a pasta voltou depois de indisponível; primeiro ciclo em disco removível | `reconnected` |
+| conferência periódica (`--conferencia`, padrão 1 h) | `periodic` |
+| erro ao ler o journal | `read_failed` |
+
+Na conferência completa com o journal legível, os itens que ele viu
+mudar também são relidos.
+
+**Limites.**
+- Mudanças feitas fora deste Windows (o disco usado em outro sistema
+  que não grava no journal) só aparecem na conferência completa
+  seguinte (periódica, pasta que volta, disco removível); R118.
+- O primeiro ciclo ao iniciar usa o journal; a periódica vem um
+  intervalo depois.
+- Cada pasta monitorada lê o journal do disco dela a partir da própria
+  posição (pastas no mesmo disco leem os mesmos registros; custo medido
+  abaixo).
+- O journal corta a listagem das pastas, não o resto do ciclo: conferir
+  no repositório os objetos de cada item reaproveitado e gravar o
+  snapshot novo continuam proporcionais ao tamanho da pasta.
+- Um primeiro backup grande no mesmo disco pode girar sozinho um
+  journal de 32 MB; o ciclo seguinte acha `records_lost` e confere tudo
+  uma vez (medido abaixo).
+
+**Medições** (release, esta máquina de desenvolvimento, Windows 10,
+origem e repositório na mesma pasta temporária do C:; journal de 32 MB;
+arquivos pequenos, 50 por pasta; 3 repetições alternadas, "monitor
+parado" entre o snapshot-base e o ciclo; teste descartável, não
+versionado):
+
+| Pasta | Mudados | Completa | Journal: leitura + ciclo | Pastas listadas (completa → journal) |
+|---|---|---|---|---|
+| 5 000 arquivos | 10 | 690–783 ms | 5 ms + 382–390 ms | 106 → 10 |
+| 50 000 arquivos | 10 | 8,1–8,3 s | 57–67 ms + 4,8–4,9 s | 1 051 → 10 |
+| 50 000 arquivos | 1 000 em 1 000 pastas | 8,8–16,0 s | 61–65 ms + 8,8–9,3 s | 1 051 → 1 000 |
+
+- Ganho de ~40–45 % no ciclo com poucas mudanças; nenhum quando as
+  mudanças estão espalhadas por quase todas as pastas.
+- Na primeira tentativa a posição foi gravada **antes** do primeiro
+  backup de 50 000 arquivos (criação + backup no mesmo disco, ~9 min):
+  o journal do C: girou e o ciclo seguinte recuou para a conferência
+  completa por `records_lost`, como projetado (R120).
+- Ritmo do journal com a máquina parada (2 min, `fsutil usn
+  queryjournal`): C: ~0,06 MB/min, D: ~0 MB/min; 32 MB cobrem horas
+  nesse ritmo, minutos durante escrita pesada no mesmo disco.

@@ -3,6 +3,7 @@
 //!
 //! - [`create_snapshot_from_folder`]: backup de uma pasta (Fase 3).
 //! - [`restore_snapshot`]: restauração verificada em pasta nova.
+//! - [`journal`]: o que um ciclo do monitor relista, pelo USN Journal.
 //!
 //! Ordem de um snapshot:
 //! 1. catálogo: snapshot `pending`;
@@ -19,6 +20,7 @@ mod backup;
 pub mod chunks;
 pub mod destination;
 pub mod history;
+pub mod journal;
 pub mod retention;
 pub mod security;
 

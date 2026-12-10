@@ -621,3 +621,32 @@ a partir dos manifests do repositório (o teste
   cópia `catalog-v12-pre-v13-….db`, perdem-se só as agendas mudadas e o
   histórico das tarefas (o binário antigo não roda tarefas). Repositório,
   cópias e snapshots não mudam.
+
+### 8.19 Fase USN + R24, parte B (ADR-033): migração 0014 (posição no journal)
+
+- `monitor_journal(folder_id, journal_id, next_usn, base_snapshot_id,
+  last_mode, last_reason, last_records, last_listed_dirs, updated_at)`,
+  uma linha por pasta monitorada. `journal_id` (hex, 16 dígitos) e
+  `next_usn` são nulos juntos (volume sem journal). `base_snapshot_id`
+  é o snapshot com o qual a posição vale (sem chave estrangeira: a
+  coleta apaga snapshots, e posição de outro snapshot só leva a uma
+  conferência completa). `last_mode` ∈ `journal`, `full`;
+  `last_reason` é o código do motivo da conferência completa
+  (`no_cursor`, `journal_replaced`, `records_lost`, `too_many_records`,
+  `base_without_ids`, `periodic`, `shadow_copy`, `reconnected`,
+  `read_failed`, `journal_not_active`, `not_supported`, …). `STRICT`,
+  `CHECK` em tudo o que tem faixa.
+- Gravada na mesma transação que fecha o ciclo
+  (`finish_monitor_cycle`); apagada com a pasta (`monitor remove`).
+- É só um atalho: sem a linha (catálogo antigo, perdido ou
+  reconstruído), o ciclo seguinte confere a pasta inteira e a grava de
+  novo. Nada aqui entra na reconstrução a partir do repositório.
+- Migração de catálogo existente: cópia prévia verificada
+  (`catalog-v13-pre-v14-….db`); tabela nova vazia. Teste
+  `v13_catalog_migrates_to_v14_and_the_first_cycle_checks_everything`;
+  checksum congelado.
+- Rollback: o binário da parte A recusa o catálogo v14. Voltando pela
+  cópia `catalog-v13-pre-v14-….db`, perde-se só a posição no journal e
+  o que mudou no catálogo depois da migração (o repositório continua a
+  fonte da verdade; snapshots novos voltam pela sincronização ao abrir
+  o repositório).

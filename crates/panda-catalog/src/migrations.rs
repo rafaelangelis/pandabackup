@@ -96,6 +96,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "schedules",
         sql: include_str!("../migrations/0013_schedules.sql"),
     },
+    Migration {
+        version: 14,
+        name: "monitor_journal",
+        sql: include_str!("../migrations/0014_monitor_journal.sql"),
+    },
 ];
 
 /// Versão de esquema que esta build do aplicativo produz.

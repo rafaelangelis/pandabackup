@@ -30,8 +30,8 @@ pub use destinations::{
 };
 pub use history::{ChangeKind, ChangeRow, FileChange, HistoryLine, HistoryRecord, HistorySnapshot};
 pub use monitor::{
-    EnqueueOutcome, Gap, GapReason, MonitorState, MonitoredFolder, NewMonitoredFolder, QueuedEvent,
-    RemovedFolder,
+    EnqueueOutcome, Gap, GapReason, JournalCycle, JournalState, MonitorState, MonitoredFolder,
+    NewMonitoredFolder, QueuedEvent, RemovedFolder,
 };
 pub use records::{RepositoryRecord, SnapshotRecord, SnapshotStatus};
 pub use retention::{
