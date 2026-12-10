@@ -136,6 +136,78 @@ jobs:
         shell: pwsh
         run: scripts/agente-teste/aceitacao.ps1 -Exe target/debug/pandabackup-cli.exe
 
+  instalador:
+    # Fase 13b (ADR-035): gera o instalador duas vezes (a versão atual e
+    # uma acima), assinado com um certificado de teste criado só neste
+    # runner, e instala, atualiza, recusa versão anterior, recusa
+    # desinstalar com os backups entregues ao serviço, desinstala sem
+    # apagar dados e reinstala de verdade. Job separado: mexe em Arquivos
+    # de Programas, no registro e no Gerenciador de Serviços.
+    name: Instalador (gerar, instalar, atualizar, desinstalar)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: apps/desktop/package.json
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Dependências do frontend
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Certificado de assinatura de teste (só deste runner)
+        shell: pwsh
+        run: |
+          $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=PANDA BACKUP teste da CI' -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)
+          $senha = [Guid]::NewGuid().ToString()
+          Write-Output "::add-mask::$senha"
+          $pfx = Join-Path $env:RUNNER_TEMP 'teste-assinatura.pfx'
+          Export-PfxCertificate -Cert $c -FilePath $pfx -Password (ConvertTo-SecureString $senha -AsPlainText -Force) | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value @(
+            "PANDA_CERT_PFX=$pfx",
+            "PANDA_CERT_SENHA=$senha",
+            "PANDA_CARIMBO_URL=nenhum",
+            "PANDA_CERT_IMPRESSAO=$($c.Thumbprint)")
+
+      - name: Instalador da versão atual
+        shell: pwsh
+        run: |
+          scripts/instalador/gerar.ps1 -Assinar
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $i = Get-ChildItem target/release/bundle/nsis -Filter '*-setup.exe' | Select-Object -First 1
+          Get-Content "$($i.FullName).sha256"
+          Copy-Item $i.FullName (Join-Path $env:RUNNER_TEMP 'antigo-setup.exe')
+
+      - name: Instalador de uma versão acima (para a atualização)
+        shell: pwsh
+        run: |
+          $t = Get-Content Cargo.toml -Raw
+          if ($t -notmatch '\[workspace\.package\]\r?\nversion = "(\d+)\.(\d+)\.(\d+)') { throw 'versão do workspace' }
+          $v = "$($Matches[1]).$($Matches[2]).$([int]$Matches[3] + 1)"
+          scripts/instalador/gerar.ps1 -Assinar -Versao $v
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $i = Get-ChildItem target/release/bundle/nsis -Filter "*_$($v)_*-setup.exe" | Select-Object -First 1
+          Copy-Item $i.FullName (Join-Path $env:RUNNER_TEMP 'novo-setup.exe')
+
+      - name: Instalar, atualizar, desinstalar e reinstalar
+        shell: pwsh
+        run: scripts/instalador/teste-instalacao.ps1 -Antigo "$env:RUNNER_TEMP/antigo-setup.exe" -Novo "$env:RUNNER_TEMP/novo-setup.exe" -Impressao $env:PANDA_CERT_IMPRESSAO
+
   cargo-deny:
     name: cargo-deny (licenças, vulnerabilidades, origens)
     runs-on: ubuntu-latest

@@ -92,3 +92,34 @@ pub fn read_line_no_echo() -> std::io::Result<Option<String>> {
     }
     Ok(Some(line))
 }
+
+/// Janela de aviso do Windows (para os passos que o instalador roda: a
+/// saída de texto não chega ao usuário). `error` escolhe o ícone. Volta
+/// quando o usuário fecha a janela.
+pub fn message_box(title: &str, text: &str, error: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
+    };
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let (t, m) = (wide(title), wide(text));
+    let icon = if error {
+        MB_ICONERROR
+    } else {
+        MB_ICONINFORMATION
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: textos terminados em NUL, vivos durante a chamada; sem janela
+    // dona.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            m.as_ptr(),
+            t.as_ptr(),
+            MB_OK | icon | MB_SETFOREGROUND | MB_TOPMOST,
+        );
+    }
+}

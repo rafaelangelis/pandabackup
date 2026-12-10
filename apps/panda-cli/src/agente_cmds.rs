@@ -38,6 +38,37 @@ pub enum AgenteCmd {
         #[arg(long, default_value = DEFAULT_SERVICE)]
         nome: String,
     },
+    /// Atualiza o serviço para esta versão (terminal de administrador):
+    /// para o serviço, troca o executável e o ícone da bandeja da pasta
+    /// dele e o inicia de novo; se ele não voltar, a versão anterior é
+    /// devolvida. O instalador faz isso sozinho. Nada de dados muda.
+    Atualizar {
+        #[arg(long, default_value = DEFAULT_SERVICE)]
+        nome: String,
+    },
+    /// (Interno) Passo do instalador depois de copiar os arquivos: atualiza
+    /// o serviço se ele existe; senão, instala se `--instalar-servico`.
+    #[command(hide = true)]
+    PosInstalacao {
+        #[arg(long)]
+        instalar_servico: bool,
+        /// Erros numa janela (instalador com interface).
+        #[arg(long)]
+        janela: bool,
+        #[arg(long, default_value = DEFAULT_SERVICE)]
+        nome: String,
+    },
+    /// (Interno) Passo do desinstalador antes de apagar os arquivos: remove
+    /// o serviço (recusa se ele ainda guarda repositórios). Falhar cancela
+    /// a desinstalação.
+    #[command(hide = true)]
+    PreDesinstalacao {
+        /// Erros numa janela (desinstalador com interface).
+        #[arg(long)]
+        janela: bool,
+        #[arg(long, default_value = DEFAULT_SERVICE)]
+        nome: String,
+    },
     /// Estado do serviço e da adoção.
     Status {
         #[arg(long, default_value = DEFAULT_SERVICE)]
@@ -210,6 +241,13 @@ pub(crate) fn run(json: bool, dirs: &AppDirs, cmd: &AgenteCmd) -> CmdResult {
     match cmd {
         AgenteCmd::Instalar { nome } => install(json, nome),
         AgenteCmd::Desinstalar { nome } => uninstall(json, nome),
+        AgenteCmd::Atualizar { nome } => update(json, nome),
+        AgenteCmd::PosInstalacao {
+            instalar_servico,
+            janela,
+            nome,
+        } => post_install(json, nome, *instalar_servico, *janela),
+        AgenteCmd::PreDesinstalacao { janela, nome } => pre_uninstall(json, nome, *janela),
         AgenteCmd::Status { nome } => status(json, dirs, nome),
         AgenteCmd::Adotar { nome } => adopt(json, dirs, nome),
         AgenteCmd::Devolver { nome } => give_back(json, dirs, nome),
@@ -251,6 +289,101 @@ fn install(json: bool, name: &str) -> CmdResult {
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn update(json: bool, name: &str) -> CmdResult {
+    needs_admin()?;
+    let exe = std::env::current_exe().map_err(|e| ("agent.exe", e.to_string()))?;
+    let u = panda_agent::install::update(name, &exe, env!("CARGO_PKG_VERSION"))
+        .map_err(|e| svc_err(&e))?;
+    if json {
+        print_json(&u);
+    } else {
+        if u.replaced.is_empty() {
+            println!(
+                "Serviço {} já está na versão {}; nada a trocar.",
+                u.service, u.version
+            );
+        } else {
+            println!(
+                "Serviço {} atualizado: {} -> {}.",
+                u.service,
+                u.previous_version
+                    .as_deref()
+                    .unwrap_or("versão desconhecida"),
+                u.version
+            );
+            for p in &u.replaced {
+                println!("  Trocado: {}", p.display());
+            }
+        }
+        for w in &u.warnings {
+            println!("ATENÇÃO: {w}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Passo do instalador (Fase 13b). Com `window`, um erro também aparece
+/// numa janela: a saída de texto do instalador não chega ao usuário.
+fn post_install(json: bool, name: &str, install_service: bool, window: bool) -> CmdResult {
+    let exists = panda_fs_windows::svc::service_exists(name)
+        .map_err(|e| ("agent.install_failed", format!("consultar serviço: {e}")));
+    let existed = matches!(exists, Ok(true));
+    let r = match exists {
+        Err(e) => Err(e),
+        Ok(true) => update(json, name),
+        Ok(false) if install_service => needs_admin().and_then(|()| install(json, name)),
+        Ok(false) => {
+            if json {
+                print_json(&serde_json::json!({ "service": name, "installed": false }));
+            } else {
+                println!(
+                    "Serviço {name} não instalado (dá para instalar depois em Configurações > Serviço)."
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    };
+    if window && let Err((_, m)) = &r {
+        let what = if existed {
+            "atualizado; ele continua na versão anterior"
+        } else {
+            "instalado"
+        };
+        panda_fs_windows::console::message_box(
+            "PANDA BACKUP",
+            &format!(
+                "O PANDA BACKUP foi instalado, mas o serviço de backup em segundo plano não foi {what}.\n\n{m}\n\nO aplicativo funciona sem o serviço; dá para tentar de novo em Configurações > Serviço."
+            ),
+            true,
+        );
+    }
+    r
+}
+
+/// Passo do desinstalador (Fase 13b): sem serviço, nada a fazer; com ele,
+/// a remoção normal (que recusa se ainda guarda repositórios). Falhar
+/// cancela a desinstalação: nada é removido.
+fn pre_uninstall(json: bool, name: &str, window: bool) -> CmdResult {
+    let r = match panda_fs_windows::svc::service_exists(name) {
+        Err(e) => Err(("agent.install_failed", format!("consultar serviço: {e}"))),
+        Ok(false) => Ok(ExitCode::SUCCESS),
+        Ok(true) => uninstall(json, name),
+    };
+    if window && let Err((code, m)) = &r {
+        let why = if *code == "agent.adopted" {
+            "O serviço do PANDA BACKUP guarda os seus backups (proteção contra programas maliciosos). Antes de desinstalar, abra o PANDA BACKUP e use Configurações > Serviço > Devolver ao meu usuário.".to_owned()
+        } else {
+            format!("Não foi possível remover o serviço de backup: {m}")
+        };
+        panda_fs_windows::console::message_box(
+            "PANDA BACKUP",
+            &format!("A desinstalação foi cancelada e nada foi removido.\n\n{why}"),
+            true,
+        );
+    }
+    r
 }
 
 fn vss(json: bool, action: &str, name: &str) -> CmdResult {

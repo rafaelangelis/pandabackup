@@ -969,3 +969,12 @@ O teto de 2 GiB por processo foi respeitado com folga (máximo 430 MiB).
 O custo por arquivo pequeno (~12,7 ms no backup e ~7,6 ms na restauração
 no runner) é o gargalo medido: arquivos grandes andam a ~230 MB/s. Fica
 registrado como R124; nenhuma meta de tempo foi definida.
+
+## 21. Fase 13b — instalador, atualização e desinstalação (ADR-035)
+
+| Área | O que é testado |
+|---|---|
+| Configuração (`apps/desktop/src-tauri/tests/instalador.rs`) | uma versão só (workspace, `tauri.conf.json`, `package.json`); instalador por máquina, só NSIS, versão anterior recusada, WebView2 pelo instalador pequeno, CLI e bandeja junto com os nomes que o app e o serviço procuram; configuração normal sem empacotar; arquivo de idioma com as 28 chaves do modelo, sem marcador por trocar e dizendo que dados nunca são apagados; ganchos com os quatro pontos, a variável da atualização e nenhum comando que apague arquivos; BOM certo em cada arquivo |
+| Atualização do serviço (`panda-agent`, `install.rs`) | comparação de versões como SemVer (pré-lançamento, números, formatos inválidos); troca guardando a anterior e desfazendo; anterior ainda aberta (bandeja) vira outro nome; troca num lugar vazio desfeita; só as nossas sobras são reconhecidas |
+| Instalador de verdade (job "Instalador" da CI, `scripts/instalador/teste-instalacao.ps1`) | gera dois instaladores (versão atual e uma acima) assinados com um certificado de teste do runner; instala em silêncio: arquivos, versão no Windows igual à da CLI, serviço rodando na conta própria com a mesma versão, atalho, usuários comuns sem gravar na pasta, todos os executáveis assinados; catálogo, repositório cifrado, backup e entrega ao serviço; desinstalar com a entrega é recusado sem remover nada; atualização no modo passivo: CLI, registro e serviço na versão nova, serviço rodando, sem sobras, entrega e snapshots mantidos, backup pelo serviço e verificação completa; o desinstalador da atualização com interface (variável da atualização) mantém serviço e entrega; versão anterior por cima é recusada e nada muda; devolver e desinstalar: serviço, programa, registro e atalho removidos, catálogo, chaves, dados do serviço e repositório mantidos e íntegros; reinstalar com `/SEMSERVICO`: sem serviço, os 3 snapshots voltam ao catálogo e o último restaura igual; desinstalação final |
+| Geração local (`scripts/instalador/gerar.ps1`) | o instalador gera nesta máquina sem instalar nada (2026-12-10: `PANDA BACKUP_0.13.0_x64-setup.exe`); makensis só com o aviso conhecido 6040 |

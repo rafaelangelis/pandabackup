@@ -8,6 +8,8 @@ dist/
 *.tsbuildinfo
 
 # Tauri
+# Cópias da CLI e da bandeja para o instalador (scripts/instalador/gerar.ps1)
+/apps/desktop/src-tauri/binaries/
 **/src-tauri/gen/schemas/
 
 # Dados locais, logs e catálogos de teste: nunca versionar

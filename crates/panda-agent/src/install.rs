@@ -18,6 +18,12 @@
 //! Desinstalar para o serviço, tira o direito, remove o registro, a bandeja
 //! do login e os executáveis copiados. **Nunca** apaga dados (catálogo, chaves,
 //! repositórios): diz onde eles ficaram.
+//!
+//! Atualizar (Fase 13b, [`update`]): para o serviço, troca a CLI e a bandeja
+//! da pasta dele pelas que vieram ao lado do executável novo, reaplica a
+//! configuração e inicia; se o serviço não voltar, devolve os executáveis
+//! anteriores e o inicia de novo. Versão mais antiga por cima de uma mais
+//! nova é recusada (o catálogo do serviço pode já ter sido migrado).
 
 use crate::{EXE_NAME, TRAY_EXE_NAME, install_dir, service_base, tray_run_value};
 use panda_fs_windows::svc;
@@ -41,6 +47,10 @@ pub enum InstallError {
     BadName,
     #[error("{op}: {detail}")]
     Failed { op: &'static str, detail: String },
+    #[error(
+        "o serviço já está numa versão mais nova ({installed}) que esta ({this}); instalar uma versão anterior por cima não é permitido"
+    )]
+    Downgrade { installed: String, this: String },
 }
 
 impl InstallError {
@@ -51,6 +61,7 @@ impl InstallError {
             Self::NotInstalled(_) => "agent.not_installed",
             Self::BadName => "agent.bad_name",
             Self::Failed { .. } => "agent.install_failed",
+            Self::Downgrade { .. } => "agent.downgrade",
         }
     }
 }
@@ -278,6 +289,15 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, InstallError> {
                 )),
             }
         }
+        // Sobras de atualizações (versões anteriores ainda em uso na hora).
+        for p in leftovers(&dir) {
+            if let Err(e) = std::fs::remove_file(&p) {
+                warnings.push(format!(
+                    "{} não foi apagado ({e}); apague depois",
+                    p.display()
+                ));
+            }
+        }
         let _ = std::fs::remove_dir(&dir);
     }
     Ok(Uninstalled {
@@ -378,4 +398,402 @@ pub fn status(name: &str) -> Result<Status, InstallError> {
         adopted_at: state.map(|s| s.adotado_em),
         data: base,
     })
+}
+
+// ------------------------------------------------------------ atualização
+
+/// O que a atualização fez.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Updated {
+    pub service: String,
+    pub executable: PathBuf,
+    /// Versão que o serviço tinha (lida do executável anterior).
+    pub previous_version: Option<String>,
+    pub version: String,
+    /// Executáveis trocados (vazio: já era esta versão, nos mesmos bytes).
+    pub replaced: Vec<PathBuf>,
+    /// O que não impediu a atualização, mas o usuário precisa saber.
+    pub warnings: Vec<String>,
+}
+
+/// Sufixo das cópias anteriores guardadas durante a troca.
+const OLD_SUFFIX: &str = ".anterior";
+/// Sufixo da cópia nova antes de entrar no lugar.
+const NEW_SUFFIX: &str = ".nova";
+
+/// Sobras de trocas anteriores na pasta do serviço.
+fn leftovers(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                [EXE_NAME, TRAY_EXE_NAME].iter().any(|f| {
+                    n.strip_prefix(f)
+                        .is_some_and(|rest| rest.starts_with(OLD_SUFFIX) || rest == NEW_SUFFIX)
+                })
+            })
+        })
+        .collect()
+}
+
+/// Versão de um executável da CLI (`--version`: "pandabackup-cli X.Y.Z").
+fn exe_version(exe: &Path) -> Option<String> {
+    let out = std::process::Command::new(exe)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .nth(1)
+        .map(str::to_owned)
+}
+
+/// Compara versões no formato `X.Y.Z[-pre]` (SemVer, sem metadados de
+/// build). `None` se alguma não for desse formato.
+pub fn version_cmp(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    fn parse(v: &str) -> Option<([u64; 3], Option<Vec<&str>>)> {
+        let v = v.split('+').next()?;
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, Some(p.split('.').collect::<Vec<_>>())),
+            None => (v, None),
+        };
+        let mut n = [0u64; 3];
+        let mut parts = core.split('.');
+        for slot in &mut n {
+            *slot = parts.next()?.parse().ok()?;
+        }
+        if parts.next().is_some() || pre.as_ref().is_some_and(|p| p.iter().any(|s| s.is_empty())) {
+            return None;
+        }
+        Some((n, pre))
+    }
+    use std::cmp::Ordering;
+    let (na, pa) = parse(a)?;
+    let (nb, pb) = parse(b)?;
+    Some(na.cmp(&nb).then_with(|| match (pa, pb) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => {
+            for (i, j) in x.iter().zip(y.iter()) {
+                let o = match (i.parse::<u64>(), j.parse::<u64>()) {
+                    (Ok(p), Ok(q)) => p.cmp(&q),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => i.cmp(j),
+                };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+    }))
+}
+
+/// Um executável trocado: onde ficou a cópia anterior (para desfazer).
+struct Swap {
+    target: PathBuf,
+    previous: Option<PathBuf>,
+}
+
+/// Põe `src` no lugar de `target` guardando o anterior ao lado
+/// (`<nome>.anterior[-N]`). Renomear funciona mesmo com o anterior aberto
+/// (uma bandeja rodando).
+fn swap_in(src: &Path, target: &Path) -> Result<Swap, String> {
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("nome de executável inválido")?
+        .to_owned();
+    let dir = target.parent().ok_or("pasta do serviço inválida")?;
+    let new = dir.join(format!("{name}{NEW_SUFFIX}"));
+    std::fs::copy(src, &new).map_err(|e| format!("copiar {}: {e}", src.display()))?;
+    let previous = if target.exists() {
+        let mut old = dir.join(format!("{name}{OLD_SUFFIX}"));
+        // Uma sobra ainda em uso (bandeja de antes da troca anterior) não
+        // sai: usa outro nome.
+        let mut n = 1;
+        while old.exists() && std::fs::remove_file(&old).is_err() {
+            old = dir.join(format!("{name}{OLD_SUFFIX}-{n}"));
+            n += 1;
+        }
+        if let Err(e) = std::fs::rename(target, &old) {
+            let _ = std::fs::remove_file(&new);
+            return Err(format!("guardar a versão anterior de {name}: {e}"));
+        }
+        Some(old)
+    } else {
+        None
+    };
+    if let Err(e) = std::fs::rename(&new, target) {
+        if let Some(old) = &previous {
+            let _ = std::fs::rename(old, target);
+        }
+        let _ = std::fs::remove_file(&new);
+        return Err(format!("pôr a versão nova de {name}: {e}"));
+    }
+    Ok(Swap {
+        target: target.to_path_buf(),
+        previous,
+    })
+}
+
+/// Desfaz as trocas (na ordem inversa). Devolve o que não deu para desfazer.
+fn swap_back(swaps: &[Swap]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for s in swaps.iter().rev() {
+        let r = match &s.previous {
+            Some(old) => {
+                std::fs::remove_file(&s.target).and_then(|()| std::fs::rename(old, &s.target))
+            }
+            None => std::fs::remove_file(&s.target),
+        };
+        if let Err(e) = r {
+            problems.push(format!("{}: {e}", s.target.display()));
+        }
+    }
+    problems
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Atualiza o serviço `name` com `exe` (a CLI nova) e a bandeja ao lado
+/// dela; `version` é a versão de `exe`.
+pub fn update(name: &str, exe: &Path, version: &str) -> Result<Updated, InstallError> {
+    if !valid_name(name) {
+        return Err(InstallError::BadName);
+    }
+    if !panda_fs_windows::token::current_is_admin() {
+        return Err(InstallError::NeedsAdmin);
+    }
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| failed("abrir o Gerenciador de Serviços")(e.to_string()))?;
+    let service = mgr
+        .open_service(
+            name,
+            ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::QUERY_STATUS,
+        )
+        .map_err(|_| InstallError::NotInstalled(name.into()))?;
+    let dir = install_dir(name).map_err(|e| failed("pasta de programas")(e.to_string()))?;
+    let target = dir.join(EXE_NAME);
+    let previous_version = exe_version(&target);
+    if let Some(installed) = &previous_version
+        && version_cmp(installed, version) == Some(std::cmp::Ordering::Greater)
+    {
+        return Err(InstallError::Downgrade {
+            installed: installed.clone(),
+            this: version.into(),
+        });
+    }
+    // O que trocar: a CLI e a bandeja (se veio junto), menos o que já é
+    // o mesmo arquivo ou tem os mesmos bytes.
+    let mut pairs = vec![(exe.to_path_buf(), target.clone())];
+    if let Some(tray) = exe.parent().map(|p| p.join(TRAY_EXE_NAME))
+        && tray.is_file()
+    {
+        pairs.push((tray, dir.join(TRAY_EXE_NAME)));
+    }
+    pairs.retain(|(src, dst)| {
+        std::fs::canonicalize(src).ok() != std::fs::canonicalize(dst).ok() && !same_file(src, dst)
+    });
+    let mut warnings = Vec::new();
+    if pairs.is_empty() {
+        return Ok(Updated {
+            service: name.into(),
+            executable: target,
+            previous_version,
+            version: version.into(),
+            replaced: Vec::new(),
+            warnings,
+        });
+    }
+    let was_running = service
+        .query_status()
+        .is_ok_and(|s| s.current_state != ServiceState::Stopped);
+    if was_running {
+        // Parada ordenada: o que ficou pela metade retoma depois.
+        let _ = service.stop();
+        wait_state(&service, ServiceState::Stopped, Duration::from_secs(300))
+            .map_err(failed("parar o serviço"))?;
+    }
+    let mut swaps = Vec::new();
+    let mut outcome: Result<(), InstallError> = Ok(());
+    for (src, dst) in &pairs {
+        match swap_in(src, dst) {
+            Ok(s) => swaps.push(s),
+            Err(m) => {
+                outcome = Err(failed("trocar os executáveis")(m));
+                break;
+            }
+        }
+    }
+    if outcome.is_ok() {
+        outcome = svc::configure_service(name)
+            .map_err(|e| failed("configurar o serviço")(e.to_string()));
+    }
+    if outcome.is_ok() && was_running {
+        outcome = service
+            .start::<OsString>(&[])
+            .map_err(|e| e.to_string())
+            .and_then(|()| wait_state(&service, ServiceState::Running, Duration::from_secs(60)))
+            .map_err(failed("iniciar o serviço com a versão nova"));
+    }
+    if let Err(e) = outcome {
+        // Volta ao que era: executáveis anteriores e o serviço como estava.
+        let _ = service.stop();
+        let _ = wait_state(&service, ServiceState::Stopped, Duration::from_secs(60));
+        let problems = swap_back(&swaps);
+        let restarted = !was_running
+            || (service.start::<OsString>(&[]).is_ok()
+                && wait_state(&service, ServiceState::Running, Duration::from_secs(60)).is_ok());
+        let mut detail = format!("{e}; a versão anterior foi devolvida");
+        if !problems.is_empty() {
+            detail = format!(
+                "{e}; NÃO foi possível devolver tudo da versão anterior: {}",
+                problems.join("; ")
+            );
+        } else if !restarted {
+            detail.push_str(", mas o serviço não voltou a rodar");
+        }
+        return Err(InstallError::Failed {
+            op: "atualizar o serviço",
+            detail,
+        });
+    }
+    for s in &swaps {
+        if let Some(old) = &s.previous
+            && std::fs::remove_file(old).is_err()
+        {
+            warnings.push(format!(
+                "a versão anterior de {} ainda está em uso (ícone da bandeja aberto); ele passa para a versão nova no próximo login e a cópia antiga sai na próxima atualização ou desinstalação",
+                s.target.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+            ));
+        }
+    }
+    if !was_running {
+        warnings.push("o serviço estava parado e continua parado".into());
+    }
+    Ok(Updated {
+        service: name.into(),
+        executable: target,
+        previous_version,
+        version: version.into(),
+        replaced: swaps.into_iter().map(|s| s.target).collect(),
+        warnings,
+    })
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    #[test]
+    fn versions_compare_like_semver() {
+        assert_eq!(version_cmp("0.13.0", "0.13.0"), Some(Equal));
+        assert_eq!(version_cmp("0.13.1", "0.13.0"), Some(Greater));
+        assert_eq!(version_cmp("0.9.0", "0.13.0"), Some(Less));
+        assert_eq!(version_cmp("1.0.0", "1.0.0-rc.1"), Some(Greater));
+        assert_eq!(version_cmp("1.0.0-rc.2", "1.0.0-rc.10"), Some(Less));
+        assert_eq!(version_cmp("1.0.0-rc.1", "1.0.0-rc.1.1"), Some(Less));
+        assert_eq!(version_cmp("1.0.0-alpha", "1.0.0-1"), Some(Greater));
+        assert_eq!(version_cmp("1.0.0+abc", "1.0.0"), Some(Equal));
+        assert_eq!(version_cmp("1.0", "1.0.0"), None);
+        assert_eq!(version_cmp("1.0.0.0", "1.0.0"), None);
+        assert_eq!(version_cmp("1.0.0-", "1.0.0"), None);
+        assert_eq!(version_cmp("x.0.0", "1.0.0"), None);
+    }
+
+    #[test]
+    fn swap_keeps_the_previous_and_undoes() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join(EXE_NAME);
+        let src = d.path().join("novo.exe");
+        std::fs::write(&target, b"antigo").unwrap();
+        std::fs::write(&src, b"novo").unwrap();
+        let s = swap_in(&src, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"novo");
+        let old = s.previous.clone().unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"antigo");
+        assert_eq!(leftovers(d.path()), vec![old.clone()]);
+        assert!(swap_back(&[s]).is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"antigo");
+        assert!(!old.exists());
+        assert!(leftovers(d.path()).is_empty());
+    }
+
+    #[test]
+    fn swap_with_an_old_copy_still_open_uses_another_name() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join(TRAY_EXE_NAME);
+        std::fs::write(&target, b"v2").unwrap();
+        let stuck = d.path().join(format!("{TRAY_EXE_NAME}{OLD_SUFFIX}"));
+        std::fs::write(&stuck, b"v1").unwrap();
+        // Aberto sem compartilhar exclusão: não pode ser apagado.
+        let _open = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ
+                .open(&stuck)
+                .unwrap()
+        };
+        let src = d.path().join("v3.exe");
+        std::fs::write(&src, b"v3").unwrap();
+        let s = swap_in(&src, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v3");
+        assert_eq!(
+            s.previous.as_deref(),
+            Some(
+                d.path()
+                    .join(format!("{TRAY_EXE_NAME}{OLD_SUFFIX}-1"))
+                    .as_path()
+            )
+        );
+        assert_eq!(std::fs::read(&stuck).unwrap(), b"v1");
+        let mut left = leftovers(d.path());
+        left.sort();
+        assert_eq!(left.len(), 2);
+    }
+
+    #[test]
+    fn swap_into_an_empty_place_and_undo_removes_it() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join(TRAY_EXE_NAME);
+        let src = d.path().join("b.exe");
+        std::fs::write(&src, b"b").unwrap();
+        let s = swap_in(&src, &target).unwrap();
+        assert!(s.previous.is_none());
+        assert!(swap_back(&[s]).is_empty());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn leftovers_only_match_our_copies() {
+        let d = tempfile::tempdir().unwrap();
+        for n in [
+            format!("{EXE_NAME}{OLD_SUFFIX}"),
+            format!("{EXE_NAME}{OLD_SUFFIX}-3"),
+            format!("{TRAY_EXE_NAME}{NEW_SUFFIX}"),
+            format!("{EXE_NAME}.txt"),
+            "outro.exe.anterior".into(),
+            EXE_NAME.into(),
+        ] {
+            std::fs::write(d.path().join(n), b"x").unwrap();
+        }
+        assert_eq!(leftovers(d.path()).len(), 3);
+    }
 }

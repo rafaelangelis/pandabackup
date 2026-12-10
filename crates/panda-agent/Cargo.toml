@@ -18,5 +18,8 @@ uuid.workspace = true
 windows-service.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

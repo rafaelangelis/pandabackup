@@ -278,6 +278,26 @@ expostos a provedores. Não usar nome de arquivo como object key.
     sobrescreve; sem caminhos nem endereços por padrão, com caminhos só
     depois de aviso e confirmação (R114).
 
+### 7.5 Instalador (Fase 13b, ADR-035)
+
+-   Por máquina, em `%ProgramFiles%\PANDA BACKUP` (herda a DACL de
+    Arquivos de Programas: usuários comuns só leem e executam; conferido
+    no teste da CI). O serviço roda a cópia dele em
+    `%ProgramFiles%\PandaBackup` (§7.1).
+-   Atualização só pelo instalador novo, rodado por um administrador; nada
+    é baixado pelo app. Versão anterior por cima é recusada (catálogo
+    possivelmente migrado). A troca dos executáveis do serviço guarda os
+    anteriores e volta para eles se o serviço não subir.
+-   Desinstalar nunca apaga catálogo, chaves, configurações, dados do
+    serviço nem repositórios; com os backups entregues ao serviço, é
+    recusado sem remover nada (senão os repositórios ficariam com a DACL
+    de uma conta que deixou de existir).
+-   Assinatura de código (Authenticode, SHA-256, carimbo de tempo) pronta
+    em `scripts/instalador/assinar.ps1`; enquanto não houver certificado
+    (decisão do usuário), o Windows mostra o aviso do SmartScreen e a
+    autenticidade só pode ser conferida pelo SHA-256 publicado com o
+    instalador (R125). A senha do certificado vai só para o signtool.
+
 ## 8. Ransomware e imutabilidade
 
 Detecção por anomalias é heurística, não antivírus. Permitir pausa,

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "PandaInfo",
+    "copyright": "© PandaInfo. Todos os direitos reservados.",
+    "shortDescription": "Backup contínuo para Windows",
+    "externalBin": [
+      "binaries/pandabackup-cli",
+      "binaries/pandabackup-bandeja"
+    ],
+    "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "embedBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "perMachine",
+        "languages": [
+          "PortugueseBR"
+        ],
+        "customLanguageFiles": {
+          "PortugueseBR": "nsis/PortugueseBR.nsh"
+        },
+        "displayLanguageSelector": false,
+        "installerHooks": "nsis/ganchos.nsh",
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}

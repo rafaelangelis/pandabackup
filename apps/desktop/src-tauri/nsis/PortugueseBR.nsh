@@ -1,0 +1,33 @@
+; Textos em português do instalador do PANDA BACKUP (Fase 13b, ADR-035).
+; Base: languages/PortugueseBR.nsh do tauri-bundler (tauri-cli 2.13.0,
+; licença MIT/Apache-2.0), com erros corrigidos e textos que deixam claro
+; que dados nunca são apagados. Precisa ter as mesmas chaves do modelo
+; (teste em apps/desktop/src-tauri/tests/instalador.rs).
+LangString addOrReinstall ${LANG_PORTUGUESEBR} "Adicionar/Reinstalar componentes"
+LangString alreadyInstalled ${LANG_PORTUGUESEBR} "Já instalado"
+LangString alreadyInstalledLong ${LANG_PORTUGUESEBR} "${PRODUCTNAME} ${VERSION} já está instalado. Selecione a operação que deseja realizar e clique Próximo para continuar."
+LangString appRunning ${LANG_PORTUGUESEBR} "${PRODUCTNAME} está aberto! Por favor feche a janela dele e tente novamente."
+LangString noPermissionToCloseApp ${LANG_PORTUGUESEBR} "Permissões insuficientes para fechar ${PRODUCTNAME}, feche-o e tente novamente"
+LangString appRunningOkKill ${LANG_PORTUGUESEBR} "${PRODUCTNAME} está aberto!$\nClique OK para fechar ele."
+LangString chooseMaintenanceOption ${LANG_PORTUGUESEBR} "Escolha a opção de manutenção a realizar."
+LangString chooseHowToInstall ${LANG_PORTUGUESEBR} "Escolha como deseja instalar ${PRODUCTNAME}."
+LangString createDesktop ${LANG_PORTUGUESEBR} "Criar atalho na área de trabalho"
+LangString dontUninstall ${LANG_PORTUGUESEBR} "Não desinstalar"
+LangString dontUninstallDowngrade ${LANG_PORTUGUESEBR} "Não desinstalar (Instalar versão anterior sem desinstalar está desabilitado nesse instalador)"
+LangString failedToKillApp ${LANG_PORTUGUESEBR} "Falha ao fechar ${PRODUCTNAME}. Por favor feche a janela dele primeiro e tente novamente"
+LangString installingWebview2 ${LANG_PORTUGUESEBR} "Instalando WebView2..."
+LangString newerVersionInstalled ${LANG_PORTUGUESEBR} "Uma versão mais nova do ${PRODUCTNAME} já está instalada. Instalar uma versão anterior por cima não é permitido."
+LangString older ${LANG_PORTUGUESEBR} "mais antiga"
+LangString olderOrUnknownVersionInstalled ${LANG_PORTUGUESEBR} "Uma versão $ExistingVersionKind do ${PRODUCTNAME} está instalada. Ela será atualizada; seus backups, o catálogo, as chaves e as configurações são mantidos. Selecione a operação e clique Próximo para continuar."
+LangString silentDowngrades ${LANG_PORTUGUESEBR} "Uma versão mais nova do ${PRODUCTNAME} já está instalada; instalar uma versão anterior por cima não é permitido.$\n"
+LangString unableToUninstall ${LANG_PORTUGUESEBR} "Não foi possível desinstalar!"
+LangString uninstallApp ${LANG_PORTUGUESEBR} "Desinstalar ${PRODUCTNAME}"
+LangString uninstallBeforeInstalling ${LANG_PORTUGUESEBR} "Desinstalar antes de instalar"
+LangString unknown ${LANG_PORTUGUESEBR} "desconhecida"
+LangString webview2AbortError ${LANG_PORTUGUESEBR} "Falha ao instalar WebView2! O programa não pode executar sem ele. Tente reiniciar o instalador."
+LangString webview2DownloadError ${LANG_PORTUGUESEBR} "Erro: Falha ao baixar WebView2 - $Webview2DownloadResult"
+LangString webview2DownloadSuccess ${LANG_PORTUGUESEBR} "Bootstrapper do WebView2 baixado com sucesso"
+LangString webview2Downloading ${LANG_PORTUGUESEBR} "Baixando o Bootstrapper do WebView2..."
+LangString webview2InstallError ${LANG_PORTUGUESEBR} "Erro: Instalação do Webview2 falhou com código $Webview2InstallExitCode"
+LangString webview2InstallSuccess ${LANG_PORTUGUESEBR} "WebView2 instalado com sucesso"
+LangString deleteAppData ${LANG_PORTUGUESEBR} "Apagar também o cache da janela do aplicativo (backups, catálogo, chaves e configurações nunca são apagados)"

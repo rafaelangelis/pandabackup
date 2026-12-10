@@ -257,6 +257,7 @@ Dividida em três partes com aprovações separadas (plano aprovado em
 2026-12-10): **13a — robustez** (fuzzing, quedas sorteadas, estresse,
 disco cheio, roteiro de queda de energia em VM; ADR-034) **concluída**
 (aprovada em 2026-12-10; CI e job de robustez verdes); **13b — instalador, atualização e desinstalação**
+(ADR-035) **concluída** (aprovada em 2026-12-10; CI verde, job Instalador)
 (NSIS por máquina com WebView2, atualização por cima preservando dados,
 desinstalação que nunca apaga backups, assinatura pronta para quando
 houver certificado); **13c — documentação do usuário, ensaio de

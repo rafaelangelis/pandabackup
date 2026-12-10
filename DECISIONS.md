@@ -1222,8 +1222,6 @@ resolver antes). Repositório: sem mudança de formato.
 
 -   Limites de concorrência.
 -   Política de suporte a NTFS, ReFS e volumes removíveis.
--   Estratégia de atualização, instalador (WebView2 bootstrapper) e
-    assinatura de código (Fase 13).
 
 Cada decisão deve conter contexto, opções, escolha, consequências e
 testes.
@@ -2310,3 +2308,92 @@ entra em pânico); agora a data é recusada (`None`) e a entrada ficou em
 `crates/panda-fuzz/regressoes/s3_listing/`. A revisão dos alvos também
 corrigiu o SECURITY.md §6, que dizia "manifest autenticado" sem dizer
 que isso só vale no formato 3. Medições e resultados em TESTING.md §20.
+
+## ADR-035 --- Instalador, atualização e desinstalação (Fase 13b, aceito)
+
+**Contexto.** Até a Fase 13a o PANDA BACKUP só existia como executáveis
+soltos e o serviço era instalado à mão (`agente instalar`, ADR-025). O
+plano da 13b (aprovado em 2026-12-10) pede instalador por máquina com o
+WebView2, atualização por cima que preserva os dados, desinstalação que
+nunca apaga backups, assinatura pronta para quando houver certificado e
+testes de instalação de verdade.
+
+**Decisões.**
+
+1.  **NSIS do próprio Tauri, configurado à parte.** A configuração normal
+    (`tauri.conf.json`) continua sem empacotar; o instalador usa
+    `tauri.instalador.conf.json` por cima dela, pelo
+    `scripts/instalador/gerar.ps1` (compila a CLI e a bandeja em release,
+    copia as duas como executáveis que vão junto e roda `tauri build`).
+    Assim `cargo build`, `clippy` e os testes não dependem das cópias.
+2.  **Por máquina, em `%ProgramFiles%\PANDA BACKUP`** (app, CLI e
+    bandeja). O serviço continua com a cópia própria em
+    `%ProgramFiles%\PandaBackup` (ADR-025): remover o serviço pelo app
+    não pode apagar a CLI que o app usa, e o código do serviço continua
+    numa pasta em que só administradores gravam.
+3.  **Serviço na instalação.** Silenciosa (`/S`) e passiva (`/P`):
+    instala, menos com `/SEMSERVICO`. Com interface: pergunta (Sim é o
+    padrão). Já instalado: sempre atualizado. A "entrega" dos backups ao
+    serviço (adoção) continua no app, com o usuário, porque é ela que
+    leva o catálogo e as chaves.
+4.  **Atualização por cima = rodar o instalador novo.** Depois de copiar
+    os arquivos, `agente pos-instalacao` chama `agente atualizar`: para o
+    serviço (parada ordenada), troca a CLI e a bandeja da pasta dele
+    guardando a versão anterior ao lado (renomear funciona com a bandeja
+    aberta), reaplica a configuração e inicia; se o serviço não voltar a
+    rodar, devolve os executáveis anteriores e o inicia de novo. Dados
+    não mudam; as migrações do catálogo seguem como sempre (cópia antes).
+    Bandejas abertas continuam na versão anterior até o próximo login.
+5.  **Versão anterior por cima de uma mais nova: recusada** em três
+    lugares: o modelo do Tauri (silenciosa/passiva, `allowDowngrades:
+    false`), o gancho ao abrir o instalador com interface (o modelo
+    deixaria "desinstalar antes de instalar") e o próprio `agente
+    atualizar` (compara com `--version` do executável instalado). Motivo:
+    o catálogo pode já ter sido migrado para a versão nova.
+6.  **Desinstalação.** `agente pre-desinstalacao` remove o serviço antes
+    de apagar os arquivos; se ele ainda guarda os backups (adoção), ou a
+    remoção falha, a desinstalação é **cancelada sem remover nada** e o
+    usuário recebe uma janela dizendo o que fazer (Configurações > Serviço
+    > Devolver). Catálogo, chaves, configurações, dados do serviço e
+    repositórios **nunca** são apagados; no fim, uma janela diz onde eles
+    ficaram. A caixa "apagar dados" do modelo só apaga o cache da janela
+    (WebView2) e o texto agora diz isso.
+7.  **Atualização com interface.** A página do modelo "desinstalar antes
+    de instalar" roda o desinstalador da versão instalada; o instalador
+    novo define `PANDA_BACKUP_ATUALIZANDO=1` ao abrir (só quando é
+    atualização) e o desinstalador, que herda a variável, não remove o
+    serviço nem mostra a mensagem final.
+8.  **Sem mexer no PATH** (mudança do plano: o PATH entraria só se o
+    usuário marcasse). Editar o PATH pelo NSIS esbarra no limite de
+    tamanho de texto dele e pode **truncar o PATH do computador**; o
+    ganho (digitar `pandabackup-cli` sem o caminho) não paga o risco. O
+    caminho da CLI fica documentado.
+9.  **WebView2** pelo instalador pequeno embutido (baixa o WebView2 só se
+    faltar; Windows 10/11 atualizados já têm). Sem atualização automática
+    pela internet: o app não consulta servidor nenhum.
+10. **Assinatura pronta, desligada.** `gerar.ps1 -Assinar` assina app,
+    CLI, bandeja, desinstalador e instalador pelo `assinar.ps1`
+    (signtool, SHA-256, carimbo de tempo RFC 3161) com o certificado de
+    `PANDA_CERT_PFX`; sem certificado, recusa. A CI assina com um
+    certificado de teste criado no próprio runner e confere a impressão
+    digital em todos os executáveis instalados. Sempre sai o
+    `.sha256` do instalador. Comprar o certificado é decisão do usuário.
+11. **Uma versão para tudo** (0.13.0 agora; `1.0.0-rc.1` na 13c):
+    workspace, `tauri.conf.json` e `package.json`, conferidos por teste.
+12. **Ganchos e idioma próprios, presos ao tauri-cli 2.13.0.** Os ganchos
+    (`nsis/ganchos.nsh`) usam a ordem do modelo dessa versão (as funções
+    ficam no gancho do fim das páginas, depois das definições) e o
+    arquivo de idioma substitui o do modelo (mesmas 28 chaves, conferidas
+    por teste). Um aviso conhecido do makensis fica (6040,
+    `choowHowToInstall`, grafia antiga lida só como reserva).
+
+**Alternativas.** WiX/MSI (rejeitada: o serviço e a adoção precisam de
+lógica que no MSI vira ação personalizada; o NSIS do Tauri já tem
+WebView2 e ganchos); instalador por usuário (rejeitada: serviço e
+executável em pasta do usuário, decisão 2); modelo NSIS inteiro próprio
+(rejeitada: manter uma cópia do modelo; os ganchos bastam); atualizador
+automático do Tauri (rejeitado: rede e chave de atualização; fica para
+depois, se o usuário quiser); PATH pelo NSIS (decisão 8).
+
+**Consequências.** Riscos R125–R130. Nenhuma mudança de formato nem de
+catálogo. Testes em TESTING.md §21.
