@@ -2,6 +2,16 @@
 
 ## Próxima versão (em desenvolvimento)
 
+### Correção: Windows sem o Visual C++ Redistributable
+
+- Na 1.0.0-rc.1 e na rc.2, num Windows sem o "Microsoft Visual C++
+  Redistributable" (comum em computador novo), o instalador terminava com
+  "O serviço de backup não ficou pronto", o ícone da bandeja não abria e as
+  partes da janela que usam a linha de comando falhavam. Agora tudo o que
+  o programa precisa vai dentro dele. Quem já instalou a rc.2 pode
+  contornar instalando o "Visual C++ Redistributable x64" da Microsoft e
+  reinstalando o PANDA BACKUP.
+
 ### Correções da revisão interna da criptografia (2026-12-11)
 
 - Um arquivo de pacote montado de propósito na pasta do repositório (ou

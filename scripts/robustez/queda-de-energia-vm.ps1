@@ -71,7 +71,7 @@ for ($rodada = 1; $rodada -le $Rodadas; $rodada++) {
     Remove-PSSession $s -ErrorAction SilentlyContinue
     Start-VM -Name $VM
     $s = Sessao
-    $saida = Invoke-Command -Session $s { param($b, $f) & 'C:\panda-queda\convidado.ps1' -Modo Conferir -Base $b -Formato $f 2>&1 | Out-String; $LASTEXITCODE } -ArgumentList $base, $Formato
+    $saida = Invoke-Command -Session $s { param($b, $f) & 'C:\panda-queda\convidado.ps1' -Modo Conferir -Base $b -Formato $f *>&1 | Out-String; $LASTEXITCODE } -ArgumentList $base, $Formato
     Remove-PSSession $s
     $codigo = $saida[-1]
     Log "rodada $rodada (corte após $espera s): $($saida[0..($saida.Count - 2)] -join ' ')"
