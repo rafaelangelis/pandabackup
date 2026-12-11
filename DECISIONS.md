@@ -2597,3 +2597,70 @@ servem na CI sem instalar nada).
 **Consequências.** R124 reduzido (números em TESTING.md §24); R39
 atualizado. Nova ação de falha só para testes (`CorruptReadBack`).
 Nenhuma mudança de formato nem de catálogo.
+
+## ADR-039 --- Pacotes para pedaços pequenos: prova de conceito e proposta do formato 4 (Fase 14a: medição aceita; formato 4 proposto)
+
+**Contexto.** Depois da 13e (ADR-038), o custo que sobra por arquivo
+pequeno no backup é o flush e o rename de cada objeto (R39). Agrupar
+pedaços exige formato novo; o usuário aprovou em 2026-12-10 só a medição
+(14a), fora do produto.
+
+**Resultado da 14a** (TESTING.md §25, `tools/pack-poc`):
+
+1.  Pacotes de 4–16 MiB baixam a gravação de cada pedaço pequeno de
+    2,5 ms para 0,009 ms nesta máquina e de 10,1 ms para 0,012 ms no
+    disco C: do runner da CI (o mesmo disco do estresse do produto).
+    Ler de volta: 0,1 → 0,004 ms.
+2.  O custo do formato atual depende muito do disco (0,6–0,9 ms no D: do
+    runner, 10 ms no C:); com pacotes, fica perto de zero em todos.
+3.  Gravar em paralelo piora em 11 de 14 comparações: descartado de vez.
+4.  A restauração **não** melhora com pacotes: o custo é o flush de cada
+    arquivo do usuário restaurado (4,9–5,9 ms), que é o que garante que o
+    arquivo está no disco antes de a pasta ser publicada.
+5.  Estimativa (não medida no produto): com pacotes, o backup completo de
+    100 000 arquivos pequenos no disco lento da CI passaria de ~14 min
+    para o custo de ler, calcular o hash e registrar cada arquivo
+    (~0,3–0,5 ms por arquivo medidos na 13e), ou seja, poucos minutos.
+
+**Proposta para a 14b (só com aprovação):**
+
+1.  **Formato 4, só para repositórios novos.** Formatos 1–3 continuam
+    como estão, sem conversão automática; binários antigos recusam o
+    formato 4 pela versão do cabeçalho (teste de rollback).
+2.  **Todos os pedaços em pacotes** de ~16 MiB (um caminho só para
+    gravar, ler, verificar e coletar), em `packs\xx\<id>`.
+3.  **Cifra por pedaço igual à de hoje**: cada pedaço continua num
+    envelope XChaCha20-Poly1305 próprio, autenticado com o id dele; o
+    pacote acrescenta um índice cifrado no fim (id, posição, tamanho,
+    chave) com a chave de metadados. Quem olha o repositório passa a ver
+    só o tamanho dos pacotes, não o de cada pedaço (melhora o R43).
+4.  **Manifests continuam citando só o id do pedaço.** A localização vem
+    dos índices dos pacotes; o catálogo guarda uma cópia derivada, que
+    pode ser refeita lendo os índices.
+5.  **Mesma ordem de gravação**: o pacote fica na memória até ~16 MiB,
+    é publicado com flush e conferido antes do rename (ADR-038); manifest
+    e commit só depois de todos os pacotes do snapshot. Queda antes do
+    commit: o snapshot não existe e os pacotes soltos são coletados
+    depois.
+6.  **Coleta com reempacotamento** depois do período de segurança:
+    pacote sem nenhum pedaço vivo é apagado; pacote com boa parte morta
+    tem os pedaços vivos copiados para um pacote novo, publicado antes de
+    o antigo ser apagado (um pedaço em dois pacotes por um tempo é
+    permitido). É a parte de maior risco; testes de queda em cada passo.
+7.  **Cópias (pasta, SFTP, S3)** enviam pacotes em vez de objetos (muito
+    menos arquivos); no S3 a trava de retenção vale por pacote.
+8.  **Sub-fases**: 14b gravação, leitura, verificação e restauração;
+    14c coleta com reempacotamento, cópias e S3; cada uma com aprovação.
+    Pacote dos revisores atualizado (o formato cifrado muda).
+
+**Alternativas.** Só os pedaços pequenos em pacotes, os grandes como
+objetos (rejeitada na proposta: dois caminhos em tudo); gravar em
+paralelo (rejeitada pela medição); aceitar o custo atual (possível: o
+backup incremental do monitor só relê o que mudou; o custo pesa no
+primeiro backup e em pastas com muitos arquivos novos).
+
+**Situação.** A medição (14a) foi aprovada pelo usuário em 2026-12-11; a proposta do formato 4 (14b/14c) continua só proposta, sem aprovação.
+
+**Consequências.** Nada do aplicativo mudou na 14a. Job sob demanda
+`pacotes` no workflow de robustez. A decisão de fazer a 14b, e se antes
+da auditoria (R45), é do usuário.

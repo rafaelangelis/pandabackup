@@ -14,6 +14,10 @@ on:
         description: "Segundos de cargo-fuzz por alvo"
         type: number
         default: 300
+      so_pacotes:
+        description: "Só a prova de conceito dos pacotes (Fase 14a)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,6 +33,7 @@ env:
 jobs:
   fuzz:
     name: Fuzzing (cargo-fuzz + AddressSanitizer)
+    if: ${{ !inputs.so_pacotes }}
     runs-on: windows-latest
     timeout-minutes: 150
     steps:
@@ -52,6 +57,7 @@ jobs:
 
   estresse:
     name: Estresse, quedas sorteadas e fuzzing estável
+    if: ${{ !inputs.so_pacotes }}
     runs-on: windows-latest
     timeout-minutes: 180
     steps:
@@ -79,6 +85,7 @@ jobs:
 
   disco-cheio:
     name: Disco cheio (disco virtual de 96 MB)
+    if: ${{ !inputs.so_pacotes }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -97,3 +104,36 @@ jobs:
       - name: Disco cheio
         shell: pwsh
         run: scripts/robustez/disco-cheio.ps1 -Exe target/release/pandabackup-cli.exe
+
+  # Fase 14a (fora do aplicativo): pedaços pequenos em pacotes × um
+  # arquivo por objeto, e flush em paralelo, no disco do runner. Só sob
+  # demanda (so_pacotes); só grava em RUNNER_TEMP.
+  pacotes:
+    name: Prova de conceito dos pacotes (14a)
+    if: ${{ inputs.so_pacotes }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Medir (100 000 pedaços; linhas MEDIDA)
+        shell: pwsh
+        run: |
+          cargo run --release --locked -p pack-poc -- (Join-Path $env:RUNNER_TEMP 'pack-poc') 100000
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # O estresse do produto grava em %TEMP% (disco C: do runner); o
+      # RUNNER_TEMP fica no D:, outro disco. Mesma medição no C:.
+      - name: "Medir no disco C: (%TEMP%, onde o estresse grava)"
+        shell: pwsh
+        run: |
+          Write-Host "RUNNER_TEMP=$env:RUNNER_TEMP TEMP=$env:TEMP"
+          cargo run --release --locked -p pack-poc -- (Join-Path $env:TEMP 'pack-poc-c') 100000 objetos-1,pacotes-16,restauracao-1,objetos-4,restauracao-4,objetos-1
+          if ($LASTEXITCODE -ne 0) { exit 1 }

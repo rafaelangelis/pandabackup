@@ -1,0 +1,16 @@
+[package]
+name = "pack-poc"
+description = "Prova de conceito da Fase 14a: pedaços pequenos em pacotes × um arquivo por objeto, e flush em paralelo (fora do aplicativo)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Mesma publicação do repositório (rename sem substituir, write-through).
+panda-fs-windows.workspace = true
+
+[lints]
+workspace = true

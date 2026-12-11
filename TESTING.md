@@ -1139,3 +1139,44 @@ versão com sufixo `-rc.1`. CI no commit da versão candidata (execução
 48658933972): os 4 jobs verdes; instalar `1.0.0-rc.1`, atualizar para
 `1.0.1`, voltar à anterior e desinstalar passaram; ensaio de restauração
 2,9 s (disco) e 1,9 s (só a cópia SFTP).
+
+## 25. Fase 14a — prova de conceito dos pacotes (ADR-039)
+
+Ferramenta fora do aplicativo (`tools/pack-poc`), sem nenhum arquivo do
+usuário: pedaços de 10 B a ~2 KiB (a distribuição do estresse) com
+conteúdo de aparência aleatória (como objetos cifrados), gravados com a
+mesma sequência do repositório (temporário → flush → releitura pelo
+mesmo handle → rename sem substituir com write-through). Cifrar não
+entra (~0,015 ms por pedaço, igual nos dois jeitos). Na CI, job
+`pacotes` do workflow de robustez, só sob demanda
+(`gh workflow run robustez.yml -f so_pacotes=true`), medindo nos dois
+discos do runner: `RUNNER_TEMP` (D:) e `%TEMP%` (C:, onde o teste de
+estresse do produto grava).
+
+| Cenário (ms por pedaço ou arquivo) | Esta máquina, 20 000 | CI D:, 100 000 (2 rodadas) | CI C:, 100 000 |
+|---|---|---|---|
+| `objetos-1`: um arquivo por pedaço (como hoje) | 2,529 | 0,934 / 0,559 | 10,159 / 10,089 |
+| `objetos-4`: idem, 4 ao mesmo tempo | 2,969 | 5,444 / 2,063 | 11,581 |
+| `pacotes-4`: pacotes de 4 MiB | 0,010 | 0,005 / 0,006 | — |
+| `pacotes-16`: pacotes de 16 MiB | 0,009 | 0,003 / 0,006 | 0,012 |
+| `restauracao-1`: arquivo do usuário com flush | 4,938 | 0,517 / 0,309 | 5,861 |
+| `restauracao-2` | 4,453 | 1,054 / 1,423 | — |
+| `restauracao-4` | 3,521 | 4,821 / 1,825 | 7,020 |
+| `restauracao-8` | 3,401 | 5,419 / 2,431 | — |
+| `ler`: um arquivo por pedaço × pacotes | 0,106 × 0,004 | 0,042 × 0,002 / 0,025 × 0,001 | — |
+
+Execuções: esta máquina 2026-12-10 (SSD NVMe, antivírus ligado); CI
+48681103713 e 48686452129 (runner `windows-latest`).
+
+Leitura dos resultados:
+
+- **Pacotes** baixam a gravação de cada pedaço pequeno em 250–850
+  vezes, em todos os discos (2,5 → 0,009 ms aqui; 10,1 → 0,012 ms no C:
+  da CI).
+- **O disco manda**: no C: do runner, um arquivo por pedaço custa
+  ~10 ms, o mesmo que o estresse do produto mediu (flush 4,7 + rename
+  3,3 ms, TESTING §24); no D:, 0,6–0,9 ms.
+- **Gravar em paralelo piora** em 11 das 14 comparações (só a restauração
+  nesta máquina ganhou, até ~30%). Fica descartado (ADR-038, decisão 4).
+- **A restauração não muda com pacotes**: o custo é o flush de cada
+  arquivo do usuário restaurado (5,9 ms no C: da CI, 4,9 ms aqui).
