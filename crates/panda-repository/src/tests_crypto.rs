@@ -447,6 +447,23 @@ fn forged_unencrypted_header_is_refused_and_changes_nothing() {
     std::fs::rename(root.join(KEYS_DIR), &keys_away).unwrap();
     let e = Repository::open(&root).unwrap_err();
     assert_eq!(e.code(), "repo.downgraded", "{e}");
+    // Revisão R45: sem chaves e sem nenhum registro, os objetos cifrados
+    // ainda denunciam.
+    let away = root.parent().unwrap().join("registros-fora");
+    std::fs::create_dir(&away).unwrap();
+    for d in ["commits", "journal", "manifests"] {
+        if root.join(d).exists() {
+            std::fs::rename(root.join(d), away.join(d)).unwrap();
+        }
+    }
+    let e = Repository::open(&root).unwrap_err();
+    assert_eq!(e.code(), "repo.downgraded", "{e}");
+    assert!(e.to_string().contains("objetos"), "{e}");
+    for d in ["commits", "journal", "manifests"] {
+        if away.join(d).exists() {
+            std::fs::rename(away.join(d), root.join(d)).unwrap();
+        }
+    }
     std::fs::rename(&keys_away, root.join(KEYS_DIR)).unwrap();
 
     // Nada foi apagado nem alterado (fora o que o "atacante" gravou), e

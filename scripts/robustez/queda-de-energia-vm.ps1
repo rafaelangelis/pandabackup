@@ -10,6 +10,8 @@
 #
 # Uso (PowerShell como administrador, no computador hospedeiro):
 #   scripts/robustez/queda-de-energia-vm.ps1 -VM PandaQueda -Exe target\release\pandabackup-cli.exe -Confirmo
+# -Formato 2|3|4 (padrão 4, o do aplicativo); cada formato usa a sua pasta
+# dentro da VM. -Credencial evita a janela que pede a senha da VM.
 #
 # A cada rodada: liga o laço de backups na VM, espera de -MinSeg a -MaxSeg
 # segundos, corta a energia, religa, espera o Windows voltar e roda a
@@ -21,6 +23,8 @@ param(
     [int]$Rodadas = 50,
     [int]$MinSeg = 5,
     [int]$MaxSeg = 90,
+    [ValidateSet(2, 3, 4)][int]$Formato = 4,
+    [pscredential]$Credencial,
     [switch]$Confirmo
 )
 $ErrorActionPreference = 'Stop'
@@ -35,7 +39,8 @@ function Log([string]$m) {
 }
 $Exe = (Resolve-Path $Exe).Path
 $convidado = Join-Path $PSScriptRoot 'queda-de-energia-convidado.ps1'
-$cred = Get-Credential -Message "Administrador da VM $VM"
+$cred = if ($Credencial) { $Credencial } else { Get-Credential -Message "Administrador da VM $VM" }
+$base = "C:\panda-queda\formato-$Formato"
 
 function Sessao {
     for ($i = 0; $i -lt 120; $i++) {
@@ -45,12 +50,12 @@ function Sessao {
     throw "a VM $VM não voltou em 10 minutos"
 }
 
-Log "== VM $VM, $Rodadas rodada(s), corte entre $MinSeg e $MaxSeg s"
+Log "== VM $VM, formato $Formato, $Rodadas rodada(s), corte entre $MinSeg e $MaxSeg s"
 $s = Sessao
 Invoke-Command -Session $s { New-Item -ItemType Directory -Force 'C:\panda-queda' | Out-Null }
 Copy-Item -ToSession $s -Path $Exe -Destination 'C:\panda-queda\pandabackup-cli.exe' -Force
 Copy-Item -ToSession $s -Path $convidado -Destination 'C:\panda-queda\convidado.ps1' -Force
-$r = Invoke-Command -Session $s { & 'C:\panda-queda\convidado.ps1' -Modo Preparar; $LASTEXITCODE }
+$r = Invoke-Command -Session $s { param($b, $f) & 'C:\panda-queda\convidado.ps1' -Modo Preparar -Base $b -Formato $f; $LASTEXITCODE } -ArgumentList $base, $Formato
 if ($r[-1] -ne 0) { throw "preparação falhou: $r" }
 Remove-PSSession $s
 
@@ -58,7 +63,7 @@ $rng = [Random]::new()
 for ($rodada = 1; $rodada -le $Rodadas; $rodada++) {
     $s = Sessao
     # O laço roda dentro da VM até a energia cair.
-    Invoke-Command -Session $s -AsJob { & 'C:\panda-queda\convidado.ps1' -Modo Laco } | Out-Null
+    Invoke-Command -Session $s -AsJob { param($b, $f) & 'C:\panda-queda\convidado.ps1' -Modo Laco -Base $b -Formato $f } -ArgumentList $base, $Formato | Out-Null
     $espera = $rng.Next($MinSeg, $MaxSeg + 1)
     Start-Sleep -Seconds $espera
     Stop-VM -Name $VM -TurnOff -Force
@@ -66,7 +71,7 @@ for ($rodada = 1; $rodada -le $Rodadas; $rodada++) {
     Remove-PSSession $s -ErrorAction SilentlyContinue
     Start-VM -Name $VM
     $s = Sessao
-    $saida = Invoke-Command -Session $s { & 'C:\panda-queda\convidado.ps1' -Modo Conferir 2>&1 | Out-String; $LASTEXITCODE }
+    $saida = Invoke-Command -Session $s { param($b, $f) & 'C:\panda-queda\convidado.ps1' -Modo Conferir -Base $b -Formato $f 2>&1 | Out-String; $LASTEXITCODE } -ArgumentList $base, $Formato
     Remove-PSSession $s
     $codigo = $saida[-1]
     Log "rodada $rodada (corte após $espera s): $($saida[0..($saida.Count - 2)] -join ' ')"

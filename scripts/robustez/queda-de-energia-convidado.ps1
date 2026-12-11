@@ -6,14 +6,22 @@
 #                    flush até o disco) e faz backup, sem parar, até a VM
 #                    ser desligada "na tomada".
 #   -Modo Conferir : depois de religar, confere o repositório: verificação
-#                    completa, nenhum snapshot pela metade e cada snapshot
-#                    concluído restaurando exatamente um dos estados
-#                    gravados antes de um backup. Sai com 0 (tudo certo) ou
-#                    1 (falha, com o motivo).
+#                    completa (todos os pedaços de todos os snapshots),
+#                    nenhum snapshot pela metade e cada snapshot concluído
+#                    ainda não conferido, mais o último, restaurando
+#                    exatamente um dos estados gravados antes de um backup.
+#                    Os já conferidos ficam em conferidos.txt (gravado com
+#                    flush). Sai com 0 (tudo certo) ou 1 (falha, com o
+#                    motivo).
+#   -Formato       : formato do repositório criado no Preparar (2 = sem
+#                    cifra; 3 e 4 = cifrados, 4 = padrão do aplicativo,
+#                    pedaços em pacotes). Nos cifrados a senha de teste vai
+#                    pela entrada padrão (--senha-stdin).
 param(
     [Parameter(Mandatory = $true)][ValidateSet('Preparar', 'Laco', 'Conferir')][string]$Modo,
     [string]$Exe = 'C:\panda-queda\pandabackup-cli.exe',
-    [string]$Base = 'C:\panda-queda'
+    [string]$Base = 'C:\panda-queda',
+    [ValidateSet(2, 3, 4)][int]$Formato = 4
 )
 $ErrorActionPreference = 'Continue'
 $dados = Join-Path $Base 'dados'
@@ -21,8 +29,14 @@ $repo = Join-Path $Base 'repo'
 $origem = Join-Path $Base 'origem'
 $estados = Join-Path $Base 'estados'
 
+# Senha só de teste (a VM é descartável); o init pede duas vezes.
+$senha = 'senha-da-queda-de-energia-1'
 function Invoke-PandaCli([string[]]$a) {
-    $saida = & $Exe --data-dir $dados --vss nunca @a 2>&1 | Out-String
+    if ($Formato -eq 2) {
+        $saida = & $Exe --data-dir $dados --vss nunca @a 2>&1 | Out-String
+    } else {
+        $saida = "$senha`n$senha`n" | & $Exe --data-dir $dados --vss nunca --senha-stdin @a 2>&1 | Out-String
+    }
     [pscustomobject]@{ Codigo = $LASTEXITCODE; Texto = $saida }
 }
 function Arvore([string]$raiz) {
@@ -46,7 +60,9 @@ switch ($Modo) {
             $rng.NextBytes($b)
             [IO.File]::WriteAllBytes((Join-Path $origem ("arquivo-{0:D3}.bin" -f $i)), $b)
         }
-        $r = Invoke-PandaCli @('repo', 'init', '--formato', '2', $repo)
+        $init = @('repo', 'init', '--formato', "$Formato")
+        if ($Formato -ne 2) { $init += '--kdf-minimo' }
+        $r = Invoke-PandaCli ($init + $repo)
         if ($r.Codigo -ne 0) { Write-Host $r.Texto; exit 1 }
         Write-Host 'preparado'
     }
@@ -79,7 +95,14 @@ switch ($Modo) {
             $conhecidos[[IO.File]::ReadAllText($_.FullName)] = $_.Name
         }
         $concluidos = @($lista | Where-Object { $_.status -eq 'committed' })
+        $arqFeitos = Join-Path $Base 'conferidos.txt'
+        $feitos = @{}
+        if (Test-Path $arqFeitos) { Get-Content $arqFeitos -Encoding UTF8 | ForEach-Object { $feitos[$_] = $true } }
+        $ultimo = if ($concluidos.Count) { $concluidos[-1].id } else { $null }
+        $novos = 0
         foreach ($s in $concluidos) {
+            if ($feitos.ContainsKey($s.id) -and $s.id -ne $ultimo) { continue }
+            $novos++
             $dest = Join-Path $Base ('conferir-' + $s.id)
             $r = Invoke-PandaCli @('restore', $repo, $s.id, '--to', $dest)
             if ($r.Codigo -ne 0) {
@@ -90,9 +113,11 @@ switch ($Modo) {
                 Write-Host "FALHA $($s.id) restaurou algo que não é nenhum estado gravado"; $falhou = $true
             }
             Remove-Item $dest -Recurse -Force
+            $feitos[$s.id] = $true
         }
+        Grava-Duravel $arqFeitos (($feitos.Keys | Sort-Object) -join "`r`n")
         Get-ChildItem $Base -Directory -Filter '*.panda-parcial-*' | Remove-Item -Recurse -Force
-        Write-Host "conferidos: $($concluidos.Count) snapshot(s) concluído(s), $(@($lista).Count) no total"
+        Write-Host "restaurados agora: $novos; concluídos: $($concluidos.Count); total: $(@($lista).Count)"
         if ($falhou) { exit 1 }
         Write-Host 'ok'
     }

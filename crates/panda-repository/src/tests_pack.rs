@@ -686,3 +686,72 @@ fn a_pack_that_does_not_match_its_key_is_left_alone_by_repacking() {
     // O pacote alterado continua lá, como estava (a verificação acusa).
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
+
+/// Revisão interna do R45: a coleta só apaga um pacote fora do índice se a
+/// outra cópia de cada pedaço em uso **confere com a chave**. Antes bastava
+/// o arquivo do outro pacote existir: com essa cópia estragada, o único
+/// pedaço bom ia embora.
+#[test]
+fn a_damaged_copy_never_counts_as_the_safe_copy_when_deleting() {
+    let _s = Small::on();
+    let (_d, root) = new_repo();
+    let mut repo = open(&root);
+    let (s1, _) = backup(&mut repo, &sample("d1")).unwrap();
+    let (s2, _) = backup(&mut repo, &half("d1", "d2")).unwrap();
+    // Reempacotamento cai antes do índice novo: pacotes novos fora do
+    // índice, com cópias dos pedaços em uso que ainda estão nos antigos.
+    repo.set_fault_plan(Some(FaultPlan {
+        point: FaultPoint::IndexTempWritten,
+        skip: 0,
+        action: FaultAction::Error,
+    }));
+    assert!(repo.collect_garbage(std::slice::from_ref(&s1)).is_err());
+    drop(repo);
+    let mut repo = open(&root);
+    let refs: std::collections::HashSet<Id> = repo
+        .read_snapshot(&s2)
+        .unwrap()
+        .1
+        .entries
+        .iter()
+        .flat_map(|e| e.segments.iter().map(|s| Id::parse(&s.object_id).unwrap()))
+        .collect();
+    let store = repo.packs().unwrap();
+    let mut target = None;
+    for path in files_in(&repo.paths().packs) {
+        let id = Id::parse(path.file_name().unwrap().to_str().unwrap()).unwrap();
+        if store.index.contains_pack(id) {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let entries = repo.open_pack(id, &bytes).unwrap();
+        if let Some(e) = entries.iter().find(|e| refs.contains(&e.id)) {
+            target = Some((path, e.id));
+            break;
+        }
+    }
+    let (orphan, chunk) = target.expect("um pacote novo fora do índice com pedaço em uso");
+    // Estraga a cópia que o índice aponta (a do pacote antigo).
+    let (meta, e) = store.index.locate(chunk).unwrap();
+    let old = repo
+        .paths()
+        .packs
+        .join(&meta.id.to_hex()[..2])
+        .join(meta.id.to_hex());
+    let mut bytes = std::fs::read(&old).unwrap();
+    bytes[(e.offset + 40) as usize] ^= 1;
+    std::fs::write(&old, &bytes).unwrap();
+    let _ = repo.collect_garbage(&[]);
+    assert!(
+        orphan.exists(),
+        "o pacote com a única cópia boa do pedaço foi apagado"
+    );
+    let good = std::fs::read(&orphan).unwrap();
+    let id = Id::parse(orphan.file_name().unwrap().to_str().unwrap()).unwrap();
+    assert!(
+        repo.open_pack(id, &good)
+            .unwrap()
+            .iter()
+            .any(|x| x.id == chunk)
+    );
+}

@@ -1,5 +1,22 @@
 # PANDA BACKUP — notas da versão
 
+## Próxima versão (em desenvolvimento)
+
+### Correções da revisão interna da criptografia (2026-12-11)
+
+- Um arquivo de pacote montado de propósito na pasta do repositório (ou
+  numa cópia remota) podia fechar o programa ao ser conferido. Agora é
+  recusado como pacote inválido.
+- A limpeza do formato 4 podia apagar o único pacote com a cópia boa de um
+  pedaço quando a outra cópia estava estragada. Agora a outra cópia é
+  conferida com a chave antes.
+- A entrega dos repositórios ao serviço só aceita pastas que sejam
+  repositórios do PANDA BACKUP iguais aos registrados, e nunca pastas do
+  sistema.
+- A recusa de "repositório rebaixado para sem cifra" também olha objetos,
+  pacotes e índices.
+- A auditoria de nonces ficou mais rigorosa.
+
 ## 1.0.0-rc.2 (versão candidata)
 
 Segunda versão candidata. Muda o jeito de guardar os dados dos

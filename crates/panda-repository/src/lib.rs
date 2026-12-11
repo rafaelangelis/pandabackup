@@ -1687,6 +1687,20 @@ fn refuse_encrypted_traces(paths: &RepoPaths) -> Result<(), RepoError> {
     if std::fs::symlink_metadata(&paths.keys).is_ok() {
         return Err(RepoError::EncryptedTraces("a pasta de chaves (keys)"));
     }
+    // Revisão R45: pacotes e índices só existem no formato 4 (cifrado).
+    for (dir, what) in [
+        (&paths.packs, "a pasta de pacotes (packs)"),
+        (&paths.index, "a pasta de índices (index)"),
+    ] {
+        if std::fs::symlink_metadata(dir).is_ok() {
+            return Err(RepoError::EncryptedTraces(what));
+        }
+    }
+    // Revisão R45: objetos cifrados também denunciam (amostra limitada,
+    // para não ler o repositório inteiro a cada abertura).
+    if objects_look_encrypted(&paths.objects, 64) {
+        return Err(RepoError::EncryptedTraces("objetos cifrados"));
+    }
     for (dir, kind, what) in [
         (&paths.commits, Kind::Commit, "registros de snapshot"),
         (&paths.journal, Kind::Journal, "registros do journal"),
@@ -1717,6 +1731,37 @@ fn refuse_encrypted_traces(paths: &RepoPaths) -> Result<(), RepoError> {
         }
     }
     Ok(())
+}
+
+/// Algum dos primeiros `max` arquivos de `objects\xx\` começa como
+/// objeto cifrado (magic e versão do envelope cifrado).
+fn objects_look_encrypted(objects: &Path, max: usize) -> bool {
+    let Ok(subs) = std::fs::read_dir(objects) else {
+        return false;
+    };
+    let mut seen = 0;
+    for sub in subs.flatten() {
+        let Ok(files) = std::fs::read_dir(sub.path()) else {
+            continue;
+        };
+        for f in files.flatten() {
+            if seen >= max {
+                return false;
+            }
+            seen += 1;
+            let mut head = [0u8; 6];
+            let Ok(mut file) = std::fs::File::open(f.path()) else {
+                continue;
+            };
+            if std::io::Read::read_exact(&mut file, &mut head).is_ok()
+                && head[..4] == Kind::Object.magic()
+                && u16::from_le_bytes([head[4], head[5]]) == envelope::ENCRYPTED_VERSION
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn read_file(path: &Path, limit: u64, what: &'static str) -> Result<Vec<u8>, RepoError> {

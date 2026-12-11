@@ -539,16 +539,23 @@ impl Repository {
         use std::io::Read;
         const ENC_NONCE_AT: usize = envelope::ENC_PREFIX_LEN;
         let mut audit = NonceAudit::default();
-        let mut seen: HashMap<[u8; panda_crypto::NONCE_LEN], (String, Option<Id>)> = HashMap::new();
+        let mut seen: HashMap<
+            [u8; panda_crypto::NONCE_LEN],
+            (String, Option<crate::pack::EnvelopeTag>),
+        > = HashMap::new();
         let mut files: Vec<(std::path::PathBuf, String, usize)> = Vec::new();
         // `chunk`: pedaço de um pacote. O mesmo pedaço com o mesmo nonce
         // em dois pacotes é o **mesmo envelope** copiado byte a byte
         // (reempacotamento, Fase 14c: o pedaço é o HMAC do conteúdo, então
         // mesmo id = mesmo texto, mesma chave e mesmo nonce = mesmo texto
-        // cifrado). Não é reuso; é contado à parte.
+        // cifrado). Não é reuso; é contado à parte. Só conta assim quando o
+        // BLAKE3 final dos dois envelopes também é igual (revisão R45: o
+        // mesmo pedaço cifrado de novo com o mesmo nonce, mas bytes
+        // diferentes, é reuso de verdade).
         let mut note = |label: String,
                         nonce: Option<[u8; panda_crypto::NONCE_LEN]>,
-                        chunk: Option<Id>| match nonce {
+                        chunk: Option<crate::pack::EnvelopeTag>| match nonce
+        {
             None => audit.unreadable.push(label),
             Some(n) => {
                 audit.nonces += 1;

@@ -86,6 +86,21 @@ pub fn pack_keyless(name: &str, bytes: &[u8]) -> Result<(), RepoError> {
     crate::pack::check_pack_bytes(name, bytes)
 }
 
+/// Formato 4: o mesmo, mas com o nome certo para os bytes (BLAKE3), para
+/// o fuzzing passar da conferência do nome e chegar à estrutura (revisão
+/// R45). Com a chave, devolve as entradas do pacote.
+pub fn pack_own_name(
+    repo: Option<&Repository>,
+    bytes: &[u8],
+) -> Result<Vec<crate::pack::PackEntry>, RepoError> {
+    let id = Id(*blake3::hash(bytes).as_bytes());
+    crate::pack::check_pack_bytes(&id.to_hex(), bytes)?;
+    match repo {
+        Some(r) => r.open_pack(id, bytes),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Formato 4: arquivo de `index\` chamado `id`.
 pub fn repo_index(
     repo: &Repository,

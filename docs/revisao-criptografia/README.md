@@ -19,6 +19,8 @@ repositórios marcado `experimental-encrypted`, `crates/panda-repository/src/for
 | `03-mapa-do-codigo.md` | crates e módulos, entradas não confiáveis, dependências criptográficas com versão |
 | `04-testes-e-vetores.md` | testes existentes (vetores, adulteração, mutação, fuzzing, quedas) e como rodar |
 | `05-perguntas-abertas.md` | perguntas específicas para os revisores |
+| `06-revisao-interna-2026-12-11.md` | revisão interna (não independente) e o que já foi corrigido |
+| `07-pedido-de-orcamento.md` | kit para pedir orçamentos (escopo, e-mails, empresas) |
 
 Todas as referências `arquivo:linha` são relativas à raiz do repositório e
 valem para o estado do código no momento em que este pacote foi escrito. Se

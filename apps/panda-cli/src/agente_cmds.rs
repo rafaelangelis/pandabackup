@@ -685,6 +685,8 @@ fn adopt(json: bool, dirs: &AppDirs, name: &str) -> CmdResult {
     drop(cat);
     let mut problems = Vec::new();
     let mut repo_paths = Vec::new();
+    let system = panda_fs_windows::dirs::system_folders();
+    let profiles = panda_fs_windows::dirs::user_profiles().ok();
     for r in &repos {
         let p = PathBuf::from(&r.location);
         if !p.is_dir() {
@@ -701,7 +703,36 @@ fn adopt(json: bool, dirs: &AppDirs, name: &str) -> CmdResult {
             ));
             continue;
         }
-        let encrypted = panda_repository::Repository::probe(&p).is_ok_and(|h| h.is_encrypted());
+        // Revisão R45: o catálogo é do usuário (um programa dele pode
+        // acrescentar linhas). Antes de trocar permissões, a pasta tem de
+        // ser um repositório PANDA de verdade, o mesmo do catálogo (sem
+        // junção, que o probe recusa) e fora das pastas do sistema.
+        let abs = std::path::absolute(&p).unwrap_or_else(|_| p.clone());
+        if is_system_folder(&abs, &system, profiles.as_deref()) {
+            problems.push(format!(
+                "{}: pasta do sistema ou raiz de disco/perfil; as permissões dela não podem ser trocadas",
+                r.location
+            ));
+            continue;
+        }
+        let header = match panda_repository::Repository::probe(&p) {
+            Ok(h) => h,
+            Err(e) => {
+                problems.push(format!(
+                    "{}: não é um repositório PANDA BACKUP ({e})",
+                    r.location
+                ));
+                continue;
+            }
+        };
+        if !header.repository_id.eq_ignore_ascii_case(&r.id) {
+            problems.push(format!(
+                "{}: o repositório nesta pasta não é o registrado no catálogo",
+                r.location
+            ));
+            continue;
+        }
+        let encrypted = header.is_encrypted();
         if encrypted
             && monitored.contains(&r.id)
             && !crate::secrets::remembered_path(&r.id).exists()
@@ -712,7 +743,7 @@ fn adopt(json: bool, dirs: &AppDirs, name: &str) -> CmdResult {
             ));
             continue;
         }
-        repo_paths.push(std::path::absolute(&p).unwrap_or(p));
+        repo_paths.push(abs);
     }
     if !problems.is_empty() {
         return Err((
@@ -1135,4 +1166,76 @@ fn service_repo_sddl(service: &str) -> Result<String, Err> {
         panda_fs_windows::svc::lookup_account(&panda_fs_windows::svc::virtual_account(service))
             .map_err(|e| ("agent.identity", e.to_string()))?;
     Ok(panda_fs_windows::svc::service_data_sddl(&sid))
+}
+
+/// Pasta do sistema (ou dentro dela), raiz de disco, a pasta dos perfis ou
+/// a raiz de um perfil: a adoção nunca troca as permissões delas.
+fn is_system_folder(
+    p: &std::path::Path,
+    system: &[PathBuf],
+    profiles: Option<&std::path::Path>,
+) -> bool {
+    let norm = |x: &std::path::Path| {
+        let s = x.to_string_lossy().replace('/', "\\").to_lowercase();
+        format!("{}\\", s.trim_end_matches('\\'))
+    };
+    let path = norm(p);
+    if p.parent().is_none_or(|q| q.as_os_str().is_empty()) {
+        return true;
+    }
+    if system.iter().any(|s| path.starts_with(&norm(s))) {
+        return true;
+    }
+    // `C:\Users`: só ela e a raiz de cada perfil; pastas dentro de um
+    // perfil (Documentos, etc.) são do usuário.
+    profiles.is_some_and(|u| {
+        let u = norm(u);
+        path.starts_with(&u) && !path[u.len()..].trim_end_matches('\\').contains('\\')
+    })
+}
+
+#[cfg(test)]
+mod system_folder_tests {
+    use super::is_system_folder;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn system_folders_and_roots_are_refused_but_user_folders_are_not() {
+        let sys: Vec<PathBuf> = [
+            r"C:\Windows",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\ProgramData",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        for refused in [
+            r"C:\",
+            r"D:\",
+            r"C:\Windows",
+            r"c:\windows\System32",
+            r"C:\Program Files\PandaBackup",
+            r"C:\PROGRAMDATA\PandaBackup\x",
+            r"C:\Users",
+            r"C:\Users\Outra",
+            r"C:\Users\Outra\",
+        ] {
+            assert!(
+                is_system_folder(Path::new(refused), &sys, Some(Path::new(r"C:\Users"))),
+                "{refused}"
+            );
+        }
+        for ok in [
+            r"C:\Users\Ana\Documents\Backup",
+            r"D:\Backups\repo",
+            r"C:\WindowsBackup",
+            r"E:\PANDA",
+        ] {
+            assert!(
+                !is_system_folder(Path::new(ok), &sys, Some(Path::new(r"C:\Users"))),
+                "{ok}"
+            );
+        }
+    }
 }

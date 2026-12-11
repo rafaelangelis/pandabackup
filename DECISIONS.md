@@ -2761,3 +2761,27 @@ de falha no caminho mais usado).
 
 **Situação.** **Aceito** em 2026-12-11 (aprovado pelo usuário; CI e robustez verdes).
 
+## ADR-042 --- Correções da revisão interna da criptografia (aceito)
+
+**Contexto.** O usuário pediu, em 2026-12-11, que o R45 fosse adiantado.
+Uma revisão interna por três agentes sem o contexto do autor
+(`docs/revisao-criptografia/06-revisao-interna-2026-12-11.md`) achou 12
+pontos na 1.0.0-rc.2. **Não substitui** a revisão independente. Junção
+no `main` aprovada pelo usuário em 2026-12-11.
+
+**Decisões.**
+
+1.  Corrigir já o que é defeito de código e barato: pacote plantado que
+    derrubava o processo (A1), coleta que confiava numa cópia não
+    conferida (A2), fuzzing que não chegava à estrutura do pacote (A3),
+    auditoria de nonces (A4), adoção sem conferir a pasta (A5), recusa de
+    rebaixamento sem olhar objetos e pacotes (A6). Cada um com teste que
+    falha sem a correção.
+2.  Documentar como risco o que exige formato novo ou decisão do usuário:
+    DPAPI do serviço sem BitLocker (R139), semente de 64 bits da divisão
+    (R140), leitura sem plano B (R141), prova do Object Lock (R89), volta
+    de versão do keyset (pré-requisito da rotação, R46).
+3.  Kit de orçamento (`07-pedido-de-orcamento.md`); o envio é do usuário.
+
+**Situação.** Implementado no branch `revisao-r45-wip`; aguarda aprovação.
+

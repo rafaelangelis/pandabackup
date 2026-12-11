@@ -315,13 +315,17 @@ impl Repository {
             match crate::read_file(&self.pack_path(id), crate::pack::MAX_PACK_BYTES, "pacote")
                 .and_then(|b| self.open_pack(id, &b))
             {
+                // A outra cópia é conferida com a chave (revisão R45): um
+                // arquivo com o nome certo mas estragado ou plantado não
+                // conta como cópia.
                 Ok(entries)
                     if entries.iter().all(|e| {
                         !refs.contains(&e.id)
-                            || store
+                            || (store
                                 .index
                                 .locate(e.id)
                                 .is_some_and(|(m, _)| on_disk.contains_key(&m.id))
+                                && self.check_packed_chunk(e.id).is_ok())
                     }) =>
                 {
                     plan.drop_orphans.push((id, len));
@@ -494,9 +498,11 @@ impl Repository {
                 if !refs.contains(&e.id) || copied.contains(&e.id) {
                     continue;
                 }
+                // Coberto = a cópia que a leitura usa fica, existe e confere
+                // com a chave (revisão R45: não basta o arquivo existir).
                 let covered = store.index.locate(e.id).is_some_and(|(m, _)| {
                     m.id != pack && !candidates.contains(&m.id) && on_disk.contains_key(&m.id)
-                });
+                }) && self.check_packed_chunk(e.id).is_ok();
                 if !covered {
                     todo.push(*e);
                 }

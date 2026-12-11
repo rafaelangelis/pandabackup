@@ -105,6 +105,9 @@ pub(crate) const INDEX_POINTS: StagePoints = StagePoints {
     published: Some(FaultPoint::IndexPublished),
 };
 
+/// Identifica um envelope de pedaço na auditoria de nonces.
+pub(crate) type EnvelopeTag = (Id, [u8; envelope::HASH_LEN]);
+
 /// Um pedaço dentro de um pacote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackEntry {
@@ -117,7 +120,9 @@ pub struct PackEntry {
 
 impl PackEntry {
     pub(crate) fn end(&self) -> u64 {
-        self.offset + u64::from(self.len)
+        // Saturado: um valor absurdo falha nas conferências de limite em
+        // vez de dar a volta.
+        self.offset.saturating_add(u64::from(self.len))
     }
 }
 
@@ -528,7 +533,7 @@ fn layout(bytes: &[u8]) -> Option<(u64, u32)> {
         return None;
     }
     let ok = at >= PACK_HEADER_LEN + envelope::ENC_OVERHEAD
-        && at.checked_add(u64::from(n))? + TRAILER_LEN == len;
+        && at.checked_add(u64::from(n))?.checked_add(TRAILER_LEN)? == len;
     ok.then_some((at, n))
 }
 
@@ -544,8 +549,10 @@ pub fn check_pack_bytes(name: &str, bytes: &[u8]) -> Result<(), RepoError> {
     let (at_us, n_us) = (at as usize, n as usize);
     let mut pos = PACK_HEADER_LEN as usize;
     while pos < at_us {
+        // O tamanho vem do arquivo, sem autenticação: soma conferida (um
+        // valor perto de 2^64 dava a volta e derrubava o processo).
         let len = sealed_len_at(bytes, pos)
-            .filter(|&l| pos + l <= at_us)
+            .filter(|&l| pos.checked_add(l).is_some_and(|end| end <= at_us))
             .ok_or_else(|| corrupt(format!("{name}: pedaço na posição {pos} inválido")))?;
         envelope::parse_encrypted(Kind::Object, &bytes[pos..pos + len])
             .map_err(|e| corrupt(format!("{name}: pedaço na posição {pos}: {e}")))?;
@@ -562,8 +569,13 @@ fn sealed_len_at(bytes: &[u8], pos: usize) -> Option<usize> {
     let b = bytes.get(pos + 16..pos + 24)?;
     let mut a = [0u8; 8];
     a.copy_from_slice(b);
-    let sealed = usize::try_from(u64::from_le_bytes(a)).ok()?;
-    sealed.checked_add(envelope::ENC_PREFIX_LEN + envelope::HASH_LEN)
+    let sealed = u64::from_le_bytes(a);
+    if sealed > MAX_PACK_BYTES {
+        return None;
+    }
+    usize::try_from(sealed)
+        .ok()?
+        .checked_add(envelope::ENC_PREFIX_LEN + envelope::HASH_LEN)
 }
 
 fn is_hex(s: &str, len: usize) -> bool {
@@ -1205,9 +1217,11 @@ impl Repository {
 
     /// Nonces dos pacotes (cada pedaço e o índice de cada pacote) e dos
     /// arquivos de `index\`, para a auditoria. Lê só o necessário.
+    /// Auditoria de nonces: (pedaço, BLAKE3 final do envelope). O mesmo
+    /// par em dois pacotes é o mesmo envelope copiado byte a byte.
     pub(crate) fn pack_nonces(
         &self,
-        mut each: impl FnMut(String, Option<[u8; panda_crypto::NONCE_LEN]>, Option<Id>),
+        mut each: impl FnMut(String, Option<[u8; panda_crypto::NONCE_LEN]>, Option<EnvelopeTag>),
     ) -> Result<(), RepoError> {
         let read_at = |f: &mut std::fs::File, at: u64| {
             let mut n = [0u8; panda_crypto::NONCE_LEN];
@@ -1225,11 +1239,14 @@ impl Repository {
                     continue;
                 };
                 for e in &meta.entries {
-                    each(
-                        format!("{label}#{}", e.offset),
-                        read_at(&mut f, e.offset + nonce_at),
-                        Some(e.id),
-                    );
+                    let nonce = read_at(&mut f, e.offset + nonce_at);
+                    let mut hash = [0u8; envelope::HASH_LEN];
+                    let tag = f
+                        .seek(SeekFrom::Start(e.end() - envelope::HASH_LEN as u64))
+                        .and_then(|_| f.read_exact(&mut hash))
+                        .ok()
+                        .map(|()| (e.id, hash));
+                    each(format!("{label}#{}", e.offset), nonce, tag);
                 }
                 let index_at = meta.entries.last().map_or(0, PackEntry::end);
                 each(
@@ -1336,6 +1353,31 @@ mod tests {
         let n = bad.len();
         bad[n - 8..n - 4].copy_from_slice(&121u32.to_le_bytes());
         assert_eq!(layout(&bad), None);
+    }
+
+    /// Revisão interna do R45: tamanho do selado perto de 2^64 no primeiro
+    /// envelope fazia `pos + len` dar a volta e o processo cair (pânico com
+    /// `panic = "abort"`). Agora é pacote inválido.
+    #[test]
+    fn a_huge_sealed_size_is_rejected_without_crashing() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&PACK_MAGIC);
+        b.extend_from_slice(&PACK_VERSION.to_le_bytes());
+        b.extend_from_slice(&[0, 0]);
+        b.resize(8 + 300, 7);
+        let at = b.len() as u64;
+        b.resize(b.len() + 120, 5);
+        b.extend_from_slice(&at.to_le_bytes());
+        b.extend_from_slice(&120u32.to_le_bytes());
+        b.extend_from_slice(&TRAILER_MAGIC);
+        assert!(layout(&b).is_some());
+        for sealed in [u64::MAX - 63, u64::MAX, u64::MAX - 55, MAX_PACK_BYTES + 1] {
+            let mut bad = b.clone();
+            bad[8 + 16..8 + 24].copy_from_slice(&sealed.to_le_bytes());
+            let name = blake3::hash(&bad).to_hex().to_string();
+            let err = check_pack_bytes(&name, &bad).unwrap_err();
+            assert!(err.to_string().contains("inválido"), "{err}");
+        }
     }
 
     fn meta(p: u8, ids: &[u8]) -> PackMeta {

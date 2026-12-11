@@ -109,6 +109,29 @@ pub fn program_files() -> Result<PathBuf, FsError> {
     known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)
 }
 
+/// Pastas do sistema que nunca podem ter as permissões trocadas por uma
+/// adoção (revisão R45): Windows, Arquivos de Programas (64 e 32 bits) e
+/// ProgramData. As que não existirem nesta máquina ficam de fora.
+pub fn system_folders() -> Vec<PathBuf> {
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Windows,
+    };
+    [
+        &FOLDERID_Windows,
+        &FOLDERID_ProgramFiles,
+        &FOLDERID_ProgramFilesX86,
+        &FOLDERID_ProgramData,
+    ]
+    .into_iter()
+    .filter_map(|id| known_folder(id).ok())
+    .collect()
+}
+
+/// A pasta dos perfis (`C:\Users`), sem confiar em variável de ambiente.
+pub fn user_profiles() -> Result<PathBuf, FsError> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_UserProfiles)
+}
+
 #[allow(unsafe_code)]
 fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf, FsError> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;

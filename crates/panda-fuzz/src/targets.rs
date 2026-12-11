@@ -301,12 +301,15 @@ pub fn repo_record(data: &[u8]) {
     });
 }
 
-/// Formato 4: `[tipo][índice] bytes` como pacote (com e sem chave) ou
-/// como arquivo de `index\`.
+/// Formato 4: `[tipo][índice] bytes` como pacote (com e sem chave, com o
+/// nome do pacote original), como arquivo de `index\` ou (tipo % 3 == 2)
+/// como pacote com o nome certo para os bytes, para chegar à leitura da
+/// estrutura (revisão R45: um tamanho absurdo derrubava o processo ali).
 ///
 /// Propriedades: um pacote só é aceito (com ou sem chave) se for idêntico
-/// ao gravado (o nome é o BLAKE3 do conteúdo); um arquivo de índice
-/// alterado nunca é aceito com conteúdo diferente (AEAD).
+/// ao gravado (o nome é o BLAKE3 do conteúdo); com o nome certo, com a
+/// chave, só um pacote gravado é aceito; um arquivo de índice alterado
+/// nunca é aceito com conteúdo diferente (AEAD); nada derruba o processo.
 pub fn repo_pack(data: &[u8]) {
     let [k, i, rest @ ..] = data else {
         return;
@@ -315,7 +318,15 @@ pub fn repo_pack(data: &[u8]) {
         let Some(f) = fx.repos.iter().find(|f| !f.packs.is_empty()) else {
             return;
         };
-        if k % 2 == 0 {
+        if k % 3 == 2 {
+            let _ = repo::pack_own_name(None, rest);
+            if repo::pack_own_name(Some(&f.repo), rest).is_ok() {
+                assert!(
+                    f.packs.iter().any(|(_, p)| p.as_slice() == rest),
+                    "pacote que não foi gravado aceito com chave"
+                );
+            }
+        } else if k % 3 == 0 {
             let (id, original) = &f.packs[usize::from(*i) % f.packs.len()];
             if repo::pack_keyless(&id.to_hex(), rest).is_ok() {
                 assert!(
