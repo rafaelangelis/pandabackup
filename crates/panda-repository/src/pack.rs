@@ -116,7 +116,7 @@ pub struct PackEntry {
 }
 
 impl PackEntry {
-    fn end(&self) -> u64 {
+    pub(crate) fn end(&self) -> u64 {
         self.offset + u64::from(self.len)
     }
 }
@@ -130,12 +130,39 @@ pub struct PackMeta {
     pub entries: Vec<PackEntry>,
 }
 
+/// Onde está um pedaço: 8 primeiros bytes do id, pacote e entrada (16
+/// bytes). O id inteiro fica só na entrada do pacote (Fase 14c: o mapa
+/// com o id repetido gastava ~176 bytes por pedaço; TESTING §27).
+#[derive(Clone, Copy)]
+struct Slot {
+    prefix: u64,
+    pack: u32,
+    entry: u32,
+}
+
+fn prefix(id: &Id) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&id.0[..8]);
+    u64::from_be_bytes(b)
+}
+
+/// Pedaços acrescentados depois da última ordenação que ficam num mapa à
+/// parte; quando passam disto (ou de 1/8 da lista), entram na lista.
+const RECENT_MAX: usize = 65_536;
+
 /// Mapa pedaço → pacote (todos os arquivos de `index\` juntos).
 #[derive(Default)]
 pub(crate) struct PackIndex {
     pub(crate) packs: Vec<PackMeta>,
     by_pack: HashMap<Id, u32>,
-    chunks: HashMap<Id, (u32, u32)>,
+    /// Ordenada por (prefixo, pacote): o pacote mais novo de um mesmo id
+    /// fica por último.
+    sorted: Vec<Slot>,
+    /// Pacotes acrescentados durante o backup, ainda fora de `sorted`;
+    /// valem mais que `sorted` (são mais novos).
+    recent: HashMap<Id, (u32, u32)>,
+    /// Pedaços distintos.
+    distinct: u64,
     /// Arquivos de `index\` lidos.
     pub(crate) files: Vec<Id>,
     /// Arquivos de `index\` que não puderam ser usados (corrompidos,
@@ -146,37 +173,143 @@ pub(crate) struct PackIndex {
 
 impl PackIndex {
     /// Acrescenta um pacote. Pacote já conhecido: ignorado (o mesmo pacote
-    /// pode estar em dois arquivos de índice depois de uma queda).
+    /// pode estar em dois arquivos de índice depois de uma queda). O mais
+    /// recente vale: um pedaço regravado porque o pacote antigo sumiu passa
+    /// a apontar para o pacote novo.
     fn add(&mut self, meta: PackMeta) {
-        if self.by_pack.contains_key(&meta.id) {
+        let Some(p) = self.push_pack(meta) else {
             return;
+        };
+        let n = self.packs[p as usize].entries.len();
+        for i in 0..n {
+            let id = self.packs[p as usize].entries[i].id;
+            if self.locate(id).is_none() {
+                self.distinct += 1;
+            }
+            self.recent
+                .insert(id, (p, u32::try_from(i).unwrap_or(u32::MAX)));
+        }
+        if self.recent.len() > RECENT_MAX.max(self.sorted.len() / 8) {
+            self.merge_recent();
+        }
+    }
+
+    /// Para a abertura: acrescenta sem ordenar; [`seal`](Self::seal) no fim.
+    fn add_unsorted(&mut self, meta: PackMeta) {
+        let Some(p) = self.push_pack(meta) else {
+            return;
+        };
+        let meta = &self.packs[p as usize];
+        self.sorted
+            .extend(meta.entries.iter().enumerate().map(|(i, e)| Slot {
+                prefix: prefix(&e.id),
+                pack: p,
+                entry: u32::try_from(i).unwrap_or(u32::MAX),
+            }));
+    }
+
+    /// Ordena e conta os pedaços distintos (depois de `add_unsorted`).
+    fn seal(&mut self) {
+        self.merge_recent();
+        self.sorted
+            .sort_unstable_by_key(|s| (s.prefix, s.pack, s.entry));
+        let mut distinct = 0u64;
+        let mut i = 0;
+        while i < self.sorted.len() {
+            let mut j = i;
+            while j < self.sorted.len() && self.sorted[j].prefix == self.sorted[i].prefix {
+                j += 1;
+            }
+            // Mesmo prefixo: quase sempre um id só (ou o mesmo id em
+            // pacotes diferentes).
+            let mut seen: Vec<Id> = Vec::new();
+            for s in &self.sorted[i..j] {
+                let id = self.packs[s.pack as usize].entries[s.entry as usize].id;
+                if !seen.contains(&id) {
+                    seen.push(id);
+                }
+            }
+            distinct += seen.len() as u64;
+            i = j;
+        }
+        self.distinct = distinct;
+    }
+
+    fn push_pack(&mut self, meta: PackMeta) -> Option<u32> {
+        if self.by_pack.contains_key(&meta.id) {
+            return None;
         }
         let p = u32::try_from(self.packs.len()).unwrap_or(u32::MAX);
-        for (i, e) in meta.entries.iter().enumerate() {
-            // O mais recente vale: um pedaço regravado porque o pacote
-            // antigo sumiu passa a apontar para o pacote novo.
-            self.chunks
-                .insert(e.id, (p, u32::try_from(i).unwrap_or(u32::MAX)));
-        }
         self.by_pack.insert(meta.id, p);
         self.packs.push(meta);
+        Some(p)
+    }
+
+    fn merge_recent(&mut self) {
+        if self.recent.is_empty() {
+            return;
+        }
+        let recent = std::mem::take(&mut self.recent);
+        self.sorted
+            .extend(recent.into_iter().map(|(id, (pack, entry))| Slot {
+                prefix: prefix(&id),
+                pack,
+                entry,
+            }));
+        self.sorted
+            .sort_unstable_by_key(|s| (s.prefix, s.pack, s.entry));
     }
 
     pub(crate) fn locate(&self, id: Id) -> Option<(&PackMeta, PackEntry)> {
-        let &(p, i) = self.chunks.get(&id)?;
+        let (p, i) = match self.recent.get(&id) {
+            Some(&loc) => loc,
+            None => self.locate_sorted(id)?,
+        };
         let meta = self.packs.get(p as usize)?;
         Some((meta, *meta.entries.get(i as usize)?))
+    }
+
+    fn locate_sorted(&self, id: Id) -> Option<(u32, u32)> {
+        let key = prefix(&id);
+        let start = self.sorted.partition_point(|s| s.prefix < key);
+        let mut found = None;
+        for s in self.sorted[start..].iter().take_while(|s| s.prefix == key) {
+            let same = self
+                .packs
+                .get(s.pack as usize)
+                .and_then(|m| m.entries.get(s.entry as usize))
+                .is_some_and(|e| e.id == id);
+            if same {
+                // Ordenados por pacote: o último é o mais novo.
+                found = Some((s.pack, s.entry));
+            }
+        }
+        found
     }
 
     pub(crate) fn contains_pack(&self, id: Id) -> bool {
         self.by_pack.contains_key(&id)
     }
 
-    /// Pedaços localizados (cada id uma vez) e o tamanho do envelope.
+    pub(crate) fn pack_number(&self, id: Id) -> Option<u32> {
+        self.by_pack.get(&id).copied()
+    }
+
+    /// Pedaços distintos localizados.
+    pub(crate) fn chunk_count(&self) -> u64 {
+        self.distinct
+    }
+
+    /// Pedaços localizados (cada id uma vez: só a entrada que vale) e o
+    /// tamanho do envelope.
     pub(crate) fn chunk_sizes(&self) -> impl Iterator<Item = (Id, u64)> + '_ {
-        self.chunks
-            .keys()
-            .filter_map(|&id| self.locate(id).map(|(_, e)| (id, u64::from(e.len))))
+        self.packs.iter().enumerate().flat_map(move |(p, meta)| {
+            meta.entries.iter().filter_map(move |e| {
+                let (m, won) = self.locate(e.id)?;
+                (std::ptr::eq(m, &self.packs[p]) && won.offset == e.offset)
+                    .then_some((e.id, u64::from(e.len)))
+            })
+        })
     }
 }
 
@@ -198,7 +331,7 @@ impl std::fmt::Debug for PackStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackStore")
             .field("packs", &self.index.packs.len())
-            .field("chunks", &self.index.chunks.len())
+            .field("chunks", &self.index.chunk_count())
             .field("index_files", &self.index.files.len())
             .field("building_bytes", &self.building.len())
             .field("unindexed", &self.unindexed.len())
@@ -484,7 +617,7 @@ impl Repository {
             .ok_or(RepoError::NotPacked(self.format_version()))?;
         Ok(IndexStatus {
             packs: store.index.packs.len() as u64,
-            chunks: store.index.chunks.len() as u64,
+            chunks: store.index.chunk_count(),
             index_files: store.index.files.len() as u64,
             problems: store.index.problems.clone(),
         })
@@ -523,12 +656,13 @@ impl Repository {
                 Ok(packs) => {
                     index.files.push(id);
                     for p in packs {
-                        index.add(p);
+                        index.add_unsorted(p);
                     }
                 }
                 Err(e) => index.problems.push(format!("{INDEX_DIR}\\{name}: {e}")),
             }
         }
+        index.seal();
         Ok(index)
     }
 
@@ -599,6 +733,12 @@ impl Repository {
             let _s = perf::span(perf::Stage::ObjSeal);
             self.seal_record(Kind::Object, &id.to_hex(), payload)?.0
         };
+        self.stage_envelope(id, &bytes)?;
+        Ok(true)
+    }
+
+    /// Tamanho alvo dos pacotes (do cabeçalho; nos testes, `TEST_LIMITS`).
+    pub(crate) fn pack_target(&self) -> u64 {
         #[allow(unused_mut)]
         let mut target = u64::from(
             self.header
@@ -611,6 +751,14 @@ impl Repository {
         if let Some((t, _)) = TEST_LIMITS.with(std::cell::Cell::get) {
             target = t;
         }
+        target
+    }
+
+    /// Põe um envelope de pedaço (já cifrado) no pacote em montagem;
+    /// publica o pacote quando enche. Usado pelo backup e pelo
+    /// reempacotamento (que copia o envelope byte a byte).
+    pub(crate) fn stage_envelope(&mut self, id: Id, bytes: &[u8]) -> Result<(), RepoError> {
+        let target = self.pack_target();
         let building = self.packs.as_ref().map_or(0, |s| s.building.len()) as u64;
         if building > PACK_HEADER_LEN && building + bytes.len() as u64 > target {
             self.flush_pack()?;
@@ -629,13 +777,33 @@ impl Repository {
             len: u32::try_from(bytes.len())
                 .map_err(|_| RepoError::InvalidEntryPath("pedaço grande demais".into()))?,
         };
-        store.building.extend_from_slice(&bytes);
+        store.building.extend_from_slice(bytes);
         store.building_ids.insert(id, store.building_entries.len());
         store.building_entries.push(entry);
         if store.building.len() as u64 >= target {
             self.flush_pack()?;
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Publica o pacote em montagem (sem escrever índice).
+    pub(crate) fn flush_building(&mut self) -> Result<(), RepoError> {
+        self.flush_pack()
+    }
+
+    /// Pacotes publicados a partir da posição `from` do índice em memória.
+    pub(crate) fn packs_since(&self, from: usize) -> Vec<PackMeta> {
+        self.packs
+            .as_ref()
+            .map(|s| s.index.packs.get(from..).unwrap_or_default().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Há pedaços no pacote em montagem?
+    pub(crate) fn building_is_empty(&self) -> bool {
+        self.packs
+            .as_ref()
+            .is_none_or(|s| s.building_entries.is_empty())
     }
 
     /// Fecha o pacote em montagem e o publica (temporário → flush →
@@ -762,7 +930,7 @@ impl Repository {
         if u64::from(e.len) > self.object_file_limit(len) {
             return Err(RepoError::ObjectCorrupt(id.to_hex()));
         }
-        let p = store.index.by_pack[&meta.id];
+        let p = store.index.pack_number(meta.id).unwrap_or(u32::MAX);
         let bytes = self.read_range(store, p, meta.id, e)?;
         self.decode_object(id, len, &bytes)
             .map_err(|_| RepoError::ObjectCorrupt(id.to_hex()))
@@ -871,7 +1039,7 @@ impl Repository {
             .index
             .locate(id)
             .ok_or_else(|| RepoError::ObjectMissing(id.to_hex()))?;
-        let p = store.index.by_pack[&meta.id];
+        let p = store.index.pack_number(meta.id).unwrap_or(u32::MAX);
         self.read_range(store, p, meta.id, e)
     }
 
@@ -887,7 +1055,7 @@ impl Repository {
         if u64::from(e.len) > self.object_file_limit(max) {
             return Err(RepoError::ObjectCorrupt(id.to_hex()));
         }
-        let p = store.index.by_pack[&meta.id];
+        let p = store.index.pack_number(meta.id).unwrap_or(u32::MAX);
         let bytes = match self.read_range(store, p, meta.id, e) {
             Ok(b) => b,
             Err(RepoError::FileMissing(_)) => return Err(RepoError::ObjectMissing(id.to_hex())),
@@ -1039,7 +1207,7 @@ impl Repository {
     /// arquivos de `index\`, para a auditoria. Lê só o necessário.
     pub(crate) fn pack_nonces(
         &self,
-        mut each: impl FnMut(String, Option<[u8; panda_crypto::NONCE_LEN]>),
+        mut each: impl FnMut(String, Option<[u8; panda_crypto::NONCE_LEN]>, Option<Id>),
     ) -> Result<(), RepoError> {
         let read_at = |f: &mut std::fs::File, at: u64| {
             let mut n = [0u8; panda_crypto::NONCE_LEN];
@@ -1053,19 +1221,21 @@ impl Repository {
             for meta in &store.index.packs {
                 let label = format!("{PACKS_DIR}\\{}", meta.id);
                 let Ok(mut f) = std::fs::File::open(self.pack_path(meta.id)) else {
-                    each(label, None);
+                    each(label, None, None);
                     continue;
                 };
                 for e in &meta.entries {
                     each(
                         format!("{label}#{}", e.offset),
                         read_at(&mut f, e.offset + nonce_at),
+                        Some(e.id),
                     );
                 }
                 let index_at = meta.entries.last().map_or(0, PackEntry::end);
                 each(
                     format!("{label}#índice"),
                     read_at(&mut f, index_at + nonce_at),
+                    None,
                 );
             }
         }
@@ -1074,7 +1244,7 @@ impl Repository {
             let n = std::fs::File::open(self.index_path(id))
                 .ok()
                 .and_then(|mut f| read_at(&mut f, nonce_at));
-            each(label, n);
+            each(label, n, None);
         }
         Ok(())
     }
@@ -1166,5 +1336,121 @@ mod tests {
         let n = bad.len();
         bad[n - 8..n - 4].copy_from_slice(&121u32.to_le_bytes());
         assert_eq!(layout(&bad), None);
+    }
+
+    fn meta(p: u8, ids: &[u8]) -> PackMeta {
+        let mut off = PACK_HEADER_LEN;
+        let entries = ids
+            .iter()
+            .map(|&b| {
+                let e = entry(b, off, 100);
+                off += 100;
+                e
+            })
+            .collect();
+        PackMeta {
+            id: Id([0xF0 | p; 32]),
+            size: off + 50,
+            entries,
+        }
+    }
+
+    #[test]
+    fn the_compact_index_finds_the_newest_copy_of_each_chunk() {
+        let mut idx = PackIndex::default();
+        // Abertura: dois pacotes com o pedaço 2 repetido.
+        idx.add_unsorted(meta(1, &[1, 2, 3]));
+        idx.add_unsorted(meta(2, &[2, 4]));
+        idx.add_unsorted(meta(2, &[9])); // mesmo pacote: ignorado
+        idx.seal();
+        assert_eq!(idx.chunk_count(), 4);
+        assert_eq!(idx.locate(Id([2; 32])).unwrap().0.id, Id([0xF2; 32]));
+        assert!(idx.locate(Id([9; 32])).is_none());
+        // Durante o backup: pacote novo com 3 e 5.
+        idx.add(meta(3, &[3, 5]));
+        assert_eq!(idx.chunk_count(), 5);
+        assert_eq!(idx.locate(Id([3; 32])).unwrap().0.id, Id([0xF3; 32]));
+        assert_eq!(idx.locate(Id([1; 32])).unwrap().0.id, Id([0xF1; 32]));
+        // Mesmo prefixo de 8 bytes, ids diferentes.
+        let mut a = [7u8; 32];
+        a[31] = 1;
+        let mut m = meta(4, &[]);
+        m.entries.push(PackEntry {
+            id: Id(a),
+            offset: 8,
+            len: 100,
+        });
+        m.entries.push(PackEntry {
+            id: Id([7; 32]),
+            offset: 108,
+            len: 100,
+        });
+        idx.add(m);
+        idx.merge_recent();
+        assert_eq!(idx.locate(Id(a)).unwrap().1.offset, 8);
+        assert_eq!(idx.locate(Id([7; 32])).unwrap().1.offset, 108);
+        let mut sizes: Vec<_> = idx.chunk_sizes().map(|(id, _)| id.0[0]).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, vec![1, 2, 3, 4, 5, 7, 7]);
+        assert_eq!(idx.chunk_count(), 7);
+    }
+
+    /// Memória do índice com muitos pedaços (Fase 14c, medição; roda à
+    /// parte: `cargo test --release -p panda-repository memoria_do_indice
+    /// -- --ignored --nocapture`). `PANDA_INDICE_PEDACOS` = quantos.
+    #[test]
+    #[ignore = "medição"]
+    fn memoria_do_indice() {
+        let n: usize = std::env::var("PANDA_INDICE_PEDACOS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_000_000);
+        let per_pack = 1000usize;
+        let before = panda_fs_windows::process::own_peak_working_set().unwrap();
+        let t = std::time::Instant::now();
+        let mut idx = PackIndex::default();
+        let mut k = 0u64;
+        for p in 0..n.div_ceil(per_pack) {
+            let mut entries = Vec::with_capacity(per_pack);
+            let mut off = PACK_HEADER_LEN;
+            for _ in 0..per_pack.min(n - p * per_pack) {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&k.to_le_bytes());
+                id[8..16].copy_from_slice(&k.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+                k += 1;
+                entries.push(PackEntry {
+                    id: Id(id),
+                    offset: off,
+                    len: 1000,
+                });
+                off += 1000;
+            }
+            let mut pid = [0xAAu8; 32];
+            pid[..8].copy_from_slice(&(p as u64).to_le_bytes());
+            idx.add_unsorted(PackMeta {
+                id: Id(pid),
+                size: off + 100,
+                entries,
+            });
+        }
+        idx.seal();
+        let built = t.elapsed();
+        let after = panda_fs_windows::process::own_peak_working_set().unwrap();
+        let t = std::time::Instant::now();
+        let mut found = 0;
+        for i in (0..k).step_by(7) {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&i.to_le_bytes());
+            id[8..16].copy_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+            found += usize::from(idx.locate(Id(id)).is_some());
+        }
+        eprintln!(
+            "MEDIDA índice: {n} pedaços, {:.0} MiB a mais no pico ({:.0} bytes por pedaço), montado em {:.2} s, {found} buscas em {:.2} s",
+            (after - before) as f64 / 1048576.0,
+            (after - before) as f64 / n as f64,
+            built.as_secs_f64(),
+            t.elapsed().as_secs_f64()
+        );
+        assert_eq!(found, (k as usize).div_ceil(7));
     }
 }

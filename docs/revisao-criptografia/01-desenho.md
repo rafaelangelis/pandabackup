@@ -471,3 +471,55 @@ divergência D5 no `README.md`.
   (`s3/mod.rs:1327-1392`).
 - Fatias de chave antigas ficam travadas e continuam decifráveis com a
   senha antiga por quem lê o bucket (R87).
+
+## 15. Formato 4: pedaços em pacotes (Fases 14b e 14c)
+
+Padrão dos repositórios novos desde a 14c (`REPOSITORY_FORMAT.md` §15,
+`DECISIONS.md` ADR-040 e ADR-041; código em
+`crates/panda-repository/src/pack.rs` e `gc.rs`). **A cifra de cada pedaço
+não muda**: o envelope de um pedaço dentro do pacote é byte a byte o objeto
+do formato 3 (§3: chave de dados, contexto com o id do pedaço). O que muda
+é onde ele fica.
+
+- **Pacote** (`packs\xx\<64 hex>`): `"PBPK" ‖ versão u16 ‖ 0 u16 ‖
+  envelopes dos pedaços ‖ índice do pacote ‖ I u64 ‖ n u32 ‖ "PBPT"`.
+  **Nome = BLAKE3 do arquivo inteiro** (conferível sem chave, como os
+  manifests). Leitura limitada a 64 MiB.
+- **Índice do pacote**: envelope cifrado `PBPX` (chave de **metadados**,
+  id 0; rótulo de contexto `pack-index`; nome lógico = BLAKE3 hex dos bytes
+  `[0, I)` do pacote, isto é, de tudo o que vem antes dele). Conteúdo:
+  `(id do pedaço, posição, tamanho)` de cada envelope; as entradas têm de
+  cobrir `[8, I)` em ordem, sem buraco, sobreposição nem id repetido
+  (`decode_pack_index`, `entries_ok`).
+- **Índice do repositório** (`index\<64 hex>`): envelope `PBIX` (chave de
+  metadados, rótulo `repo-index`, nome lógico `index`; nome do arquivo =
+  BLAKE3 do envelope) com as entradas de muitos pacotes. É só um mapa: pode
+  ser refeito a partir dos índices dos pacotes (`repo indice --refazer`).
+  Arquivo que não autentica não impede a abertura; os pedaços dele ficam
+  ausentes e a coleta é bloqueada até refazer.
+- **Leitura de um pedaço** (`read_packed`): localiza no índice → lê só o
+  intervalo do envelope → mesmo caminho do formato 3 (estrutura e BLAKE3
+  sem chave → regra da chave → AEAD com o contexto do id → descompressão
+  limitada → HMAC recalculado = id). O pacote não precisa ser lido inteiro.
+- **Conferência com a chave** de um pacote inteiro (`open_pack`, usada na
+  verificação completa, no monitor, no reempacotamento e para refazer o
+  índice): rodapé → índice do pacote autenticado (o contexto amarra o
+  índice aos bytes anteriores) → cada envelope autenticado e com HMAC =
+  id. **Sem chave** (`check_pack_bytes`, usado pelas cópias e pelo
+  inventário): nome = BLAKE3, rodapé, estrutura de cada envelope
+  (`parse_encrypted`) e do envelope do índice.
+- **Gravação**: igual aos objetos (temporário → flush → releitura pelo
+  mesmo handle e comparação byte a byte → rename sem substituir).
+- **Reempacotamento** (14c, coleta de lixo): copia **byte a byte** o
+  envelope de cada pedaço em uso, depois de autenticá-lo, para um pacote
+  novo. O mesmo envelope (mesmo nonce, mesmo texto cifrado) passa a
+  existir em dois pacotes até o antigo ser apagado — e, nas cópias em
+  destinos, que só acrescentam, para sempre. Como o id do pedaço é o HMAC
+  do conteúdo, mesmo id + mesma chave + mesmo nonce = mesmo texto: é uma
+  cópia do mesmo texto cifrado, não reuso de nonce. A auditoria de nonces
+  (`nonce_audit`) conta esses casos à parte (`same_envelope`) e acusa como
+  reuso qualquer nonce repetido com id diferente ou fora de pacote.
+- **Visível sem a senha** (§3.1, R43): a listagem de arquivos mostra só
+  pacotes de ~16 MiB, mas o prefixo em claro de cada envelope (bytes
+  16..24, tamanho do selado) continua legível por quem tem o conteúdo do
+  pacote: o ganho no R43 é **parcial**.

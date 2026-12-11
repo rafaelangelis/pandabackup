@@ -29,8 +29,8 @@ e constantes citados continuam servindo de âncora.
 
 Obter uma opinião independente sobre:
 
-1. **Correção do desenho**: o formato 3 do repositório (repositório cifrado)
-   cumpre os objetivos declarados em `02-modelo-de-ameacas.md`?
+1. **Correção do desenho**: os formatos 3 e 4 do repositório (cifrados; o 4, padrão desde a 1.0.0-rc.2, guarda os
+   pedaços em pacotes, `01-desenho.md` §15) cumprem os objetivos declarados em `02-modelo-de-ameacas.md`?
 2. **Uso correto das bibliotecas**: as primitivas são todas de bibliotecas
    reconhecidas (RustCrypto, BLAKE3, SQLCipher, DPAPI do Windows); o projeto
    afirma não implementar nenhuma primitiva (`crates/panda-crypto/src/lib.rs:3-5`).
@@ -86,12 +86,10 @@ recomendações e, se possível, uma nova rodada de reteste das correções.
 
 ## 3. Versão a revisar
 
-O commit a revisar é **o commit indicado no pedido de orçamento**. A versão
-do workspace no momento da escrita deste pacote é `0.13.0`
-(`Cargo.toml:27`). O pacote foi escrito sobre uma árvore de trabalho com
-alterações ainda não registradas em commit fora da área de criptografia
-(documentação e interface); os arquivos de código citados aqui não estavam
-entre os alterados.
+O commit a revisar é **o commit indicado no pedido de orçamento**. O pacote
+foi escrito para a versão `0.13.0` e atualizado na `1.0.0-rc.2` (Fase 14c:
+formato 4 com pacotes, `01-desenho.md` §15 e perguntas P26–P29); a versão
+do workspace fica em `Cargo.toml` (`[workspace.package]`).
 
 ## 4. Ambiente, compilação e testes
 

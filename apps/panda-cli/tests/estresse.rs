@@ -59,7 +59,10 @@ impl Lab {
         let repo = lab.repo_s().to_owned();
         match format {
             2 => lab.ok("init", &["repo", "init", "--formato", "2", &repo]),
-            3 => lab.ok("init", &["repo", "init", "--kdf-minimo", &repo]),
+            3 => lab.ok(
+                "init",
+                &["repo", "init", "--kdf-minimo", "--formato", "3", &repo],
+            ),
             _ => lab.ok(
                 "init",
                 &["repo", "init", "--kdf-minimo", "--formato", "4", &repo],

@@ -153,13 +153,39 @@ export function RetentionTab({ repo }: { repo: Repository }) {
     );
     if (r) {
       const g = r.data as GcReport;
-      const freed = g.run.deletedObjectBytes + g.run.deletedManifestBytes;
+      const freed = Math.max(
+        0,
+        g.run.deletedObjectBytes +
+          g.run.deletedManifestBytes -
+          (g.run.repackedBytes ?? 0),
+      );
       setDone(
         `Limpeza feita: ${String(g.run.removedSnapshots.length)} backup(s) apagado(s), ${formatBytes(freed)} liberados.${g.reindexError ? " O índice será refeito na próxima abertura." : ""}`,
       );
       await reload();
     }
   };
+
+  // Formato 4: a limpeza fica bloqueada enquanto um arquivo do índice do
+  // repositório não confere; refazer lê cada pacote e regrava o índice.
+  const rebuildIndex = async () => {
+    setDone(null);
+    const r = await op.run(
+      (password) => ({
+        op: "repoIndexRebuild",
+        repo: repo.location,
+        password: password ?? pw.get(),
+      }),
+      remember,
+    );
+    if (r) {
+      setDone(
+        "Índice do repositório refeito a partir dos pacotes. Pode fazer a limpeza de novo.",
+      );
+      await reload();
+    }
+  };
+  const indexBlocked = op.error?.includes("refaça o índice") ?? false;
 
   return (
     <div className="stack">
@@ -173,6 +199,21 @@ export function RetentionTab({ repo }: { repo: Repository }) {
         <p className="alert alert-error" role="alert">
           {op.error}
         </p>
+      )}
+      {indexBlocked && (
+        <div className="row">
+          <button
+            type="button"
+            className="btn"
+            disabled={op.running}
+            onClick={() => void rebuildIndex()}
+          >
+            Refazer o índice
+          </button>
+          <span className="muted">
+            Lê cada pacote do repositório e regrava o índice. Nada é apagado.
+          </span>
+        </div>
       )}
 
       <div className="card">

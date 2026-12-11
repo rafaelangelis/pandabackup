@@ -33,7 +33,8 @@ pub enum RepoCmd {
         #[arg(long, hide = true)]
         kdf_minimo: bool,
         /// Compatibilidade/testes: `2` cria no formato 2, SEM criptografia;
-        /// `4` cria no formato 4 (pedaços em pacotes, em teste: Fase 14b).
+        /// `3` no formato 3 (um arquivo por pedaço). Sem a opção: formato 4
+        /// (pedaços em pacotes, padrão desde a Fase 14c).
         #[arg(long, hide = true, value_parser = parse_hidden_format)]
         formato: Option<u16>,
     },
@@ -83,7 +84,7 @@ pub enum RepoCmd {
         #[arg(long)]
         simular: bool,
     },
-    /// Formato 4 (pacotes, em teste): mostra o índice do repositório; com
+    /// Formato 4 (pacotes): mostra o índice do repositório; com
     /// `--refazer`, refaz o índice lendo e conferindo cada pacote (índice
     /// perdido ou corrompido). Pacote que não confere fica de fora e é
     /// listado; nada é apagado.
@@ -232,9 +233,7 @@ pub(crate) fn bytes_text(n: u64) -> String {
 
 fn print_format(h: &RepoHeader) {
     if h.is_packed() {
-        println!(
-            "Pedaços guardados em pacotes de ~16 MiB (formato 4, EM TESTE). Este repositório ainda não pode ser copiado para destinos."
-        );
+        println!("Pedaços guardados em pacotes de ~16 MiB (formato 4).");
     }
     if h.is_encrypted() {
         if let Some(c) = &h.algorithms.chunking {
@@ -1560,8 +1559,9 @@ fn print_restore(r: &RestoreReport) {
 fn parse_hidden_format(s: &str) -> Result<u16, String> {
     match s {
         "2" => Ok(2),
+        "3" => Ok(3),
         "4" => Ok(4),
-        _ => Err("use 2 ou 4".into()),
+        _ => Err("use 2, 3 ou 4".into()),
     }
 }
 
@@ -1595,7 +1595,7 @@ fn init_repo(
         APP_VERSION,
         password.as_bytes(),
         kdf,
-        formato == Some(4),
+        formato != Some(3),
     )
     .map_err(eng_err)?;
     let (out, rk) = (&made.outcome, &made.recovery_key);
@@ -1704,7 +1704,13 @@ impl RepoStats {
             logical_bytes: r.logical_bytes,
             unique_bytes: r.referenced_object_bytes,
             stored_bytes: r.referenced_stored_bytes,
-            disk_object_bytes: r.stored_object_bytes,
+            // Formato 4: o que ocupa o disco são os pacotes (pedaços sem
+            // uso incluídos, até a coleta reempacotar).
+            disk_object_bytes: if r.format_version >= 4 {
+                r.stored_pack_bytes + r.orphan_pack_bytes
+            } else {
+                r.stored_object_bytes
+            },
             dedup_saved_bytes: r.logical_bytes.saturating_sub(r.referenced_object_bytes),
             compression_saved_bytes: i64::try_from(diff).unwrap_or(if diff < 0 {
                 i64::MIN

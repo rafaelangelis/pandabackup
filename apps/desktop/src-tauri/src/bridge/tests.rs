@@ -441,6 +441,13 @@ fn settings_requests_become_fixed_arguments() {
     assert!(p.stdin.is_empty());
     let p = req(serde_json::json!({"op": "gcRun", "repo": "C:\\R"})).unwrap();
     assert_eq!(p.args, ["--senha-stdin", "repo", "gc", "C:\\R"]);
+    let p = req(serde_json::json!({"op": "repoIndexRebuild", "repo": "C:\\R", "password": "s"}))
+        .unwrap();
+    assert_eq!(
+        p.args,
+        ["--senha-stdin", "repo", "indice", "C:\\R", "--refazer"]
+    );
+    assert_eq!(p.stdin.as_str(), "s\n");
     // Senhas só pela entrada: atual, nova, nova de novo.
     let p = req(serde_json::json!({"op": "passwordChange", "repo": "C:\\R", "current": "velha", "new": "nova-senha"})).unwrap();
     assert_eq!(
@@ -502,6 +509,7 @@ fn only_a_closed_list_may_run_as_administrator() {
     for v in [
         serde_json::json!({"op": "retentionApply", "repo": "C:\\R"}),
         serde_json::json!({"op": "gcRun", "repo": "C:\\R"}),
+        serde_json::json!({"op": "repoIndexRebuild", "repo": "C:\\R"}),
         serde_json::json!({"op": "scheduleOff", "repo": "C:\\R", "task": "send"}),
         serde_json::json!({"op": "agentInstall"}),
         serde_json::json!({"op": "vssSet", "on": true}),

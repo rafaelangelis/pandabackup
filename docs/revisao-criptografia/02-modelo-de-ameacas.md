@@ -33,7 +33,9 @@ ou bucket S3 lidos por terceiros, backup antigo guardado.
   movido para outro nome, tipo ou repositório não abre; o cabeçalho em claro
   não pode ser alterado sem o keyset recusar; rebaixar para formato sem
   cifra é recusado (`SECURITY.md:86-95`; `REPOSITORY_FORMAT.md` §12.4,
-  §12.8).
+  §12.8). Formato 4: o mesmo vale para pacotes e índices (`01-desenho.md`
+  §15); perder ou adulterar o índice do repositório nunca pode fazer a
+  coleta apagar dados em uso (P28).
 - **Força bruta da senha**: limitada pelo Argon2id calibrado (§5.2 do
   `01-desenho.md`) e pela regra mínima de 10 caracteres. A chave de
   recuperação tem 256 bits.

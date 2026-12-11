@@ -210,7 +210,7 @@ fn setup(format: u16, rng: &mut Rng) -> Lab {
     match format {
         2 => init.extend(["--formato", "2"]),
         4 => init.extend(["--kdf-minimo", "--formato", "4"]),
-        _ => init.push("--kdf-minimo"),
+        _ => init.extend(["--kdf-minimo", "--formato", "3"]),
     }
     init.push(lab.repo_s());
     lab.ok(&init);

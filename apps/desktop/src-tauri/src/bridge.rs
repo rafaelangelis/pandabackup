@@ -224,6 +224,12 @@ pub enum CliRequest {
         repo: String,
         password: Option<String>,
     },
+    /// Formato 4: refaz o índice do repositório lendo cada pacote (a
+    /// coleta fica bloqueada enquanto um arquivo do índice não confere).
+    RepoIndexRebuild {
+        repo: String,
+        password: Option<String>,
+    },
     PasswordChange {
         repo: String,
         current: String,
@@ -435,6 +441,7 @@ impl CliRequest {
             R::SnapshotUnmark { .. } => "snapshotUnmark",
             R::GcPreview { .. } => "gcPreview",
             R::GcRun { .. } => "gcRun",
+            R::RepoIndexRebuild { .. } => "repoIndexRebuild",
             R::PasswordChange { .. } => "passwordChange",
             R::PasswordReset { .. } => "passwordReset",
             R::PasswordRemember { .. } => "passwordRemember",
@@ -469,6 +476,7 @@ impl CliRequest {
                 | R::RetentionSet { .. }
                 | R::RetentionApply { .. }
                 | R::GcRun { .. }
+                | R::RepoIndexRebuild { .. }
                 | R::PasswordChange { .. }
                 | R::PasswordReset { .. }
                 | R::PasswordForget { .. }
@@ -1142,6 +1150,15 @@ impl CliRequest {
                 let password = password.map(Zeroizing::new);
                 let repo = abs_path(&repo, "repositório")?;
                 let p = plan(&["--senha-stdin", "repo", "gc", &repo], true);
+                with_secrets(p, &opt(password.as_ref()))?
+            }
+            R::RepoIndexRebuild { repo, password } => {
+                let password = password.map(Zeroizing::new);
+                let repo = abs_path(&repo, "repositório")?;
+                let p = plan(
+                    &["--senha-stdin", "repo", "indice", &repo, "--refazer"],
+                    true,
+                );
                 with_secrets(p, &opt(password.as_ref()))?
             }
             R::PasswordChange { repo, current, new } => {

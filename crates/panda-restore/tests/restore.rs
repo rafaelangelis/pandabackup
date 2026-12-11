@@ -384,6 +384,80 @@ fn phase_12_repository_v3_still_verifies_and_restores_content_only() {
 }
 
 #[test]
+fn phase_14c_repository_v4_with_packs_still_verifies_and_restores() {
+    // Gravado pelo binário da Fase 14c (formato 4: pedaços em pacotes,
+    // manifest v4) com dois snapshots de uma pasta com fluxo alternativo,
+    // nome Unicode, 30 arquivos pequenos e um de 300 000 bytes. Ver
+    // tests/fixtures/README.md.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    copy_named_fixture("repo-v4-fase14c", &root);
+    let creds = panda_repository::Credentials::password("senha-fixture-fase14c");
+    let (repo, _) = Repository::open_with(&root, &creds).unwrap();
+    assert_eq!(repo.format_version(), 4);
+    let v = repo.verify(VerifyLevel::Full).unwrap();
+    assert!(v.is_ok(), "{v:?}");
+    assert_eq!(
+        (v.snapshots.len(), v.stored_packs, v.index_files),
+        (2, 2, 2)
+    );
+    assert!(v.snapshots.iter().all(|s| s.manifest_version == Some(4)));
+    let audit = repo.nonce_audit().unwrap();
+    assert!(audit.duplicates.is_empty() && audit.unreadable.is_empty());
+    let first = "aec18d94-4030-497b-9a50-0c50c07644e9";
+    let second = "e4479014-382e-4906-9297-0315abd816f4";
+    // BLAKE3 do `dados.bin` original (300 000 bytes pseudoaleatórios).
+    let big = "407d4ca3b1394a22a9c0fe5047521998fc5b2ed65c12e60166b2488d8e9911d6";
+    for (id, report) in [
+        (first, "versão 1 da Fase 14c\r\n"),
+        (second, "versão 2 da Fase 14c, maior\r\n"),
+    ] {
+        let dest = dir.path().join(id);
+        let r = restore(&repo, &req(id, &dest)).unwrap();
+        assert_eq!(r.manifest_version, 4);
+        assert_eq!(
+            std::fs::read(dest.join("relatório.txt")).unwrap(),
+            report.as_bytes()
+        );
+        // O fluxo só existia no 1º: o arquivo foi regravado (substituído)
+        // antes do 2º.
+        let stream = std::fs::read(dest.join("relatório.txt:Zone.Identifier"));
+        if id == first {
+            assert_eq!(stream.unwrap(), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        } else {
+            assert!(stream.is_err());
+        }
+        let data = std::fs::read(dest.join("dados.bin")).unwrap();
+        assert_eq!(
+            (
+                data.len(),
+                blake3::hash(&data).to_hex().to_string().as_str()
+            ),
+            (300_000, big)
+        );
+        assert_eq!(
+            std::fs::read(dest.join("Sub").join("nota.txt")).unwrap(),
+            b"nota"
+        );
+        for i in 0..30 {
+            assert_eq!(
+                std::fs::read(dest.join("Sub").join(format!("p{i:02}.txt"))).unwrap(),
+                format!("pequeno {i} ").repeat(i + 1).as_bytes()
+            );
+        }
+        let japanese = dest.join("日本語 ✓.txt");
+        let new = dest.join("novo.txt");
+        if id == first {
+            assert_eq!(std::fs::read(&japanese).unwrap(), "japonês".as_bytes());
+            assert!(!new.exists());
+        } else {
+            assert!(!japanese.exists());
+            assert_eq!(std::fs::read(&new).unwrap(), b"novo");
+        }
+    }
+}
+
+#[test]
 fn phase_3_repository_v2_still_lists_verifies_and_restores() {
     // Gravado pelo binário da Fase 3 (commit 694e664): dois snapshots da
     // mesma pasta, com subpasta, pasta vazia, nomes Unicode e uma junction

@@ -243,7 +243,7 @@ fn running_now_sends_checks_and_reports_a_corrupt_copy() {
 
     // Um byte trocado num pedaço de conteúdo da cópia (mesmo tamanho): a
     // conferência acha.
-    let f = largest_file(&s.copy.join("objects"));
+    let f = largest_file(&s.copy.join("packs"));
     let mut bytes = std::fs::read(&f).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0xff;

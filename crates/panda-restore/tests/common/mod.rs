@@ -140,6 +140,8 @@ pub fn copy_named_fixture(name: &str, dest: &Path) {
     copy_dir(&src, dest);
     std::fs::create_dir_all(dest.join("journal")).unwrap();
     std::fs::create_dir_all(dest.join("tmp")).unwrap();
+    // Formato 4: `objects\` existe e fica vazia (o Git não guarda pasta vazia).
+    std::fs::create_dir_all(dest.join("objects")).unwrap();
 }
 
 fn copy_dir(src: &Path, dest: &Path) {

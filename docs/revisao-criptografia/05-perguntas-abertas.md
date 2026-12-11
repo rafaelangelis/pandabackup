@@ -234,13 +234,41 @@ relido. Um servidor que minta de forma consistente passa (R89). Há algo
 mais que o cliente possa conferir sem permissão de ler a configuração do
 bucket?
 
+## J. Formato 4: pacotes (Fases 14b e 14c)
+
+**P26 — Mesmo envelope em dois pacotes.** O reempacotamento copia o
+envelope de cada pedaço byte a byte (sem decifrar e recifrar) e as cópias
+em destinos guardam o pacote antigo e o novo (`01-desenho.md` §15). Isso
+expõe o mesmo (nonce, texto cifrado) duas vezes, nunca um nonce com textos
+diferentes. Concordam que não há problema, ou recomendam recifrar (nonce
+novo) ao reempacotar?
+
+**P27 — Índice do pacote amarrado aos bytes.** O índice de cada pacote é
+um envelope de metadados cujo nome lógico autenticado é o BLAKE3 dos bytes
+anteriores a ele (`pack.rs`, `flush_pack`, `open_pack`). Isso basta para
+impedir trocar o índice de um pacote pelo de outro do mesmo repositório,
+ou reaproveitar pedaços de um pacote noutro?
+
+**P28 — Índice do repositório adulterado ou antigo.** Um atacante A1/A3
+pode apagar arquivos de `index\`, devolver arquivos antigos (autênticos)
+ou plantar pacotes antigos. A coleta só apaga um pacote fora do índice
+depois de ler o índice **dele** e confirmar que cada pedaço em uso dele
+está num pacote do índice que existe no disco; um pacote do índice só sai
+se nenhum pedaço dele é usado (`gc.rs`, `pack_plan`, `repack`). Veem algum
+caminho para a coleta apagar o único lugar de um pedaço em uso?
+
+**P29 — Tamanhos dentro do pacote.** Ver P1/P2: o prefixo de cada
+envelope traz o tamanho do selado em claro. Vale cifrar o prefixo ou
+preencher os pedaços dentro dos pacotes, dado o custo de mudar o envelope?
+
 ## I. Riscos que pedimos para os revisores reavaliarem
 
 | Risco | Pergunta |
 |---|---|
 | R38 (`docs/RISKS.md:44`) | O formato 2 (chave de índice em claro na pasta) deve continuar podendo ser criado (opção oculta)? |
 | R42 (`docs/RISKS.md:48`) | Ver P18. |
-| R43 (`docs/RISKS.md:49`) | Ver P1–P3. A gravidade "Baixa" está certa? |
+| R43 (`docs/RISKS.md:49`) | Ver P1–P3 e P29. A gravidade "Baixa" está certa? |
+| R136, R137 (`docs/RISKS.md`) | Ver P26–P28. |
 | R44 (`docs/RISKS.md:50`) | Ver P10. |
 | R45 (`docs/RISKS.md:51`) | Esta revisão. Depois dela, o que falta para tirar o aviso "experimental"? |
 | R46 (`docs/RISKS.md:52`) | Ver P15. |

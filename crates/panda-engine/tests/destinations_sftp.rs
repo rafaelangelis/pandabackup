@@ -758,3 +758,39 @@ fn a_process_killed_mid_send_leaves_no_false_snapshot_nor_a_stuck_reservation() 
         }
     }
 }
+
+/// Formato 4 (Fase 14c) no servidor SFTP: pacotes e índice vão; depois de um
+/// reempacotamento no repositório, o envio leva os pacotes novos (a cópia
+/// guarda os antigos), a cópia baixada passa na conferência completa e a
+/// restauração dela é igual à do original.
+#[test]
+fn a_format_4_copy_follows_repacking_and_restores_identically() {
+    let Some(srv) = server() else { return };
+    let (env, snaps) = common::packed::env_with_snapshots(PW);
+    let cat = env.catalog();
+    let t = srv.fresh();
+    let d = add(&env, &srv, &t);
+    let r = send_with(&cat, &d.id, &SendOptions::default()).unwrap();
+    assert_eq!(r.result, SendResult::Ok, "{:?}", r.problems);
+    assert_eq!(r.commits_sent, 2);
+    assert!(common::packed::forget_and_repack(&env, PW, &snaps[0]) > 0);
+    let r = send_with(&cat, &d.id, &SendOptions::default()).unwrap();
+    assert_eq!(r.result, SendResult::Ok, "{:?}", r.problems);
+    assert!(r.files_sent >= 2, "pacote novo e índice novo: {r:?}");
+    let access = DestAccess::default();
+    let quick = verify_copy_with(&cat, &d.id, &access, None, None).unwrap();
+    assert!(quick.is_ok() && quick.not_yet_sent.is_empty(), "{quick:?}");
+    let dl = env.base().join("baixada");
+    let full = verify_copy_with(&cat, &d.id, &access, Some(&creds()), Some(&dl)).unwrap();
+    assert!(full.is_ok(), "{:?} {:?}", full.full, full.downloaded);
+    assert!(dl.join("packs").is_dir() && dl.join("index").is_dir());
+    let (copy, _) = open_copy_with(&cat, &d.id, &access, &creds(), Some(&dl)).unwrap();
+    let original = open_repository_with(&cat, &env.repo_path(), &creds()).unwrap();
+    let a = env.base().join("da-copia");
+    let b = env.base().join("do-original");
+    restore_from(&copy, &cat, &snaps[1], &a);
+    restore_from(&original.repo, &cat, &snaps[1], &b);
+    assert_eq!(files_under(&a), files_under(&b));
+    // O snapshot esquecido aqui continua na cópia e restaura.
+    restore_from(&copy, &cat, &snaps[0], &env.base().join("antigo"));
+}

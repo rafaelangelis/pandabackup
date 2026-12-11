@@ -104,7 +104,7 @@ fn encrypted_repository_end_to_end() {
     );
     assert!(o.status.success(), "{}", out(&o));
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
-    assert!(text.contains("Formato 3"), "{text}");
+    assert!(text.contains("Formato 4"), "{text}");
     assert!(text.contains("EXPERIMENTAL"), "{text}");
     assert!(text.contains("IRRECUPERÁVEL"), "{text}");
     assert!(!text.contains(PW));
@@ -157,7 +157,7 @@ fn encrypted_repository_end_to_end() {
     );
     assert!(o.status.success(), "{}", out(&o));
     let v = json(&o);
-    assert_eq!(v["formatVersion"], 3);
+    assert_eq!(v["formatVersion"], 4);
     assert!(v["noncesChecked"].as_u64().unwrap() > 3);
     assert!(
         v["referencedStoredBytes"].as_u64().unwrap() < v["referencedObjectBytes"].as_u64().unwrap(),
@@ -312,7 +312,7 @@ fn json_init_returns_the_recovery_key_once_and_lembrar_works() {
     );
     assert!(o.status.success(), "{}", out(&o));
     let v = json(&o);
-    assert_eq!(v["header"]["formatVersion"], 3);
+    assert_eq!(v["header"]["formatVersion"], 4);
     assert_eq!(v["remembered"], true);
     assert_eq!(v["recoveryKey"].as_str().unwrap().len(), 69);
     let o = cli(b, &["repo", "verify", repo_s], "");
@@ -502,7 +502,7 @@ fn an_existing_repository_opens_on_a_new_computer() {
     let v = json(&o);
     assert_eq!(v["versions"], 1, "{v}");
     assert_eq!(v["remembered"], true, "{v}");
-    assert_eq!(v["formatVersion"], 3, "{v}");
+    assert_eq!(v["formatVersion"], 4, "{v}");
     assert!(!out(&o).contains(&rk));
     let o = cli(m, &["repo", "verify", repo_s], "");
     assert!(o.status.success(), "{}", out(&o));

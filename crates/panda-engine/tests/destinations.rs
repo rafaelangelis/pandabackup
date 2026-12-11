@@ -839,3 +839,42 @@ fn a_backup_during_the_listing_never_leaves_a_commit_without_its_data() {
     assert_eq!(v.snapshots.len(), 2);
     assert!(new_snapshot.is_some());
 }
+
+/// Formato 4 (Fase 14c): pacotes e índice vão para a cópia; depois de um
+/// reempacotamento no repositório, o envio leva os pacotes novos (a cópia
+/// guarda também os antigos: só acrescenta), a conferência completa da
+/// cópia passa (o mesmo envelope em dois pacotes não é reuso de nonce) e a
+/// restauração da cópia é igual à do original.
+#[test]
+fn a_format_4_copy_follows_repacking_and_restores_identically() {
+    let (env, snaps) = common::packed::env_with_snapshots(PW);
+    let cat = env.catalog();
+    let d = add_destination(&cat, &env.repo_path(), &copy_path(&env)).unwrap();
+    let r = send(&cat, &d.id).unwrap();
+    assert_eq!(r.result, SendResult::Ok, "{:?}", r.problems);
+    assert_eq!(r.commits_sent, 2);
+    let packs_before = count_files(&copy_path(&env).join("packs"));
+    assert!(packs_before >= 2 && count_files(&copy_path(&env).join("index")) >= 1);
+    assert_eq!(count_files(&copy_path(&env).join("objects")), 0);
+    let full = verify_copy(&cat, &d.id, Some(&creds())).unwrap();
+    assert!(full.is_ok(), "{:?}", full.full);
+
+    assert!(common::packed::forget_and_repack(&env, PW, &snaps[0]) > 0);
+    let r = send(&cat, &d.id).unwrap();
+    assert_eq!(r.result, SendResult::Ok, "{:?}", r.problems);
+    assert!(r.files_sent >= 2, "pacote novo e índice novo: {r:?}");
+    assert!(count_files(&copy_path(&env).join("packs")) > packs_before);
+    let quick = verify_copy(&cat, &d.id, None).unwrap();
+    assert!(quick.is_ok() && quick.not_yet_sent.is_empty(), "{quick:?}");
+    let full = verify_copy(&cat, &d.id, Some(&creds())).unwrap();
+    assert!(full.is_ok(), "{:?}", full.full);
+
+    let copy = open_copy(&cat, &d.id, &creds()).unwrap();
+    for (i, s) in snaps.iter().enumerate() {
+        let from_copy = env.base().join(format!("da-copia-{i}"));
+        restore_from(&copy, &cat, s, &from_copy);
+        if i == 1 {
+            drop_original_and_compare(&env, &cat, s, &from_copy, i);
+        }
+    }
+}

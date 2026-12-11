@@ -2712,3 +2712,52 @@ backup (rejeitada: regravar tudo a cada backup e mais estrago numa queda).
 da CI mede); a rc.1 recusa com mensagem genérica (NOTAS).
 
 **Situação.** Implementado na 14b e aprovado pelo usuário em 2026-12-11 (CI 48805380828 e Robustez 48789916242 verdes; medição em TESTING §26). Reempacotamento, cópias com pacotes e formato 4 como padrão ficam para a 14c, com aprovação própria.
+
+## ADR-041 --- Formato 4 completo e padrão (Fase 14c, aceito)
+
+**Contexto.** ADR-040 (núcleo do formato 4, aceito em 2026-12-11). Plano da
+14c aprovado pelo usuário em 2026-12-11. Formato em REPOSITORY_FORMAT.md
+§15.5 e §15.8.
+
+**Decisões.**
+
+1.  **Reempacotamento na coleta**, nunca durante o backup: pacote com
+    pelo menos 1/4 sem uso, ou pacotes pequenos (menos de 4 MiB) que
+    juntos passam de 4 MiB. Pedaços em uso conferidos com a chave e
+    copiados **byte a byte** (o mesmo envelope; sem decifrar e recifrar).
+    Pacote que não confere fica intocado e listado.
+2.  **Auditoria de nonces**: o mesmo envelope em dois pacotes (mesmo id
+    de pedaço, mesmo nonce) é contado à parte (`sameEnvelope`), não como
+    reuso; nonce repetido com id diferente continua sendo problema.
+3.  **Cópias com pacotes** em pasta, SFTP e S3, com a regra de sempre: o
+    envio só acrescenta. Ordem: pacotes → índices → manifests → commits.
+    Os pacotes substituídos por um reempacotamento ficam na cópia (R137).
+4.  **Índice compacto**: lista ordenada de (8 bytes do id, pacote,
+    entrada) e um mapa só para os pacotes do backup em andamento; o id
+    inteiro fica só na entrada do pacote. Medido: 176 → 65 bytes por
+    pedaço (TESTING §27).
+5.  **Formato 4 padrão** para repositórios novos (`repo init` sem opção,
+    e portanto o aplicativo e o serviço). `--formato 3` (escondido) ainda
+    cria o formato 3. **Sem conversão** dos repositórios existentes.
+6.  **Aplicativo**: quando a limpeza é bloqueada por índice danificado,
+    oferece "Refazer o índice" (pede administrador quando o serviço
+    cuida do repositório, como a coleta). O espaço liberado mostrado
+    desconta os pacotes novos.
+7.  **Compatibilidade**: repositório de exemplo do formato 4
+    (`repo-v4-fase14c`) nos testes, para versões futuras terem de abri-lo.
+8.  **Versão 1.0.0-rc.2**, instalador gerado só localmente e release em
+    rascunho; publicar é decisão do usuário.
+
+**Alternativas.** Recifrar ao reempacotar (rejeitada por ora: mais CPU e
+mais código no caminho auditado; pergunta P26 aos revisores); apagar
+pacotes antigos nas cópias (rejeitada: quebraria a regra "a cópia só
+acrescenta", que protege contra quem controla o computador); converter
+repositórios do formato 3 (adiada: pedido do usuário, se quiser);
+reempacotar durante o backup (rejeitada: backup mais lento e mais pontos
+de falha no caminho mais usado).
+
+**Riscos.** R136 (estrago maior por pacote), R137 (cópia cresce), R138
+(índice na memória). R39 resolvido para repositórios novos.
+
+**Situação.** **Aceito** em 2026-12-11 (aprovado pelo usuário; CI e robustez verdes).
+

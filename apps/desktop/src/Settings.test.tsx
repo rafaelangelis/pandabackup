@@ -424,6 +424,68 @@ describe("Configurações: retenção e limpeza", () => {
       await screen.findByText(/Limpeza feita: 1 backup\(s\) apagado\(s\)/),
     ).toBeTruthy();
   });
+
+  it("oferece refazer o índice quando a limpeza é bloqueada por ele", async () => {
+    let blocked = true;
+    state.handler = defaultHandler({
+      retentionShow: () => ({
+        policy: {
+          keepLast: 3,
+          keepDaily: null,
+          keepWeekly: null,
+          keepMonthly: null,
+          keepYearly: null,
+          keepWithinDays: null,
+          safetyDays: 7,
+        },
+        removals: [
+          {
+            snapshotId: SNAP_OLD,
+            committedAt: "2026-11-01T10:00:00Z",
+            sourceLabel: "Docs",
+            reason: "policy",
+            markedAt: "2026-11-02T10:00:00Z",
+            eligibleAt: "2026-11-09T10:00:00Z",
+            removedAt: null,
+          },
+        ],
+      }),
+      gcPreview: () => {
+        if (blocked) {
+          throw new CliFailure(
+            "repo.gc_blocked",
+            "coleta bloqueada; nada foi apagado: 1 arquivo(s) do índice do repositório não puderam ser usados; refaça o índice (repo indice --refazer)",
+          );
+        }
+        return {
+          due: [],
+          waiting: 0,
+          nextEligibleAt: null,
+          held: [],
+          orphanObjects: [],
+          orphanObjectBytes: 0,
+          orphanManifests: [],
+        };
+      },
+      repoIndexRebuild: () => {
+        blocked = false;
+        return { packs: 3, chunks: 10, indexFilesWritten: 1 };
+      },
+    });
+    await openSettings("Retenção e limpeza");
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Limpar agora…" }),
+    );
+    const fix = await screen.findByRole("button", { name: "Refazer o índice" });
+    await userEvent.click(fix);
+    expect(
+      await screen.findByText(/Índice do repositório refeito/),
+    ).toBeTruthy();
+    expect(last("repoIndexRebuild")?.repo).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Refazer o índice" }),
+    ).toBeNull();
+  });
 });
 
 describe("Configurações: senha", () => {

@@ -394,14 +394,23 @@ fn the_collection_removes_packs_no_snapshot_uses_and_keeps_the_rest_whole() {
         .unwrap();
     let run = repo.collect_garbage(std::slice::from_ref(&s2)).unwrap();
     assert!(run.deleted_objects > 0);
-    assert_eq!(run.deleted_objects, plan.orphan_objects.len() as u64);
+    // Pacotes reempacotados também saem, mas não estavam na prévia (o
+    // conteúdo em uso deles foi para pacotes novos).
+    assert_eq!(
+        run.deleted_objects - run.repacked_packs,
+        plan.orphan_objects.len() as u64
+    );
     assert_eq!(
         run.deleted_object_bytes,
         plan.orphan_objects.iter().map(|o| o.bytes).sum::<u64>()
     );
-    assert_eq!(
-        files_in(&repo.paths().packs).len() as u64,
-        before as u64 - run.deleted_objects
+    let new_packs = run
+        .repacked_packs
+        .min(1)
+        .max(u64::from(run.repacked_chunks > 0));
+    assert!(
+        files_in(&repo.paths().packs).len() as u64
+            <= before as u64 - run.deleted_objects + run.repacked_packs.max(new_packs)
     );
     assert_eq!(contents(&repo, &s1), expected(&sample("i1")));
     assert_eq!(contents(&repo, &s3), expected(&sample("i3")));
@@ -493,4 +502,187 @@ fn an_index_from_another_repository_is_refused() {
     let b = open(&r2);
     let st = b.index_status().unwrap();
     assert!(!st.problems.is_empty() && st.packs == 0, "{st:?}");
+}
+
+/// Metade dos arquivos de `a` e metade de `b`: os pacotes de `a` ficam com
+/// pedaços em uso e pedaços sem uso quando `a` sai.
+fn half(a: &str, b: &str) -> Vec<(String, Vec<u8>)> {
+    let (x, y) = (sample(a), sample(b));
+    x.into_iter()
+        .zip(y)
+        .enumerate()
+        .map(|(i, (x, y))| if i % 2 == 0 { x } else { y })
+        .collect()
+}
+
+fn pack_bytes(repo: &Repository) -> u64 {
+    files_in(&repo.paths().packs)
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().len())
+        .sum()
+}
+
+fn assert_whole(repo: &Repository, what: &str) {
+    // No formato 4, `orphan_objects` são pedaços sem uso dentro de pacotes
+    // que ficam (até 1/4 de cada um): esperado.
+    let v = repo.verify(VerifyLevel::Full).unwrap();
+    assert!(v.is_ok() && v.orphan_packs == 0, "{what}: {v:?}");
+    let a = repo.nonce_audit().unwrap();
+    assert!(
+        a.duplicates.is_empty() && a.unreadable.is_empty(),
+        "{what}: {a:?}"
+    );
+}
+
+#[test]
+fn repacking_keeps_the_snapshots_whole_and_frees_the_unused_part() {
+    let _s = Small::on();
+    let (_d, root) = new_repo();
+    let mut repo = open(&root);
+    let (s1, _) = backup(&mut repo, &sample("k1")).unwrap();
+    let (s2, _) = backup(&mut repo, &half("k1", "k2")).unwrap();
+    let before = pack_bytes(&repo);
+    let run = repo.collect_garbage(std::slice::from_ref(&s1)).unwrap();
+    assert!(run.repacked_packs > 0 && run.repacked_chunks > 0, "{run:?}");
+    assert!(run.repacked_bytes > 0);
+    assert!(pack_bytes(&repo) < before);
+    assert_eq!(contents(&repo, &s2), expected(&half("k1", "k2")));
+    assert_whole(&repo, "depois de reempacotar");
+    // Cada pacote que ficou tem menos de 1/4 sem uso.
+    let refs: std::collections::HashSet<Id> = repo
+        .read_snapshot(&s2)
+        .unwrap()
+        .1
+        .entries
+        .iter()
+        .flat_map(|e| e.segments.iter().map(|s| Id::parse(&s.object_id).unwrap()))
+        .collect();
+    for meta in &repo.packs().unwrap().index.packs {
+        let total: u64 = meta.entries.iter().map(|e| u64::from(e.len)).sum();
+        let live: u64 = meta
+            .entries
+            .iter()
+            .filter(|e| refs.contains(&e.id))
+            .map(|e| u64::from(e.len))
+            .sum();
+        assert!((total - live) * 4 < total, "{}: {live} de {total}", meta.id);
+    }
+    // Nada mudou: a coleta seguinte não reempacota de novo.
+    let again = repo.collect_garbage(&[]).unwrap();
+    assert_eq!(again.repacked_packs, 0, "{again:?}");
+    assert_eq!(again.deleted_objects, 0, "{again:?}");
+    drop(repo);
+    let repo = open(&root);
+    assert_eq!(contents(&repo, &s2), expected(&half("k1", "k2")));
+    assert_whole(&repo, "reaberto");
+}
+
+#[test]
+fn small_packs_are_joined_once_they_add_up() {
+    let _s = Small::on();
+    let (_d, root) = new_repo();
+    let mut repo = open(&root);
+    let mut snaps = Vec::new();
+    for i in 0..12 {
+        let files = vec![(format!("f{i}.txt"), noise(format!("m{i}").as_bytes(), 8000))];
+        snaps.push((backup(&mut repo, &files).unwrap().0, files));
+    }
+    let before = files_in(&repo.paths().packs).len();
+    assert!(before >= 12);
+    let run = repo.collect_garbage(&[]).unwrap();
+    assert_eq!(run.repacked_packs, before as u64, "{run:?}");
+    assert!(run.repacked_chunks >= 12);
+    assert!(files_in(&repo.paths().packs).len() < before);
+    for (snap, files) in &snaps {
+        assert_eq!(contents(&repo, snap), expected(files));
+    }
+    assert_whole(&repo, "pequenos juntados");
+    assert_eq!(repo.collect_garbage(&[]).unwrap().repacked_packs, 0);
+    // Poucos pequenos (somando menos que o limite) ficam como estão.
+    let files = vec![("so.txt".to_owned(), noise(b"so", 8000))];
+    backup(&mut repo, &files).unwrap();
+    assert_eq!(repo.collect_garbage(&[]).unwrap().repacked_packs, 0);
+}
+
+#[test]
+fn a_failure_at_any_repacking_step_never_loses_data_in_use() {
+    let _s = Small::on();
+    let points = [
+        FaultPoint::PackTempWritten,
+        FaultPoint::PackBeforePublish,
+        FaultPoint::PackPublished,
+        FaultPoint::IndexTempWritten,
+        FaultPoint::IndexPublished,
+        FaultPoint::GcIndexWritten,
+        FaultPoint::GcObjectRemoved,
+        FaultPoint::GcManifestRemoved,
+    ];
+    for point in points {
+        for action in [FaultAction::Error, FaultAction::CorruptReadBack] {
+            if action == FaultAction::CorruptReadBack && point != FaultPoint::PackTempWritten {
+                continue;
+            }
+            let (_d, root) = new_repo();
+            let mut repo = open(&root);
+            let (s1, _) = backup(&mut repo, &sample("q1")).unwrap();
+            let (s2, _) = backup(&mut repo, &half("q1", "q2")).unwrap();
+            repo.set_fault_plan(Some(FaultPlan {
+                point,
+                skip: 0,
+                action,
+            }));
+            let r = repo.collect_garbage(std::slice::from_ref(&s1));
+            assert!(r.is_err(), "{point:?} {action:?}: {r:?}");
+            drop(repo);
+            let mut repo = open(&root);
+            assert_eq!(
+                contents(&repo, &s2),
+                expected(&half("q1", "q2")),
+                "{point:?} {action:?}"
+            );
+            repo.collect_garbage(std::slice::from_ref(&s1)).unwrap();
+            repo.collect_garbage(&[]).unwrap();
+            assert_eq!(contents(&repo, &s2), expected(&half("q1", "q2")));
+            assert_whole(&repo, &format!("{point:?} {action:?}"));
+        }
+    }
+}
+
+#[test]
+fn a_pack_that_does_not_match_its_key_is_left_alone_by_repacking() {
+    let _s = Small::on();
+    let (_d, root) = new_repo();
+    let mut repo = open(&root);
+    let (s1, _) = backup(&mut repo, &sample("w1")).unwrap();
+    let (s2, _) = backup(&mut repo, &half("w1", "w2")).unwrap();
+    // Um byte trocado num pedaço de um pacote que seria reempacotado.
+    let refs: std::collections::HashSet<Id> = repo
+        .read_snapshot(&s2)
+        .unwrap()
+        .1
+        .entries
+        .iter()
+        .flat_map(|e| e.segments.iter().map(|s| Id::parse(&s.object_id).unwrap()))
+        .collect();
+    let plan = repo.pack_plan(&refs).unwrap();
+    let cands = repo.repack_candidates(&plan.keep, &refs, &plan.on_disk);
+    let first = plan.keep.iter().find(|m| m.id == cands[0]).unwrap().clone();
+    let path = repo
+        .paths()
+        .packs
+        .join(&first.id.to_hex()[..2])
+        .join(first.id.to_hex());
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = (first.entries[0].offset + 40) as usize;
+    bytes[at] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    let run = repo.collect_garbage(std::slice::from_ref(&s1)).unwrap();
+    assert!(
+        run.unexpected_files
+            .iter()
+            .any(|u| u.contains(&first.id.to_hex())),
+        "{run:?}"
+    );
+    // O pacote alterado continua lá, como estava (a verificação acusa).
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }

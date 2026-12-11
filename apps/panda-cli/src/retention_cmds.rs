@@ -437,8 +437,16 @@ fn print_gc_report(r: &GcReport) {
         "Apagados {} objeto(s) e {} manifest(s); espaço liberado: {}.",
         run.deleted_objects,
         run.deleted_manifests,
-        bytes_text(run.deleted_object_bytes + run.deleted_manifest_bytes)
+        bytes_text(run.freed_bytes())
     );
+    if run.repacked_packs > 0 {
+        println!(
+            "Reempacotados {} pacote(s): {} pedaço(s) em uso copiados para pacotes novos ({}).",
+            run.repacked_packs,
+            run.repacked_chunks,
+            bytes_text(run.repacked_bytes)
+        );
+    }
     if r.waiting > 0 {
         println!(
             "{} marcado(s) ainda no prazo (o mais próximo vence em {}).",

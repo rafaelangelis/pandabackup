@@ -1242,3 +1242,64 @@ Leitura:
   pequenos (R124).
 - Execuções da CI da 14b: CI 48789911751 (4 jobs verdes) e Robustez
   48789916242 (todos os jobs verdes).
+
+## 27. Fase 14c — formato 4 completo e padrão (ADR-041)
+
+Testes novos ou estendidos:
+
+- `panda-repository` `tests_pack.rs`: reempacotamento mantém os snapshots
+  inteiros, libera a parte sem uso e não se repete na coleta seguinte
+  (cada pacote que fica tem menos de 1/4 sem uso); pacotes pequenos
+  juntados só quando somam o limite; **falha em cada passo** do
+  reempacotamento (pontos do pacote, do índice e da coleta, mais releitura
+  corrompida) nunca perde dado em uso, e a coleta seguinte termina com
+  verificação completa e auditoria de nonces limpas; pacote adulterado não
+  é tocado pelo reempacotamento. `pack.rs`: índice compacto acha a cópia
+  mais nova de cada pedaço (prefixo igual, pedaços repetidos, mapa recente
+  e lista ordenada juntos).
+- `panda-engine` `destinations.rs`, `destinations_sftp.rs`,
+  `destinations_s3.rs`: cópia do formato 4 segue um reempacotamento (envio
+  leva pacote e índice novos, os antigos ficam), conferência completa da
+  cópia passa, restauração da cópia = do original, e o snapshot esquecido
+  no repositório ainda restaura da cópia; S3 imutável: pacotes e índices
+  travados e com a trava estendida.
+- `panda-restore` `restore.rs`: repositório de exemplo **`repo-v4-fase14c`**
+  (nunca alterar) verifica, passa na auditoria de nonces e restaura os dois
+  snapshots (fluxo alternativo, Unicode, 300 000 bytes por BLAKE3).
+- `panda-cli`: `repo init` sem opção cria o formato 4 (testes de
+  criptografia, agenda e destinos passam a usá-lo); `pacotes.rs` envia e
+  confere uma cópia em pasta; quedas sorteadas e estresse fixam
+  `--formato 3` quando medem o formato 3.
+- Aplicativo: ponte `repoIndexRebuild` (argumentos e lista de elevação) e
+  tela "Refazer o índice" quando a limpeza é bloqueada pelo índice.
+
+### 27.1 Memória do índice (esta máquina, release)
+
+`cargo test --release -p panda-repository memoria_do_indice -- --ignored
+--nocapture` (`PANDA_INDICE_PEDACOS` = quantos), 2026-12-11:
+
+| Pedaços | Antes (tabela hash, 14b) | Depois (lista compacta, 14c) | Montagem | Busca |
+|---|---|---|---|---|
+| 1 000 000 | 168 MiB (176 B/pedaço) | **62 MiB (65 B/pedaço)** | 0,11 s | ~0,15 µs |
+| 5 000 000 | — | 314 MiB (66 B/pedaço) | 0,59 s | ~0,6 µs |
+
+### 27.2 CI da Fase 14c (2026-12-11)
+
+- CI 48823078238 (commit `deebf6c`): **verde** nos 4 jobs (Windows Rust +
+  frontend + build, com SFTP e S3 reais; cargo-deny; agente/serviço;
+  instalador gerar/instalar/atualizar/desinstalar/ensaio).
+- Robustez 48823103420: **verde** (disco cheio, fuzzing com ASan, estresse
+  com quedas sorteadas, muitos arquivos nos formatos 3 e 4).
+
+100 000 arquivos pequenos no runner (mesma máquina virtual, discos lentos;
+variação entre rodadas de ±20%):
+
+| Medida | Formato 3 | Formato 4 (14c) |
+|---|---|---|
+| backup completo | 1221,7 s, 336 MiB | **31,6 s**, 376 MiB |
+| backup sem mudanças | 37,9 s | 34,7 s |
+| verificação completa | 32,9 s | 17,5 s |
+| restauração completa | 756,8 s | 615,1 s |
+
+O índice compacto não mudou o tempo do formato 4 em relação à 14b (26,3 s
+no backup completo, dentro da variação).

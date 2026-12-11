@@ -1275,15 +1275,16 @@ o 1º. Depois, com o binário da 9c:
 - Senha de teste procurada em todos os arquivos de dados das três pastas:
   nenhuma ocorrência.
 
-## 15. Formato 4 (Fase 14b) — pedaços em pacotes (EM TESTE)
+## 15. Formato 4 (Fases 14b e 14c) — pedaços em pacotes
 
 Formato 3 com os pedaços guardados em **pacotes** de ~16 MiB em vez de um
 arquivo por pedaço (ADR-039: a prova de conceito mediu 2,5 → 0,009 ms por
-pedaço pequeno aqui e 10,1 → 0,012 ms no disco lento da CI; ADR-040).
-Na Fase 14b ele só é criado pela opção escondida `repo init --formato 4`
-e **não pode ser copiado para destinos** (`destination.format_not_supported`);
-o aplicativo continua criando repositórios no formato 3 até a Fase 14c
-(coleta com reempacotamento e cópias).
+pedaço pequeno aqui e 10,1 → 0,012 ms no disco lento da CI; ADR-040,
+ADR-041; medição no produto em TESTING §26). Criado na 14b só pela opção
+escondida `repo init --formato 4`; **padrão dos repositórios novos desde a
+14c** (versão 1.0.0-rc.2), com coleta que reempacota (§15.5) e cópias
+para pasta, SFTP e S3 (§15.8). `repo init --formato 3` (escondido) ainda
+cria o formato 3.
 
 ### 15.1 O que muda em relação ao formato 3
 
@@ -1333,7 +1334,7 @@ autenticado `index`) com `versão u16 (= 1) ‖ reservado u16 ‖ quantidade
 de pacotes u32` e, por pacote, `id (32) ‖ tamanho do arquivo u64 ‖
 quantidade u32 ‖ entradas` (mesma forma de §15.2; o tamanho tem de caber
 os pedaços, o índice do pacote e o rodapé). É o mapa pedaço → pacote,
-lido inteiro ao abrir o repositório (estimativa: ~100 bytes de memória por pedaço; o estresse da CI mede o pico).
+lido inteiro ao abrir o repositório (medido na Fase 14c: ~65 bytes de memória por pedaço, 62 MiB com 1 milhão; TESTING §27).
 O mesmo pacote em mais de um arquivo é permitido (vale o primeiro);
 arquivo que não autentica ou não confere não impede a abertura: os
 pedaços dele ficam ausentes, a verificação acusa `index.corrupt` e a
@@ -1371,9 +1372,27 @@ A unidade apagada é o **pacote** (nos relatórios, "objetos" são pacotes):
   (lido e autenticado) mostra que cada pedaço dele em uso também está
   num pacote do índice que existe. Senão fica e é listado — um índice
   perdido nunca faz a coleta apagar dados em uso;
-- pacote com algum pedaço em uso fica inteiro (reempacotar é a Fase 14c).
+- **reempacotamento** (Fase 14c): pacote com pedaços em uso é refeito
+  quando pelo menos 1/4 dele não é usado, ou quando é pequeno (menos de
+  1/4 do tamanho alvo, 4 MiB) e os pequenos juntos passam desse limite
+  (assim o pacote novo já não é pequeno e não volta a ser copiado). Cada
+  pedaço em uso é conferido com a chave e **copiado byte a byte** (o mesmo
+  envelope) para pacotes novos, gravados como os do backup. Um pedaço em
+  uso só deixa de ser copiado se já está num pacote que fica e existe no
+  disco. Pacote que não confere com a chave ou com o índice não é tocado
+  (fica e é listado). Ordem: pacotes novos → índice novo, sem os antigos e
+  com os novos → índices antigos apagados → pacotes antigos apagados. Uma
+  queda no meio deixa pacote fora do índice (a coleta seguinte apaga pela
+  regra acima) ou o mesmo pacote em dois índices; nunca um pedaço em uso
+  sem lugar.
 
-Ponto de falha novo: `gc_index_written` (`FaultPoint::GC_PACKED`).
+O relatório traz `repackedPacks`, `repackedChunks` e `repackedBytes`
+(tamanho dos pacotes novos); o espaço liberado de fato é o apagado menos
+`repackedBytes`. A auditoria de nonces conta à parte o mesmo envelope em
+dois pacotes (`sameEnvelope`: cópia do mesmo texto cifrado, não reuso).
+
+Ponto de falha novo: `gc_index_written` (`FaultPoint::GC_PACKED`); os do
+pacote e do índice (§15.4) também valem durante o reempacotamento.
 
 ### 15.6 O que fica visível sem a senha
 
@@ -1386,10 +1405,31 @@ ampliar a auditoria (ADR-040). O ganho no R43 é parcial.
 
 ### 15.7 Compatibilidade
 
-- Formatos 1, 2 e 3: inalterados, sem conversão.
+- Formatos 1, 2 e 3: inalterados, sem conversão (um repositório no formato
+  3 continua no formato 3; os novos nascem no 4).
 - Esta versão lê e grava os formatos 3 e 4. A versão 1.0.0-rc.1 (e
   anteriores) **recusa** abrir o formato 4, mas com a mensagem genérica
   de cabeçalho inválido (campo `packing` desconhecido), não "formato não
   suportado"; não há como corrigir versões já distribuídas.
 - Catálogo: sem migração (o formato fica em `repositories.format_version`;
   a trava contra rebaixamento compara o número).
+
+### 15.8 Cópias (destinos) — Fase 14c
+
+A cópia continua sendo o mesmo repositório, arquivo por arquivo, e o envio
+continua **só acrescentando** (§13; nada é apagado na cópia):
+
+- Ordem do envio: cabeçalho → chaves → pacotes → arquivos de `index\` →
+  manifests → commits (só se nada antes deu problema). Cada arquivo é
+  conferido sem chave antes de sair (pacote: nome = BLAKE3, rodapé e
+  envelopes; índice: envelope e nome) e relido no destino.
+- As cópias do formato 4 ganham `packs\` e `index\`; o download cria as
+  mesmas pastas e baixa pacotes antes dos índices.
+- Depois de um reempacotamento, o envio leva os pacotes novos e o índice
+  novo; os pacotes e índices antigos **ficam na cópia** (ela só acrescenta).
+  A cópia baixada abre com todos os índices: um pedaço pode estar em dois
+  pacotes, ambos autênticos. Custo: a cópia cresce com cada reempacotamento
+  (R137).
+- Destino S3 imutável: pacotes e índices voltam com a trava como qualquer
+  arquivo, e a extensão da trava alcança `packs/` e `index/`.
+

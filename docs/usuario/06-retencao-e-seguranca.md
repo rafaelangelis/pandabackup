@@ -72,6 +72,15 @@ partir da qual a limpeza pode apagá-los. Para salvar um deles, clique em
 A limpeza **não mexe nas cópias** dos destinos. O que saiu do repositório
 continua na cópia e pode ser restaurado de lá.
 
+Nos repositórios criados a partir da versão 1.0.0-rc.2, os dados ficam em
+pacotes. Quando parte de um pacote deixa de ser usada, a limpeza copia o
+que ainda é usado para um pacote novo e apaga o antigo; o espaço que ela
+mostra como liberado já desconta o pacote novo.
+
+Se aparecer a mensagem de que o **índice do repositório** precisa ser
+refeito, clique em **Refazer o índice**. O aplicativo lê cada pacote e
+grava o índice de novo; nada é apagado. Depois, faça a limpeza outra vez.
+
 ### Retenção automática
 
 Em **Configurações > Tarefas automáticas**, a tarefa **Aplicar a retenção

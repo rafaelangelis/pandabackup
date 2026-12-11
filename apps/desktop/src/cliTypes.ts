@@ -466,6 +466,9 @@ export interface GcReport {
     deletedObjects: number;
     deletedObjectBytes: number;
     deletedManifestBytes: number;
+    /** Formato 4: pacotes novos gravados pelo reempacotamento. */
+    repackedPacks?: number;
+    repackedBytes?: number;
   };
   waiting: number;
   nextEligibleAt: string | null;

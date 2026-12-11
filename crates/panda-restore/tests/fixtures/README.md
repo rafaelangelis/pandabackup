@@ -42,3 +42,20 @@ guarda (R24):
 Snapshot `fbda6eb3-7cb8-46bd-a916-4fa6d7acecef`. Prova que versões novas
 (manifest v4) continuam verificando e restaurando o v3 (só conteúdo, datas e
 atributos, mesmo pedindo as permissões). **Nunca altere.**
+
+`repo-v4-fase14c/`: repositório **cifrado com pacotes** (formato 4, senha
+`senha-fixture-fase14c`, KDF mínimo de teste) criado pelo binário da Fase
+14c (branch `fase-14c-wip`, sobre `c65baf3`; manifest versão 4) com
+`snapshot create --dir` de uma pasta `Documentos` duas vezes. Dois pacotes
+(um por snapshot) e dois arquivos de índice; `objects\` vazia (criada pelo
+teste).
+
+| Snapshot | Conteúdo |
+|---|---|
+| `aec18d94-…` (1º) | `relatório.txt` = `versão 1 da Fase 14c\r\n` com fluxo `Zone.Identifier` (`[ZoneTransfer]\r\nZoneId=3\r\n`); `日本語 ✓.txt` = `japonês`; `dados.bin` = 300 000 bytes pseudoaleatórios (BLAKE3 `407d4ca3…11d6`); `Sub\nota.txt` = `nota`; `Sub\p00.txt`…`p29.txt` = `pequeno N ` repetido N+1 vezes |
+| `e4479014-…` (2º) | `relatório.txt` = `versão 2 da Fase 14c, maior\r\n` (arquivo substituído: sem o fluxo); `日本語 ✓.txt` excluído; `novo.txt` = `novo`; o resto igual |
+
+Prova que versões novas continuam lendo pacotes, índice, verificação
+completa (inclusive a auditoria de nonces) e restauração do formato 4.
+**Nunca altere.**
+

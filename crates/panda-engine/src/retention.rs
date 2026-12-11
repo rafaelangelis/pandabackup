@@ -776,12 +776,14 @@ pub fn collect_garbage(
         "repository.gc",
         true,
         Some(&format!(
-            "snapshots removidos={} objetos={} ({} bytes) manifests={} restantes={}",
+            "snapshots removidos={} objetos={} ({} bytes) manifests={} restantes={} reempacotados={} ({} bytes novos)",
             gone.len(),
             run.deleted_objects,
             run.deleted_object_bytes,
             run.deleted_manifests,
-            run.remaining_snapshots
+            run.remaining_snapshots,
+            run.repacked_packs,
+            run.repacked_bytes
         )),
     )?;
     // A coleta já está feita e registrada: uma falha aqui não a desfaz nem

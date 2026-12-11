@@ -1,6 +1,6 @@
 //! Formato 4 pela linha de comando (Fase 14b): criar com a opção
 //! escondida, backup, restauração igual à origem, índice perdido refeito
-//! com `repo indice --refazer` e cópia para destino recusada até a 14c.
+//! com `repo indice --refazer` e cópia para uma pasta (Fase 14c).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::Write;
@@ -67,10 +67,10 @@ fn format_4_from_the_command_line() {
     std::fs::write(src.join("grande.bin"), vec![7u8; 3_000_000]).unwrap();
     let (repo_s, src_s) = (repo.to_str().unwrap(), src.to_str().unwrap());
 
-    // Só 2 ou 4 na opção escondida.
+    // Só 2, 3 ou 4 na opção escondida.
     let o = cli(
         b,
-        &["repo", "init", "--kdf-minimo", "--formato", "3", repo_s],
+        &["repo", "init", "--kdf-minimo", "--formato", "5", repo_s],
     );
     assert!(!o.status.success(), "{}", out(&o));
     let o = cli(
@@ -78,7 +78,11 @@ fn format_4_from_the_command_line() {
         &["repo", "init", "--kdf-minimo", "--formato", "4", repo_s],
     );
     assert!(o.status.success(), "{}", out(&o));
-    assert!(out(&o).contains("formato 4, EM TESTE"), "{}", out(&o));
+    assert!(
+        out(&o).contains("pacotes de ~16 MiB (formato 4)"),
+        "{}",
+        out(&o)
+    );
     assert!(repo.join("packs").is_dir() && repo.join("index").is_dir());
 
     let o = cli(b, &["snapshot", "create", repo_s, "--dir", src_s]);
@@ -112,24 +116,18 @@ fn format_4_from_the_command_line() {
     assert!(o.status.success(), "{}", out(&o));
     assert!(out(&o).contains("Pacotes:"), "{}", out(&o));
 
-    // Cópias do formato 4 só na 14c: recusado ao cadastrar.
+    // Cópia numa pasta (Fase 14c): pacotes e índice vão; a cópia confere
+    // com a senha.
     let copy = b.join("copia");
-    let o = cli(
-        b,
-        &[
-            "--json",
-            "destino",
-            "adicionar",
-            repo_s,
-            "--pasta",
-            copy.to_str().unwrap(),
-        ],
-    );
-    assert!(!o.status.success(), "{}", out(&o));
-    assert!(
-        out(&o).contains("destination.format_not_supported"),
-        "{}",
-        out(&o)
-    );
-    assert!(!copy.exists());
+    let copy_s = copy.to_str().unwrap();
+    let o = cli(b, &["destino", "adicionar", repo_s, "--pasta", copy_s]);
+    assert!(o.status.success(), "{}", out(&o));
+    let o = cli(b, &["--json", "destino", "enviar", copy_s]);
+    assert!(o.status.success(), "{}", out(&o));
+    let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["result"], "ok", "{r}");
+    assert!(copy.join("packs").is_dir() && copy.join("index").is_dir());
+    let o = cli(b, &["destino", "verificar", copy_s, "--completo"]);
+    assert!(o.status.success(), "{}", out(&o));
+    assert!(out(&o).contains("0 com problema"), "{}", out(&o));
 }

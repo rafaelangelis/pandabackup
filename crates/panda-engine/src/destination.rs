@@ -106,6 +106,17 @@ impl Dest {
 /// Pastas que formam um repositório na cópia (o motor exige todas ao
 /// abrir a cópia para restaurar).
 const COPY_DIRS: [&str; 5] = ["objects", "manifests", "commits", "journal", "tmp"];
+/// Pastas a mais do formato 4 (Fase 14c), criadas só nas cópias dele.
+const PACKED_DIRS: [&str; 2] = ["packs", "index"];
+
+/// Pastas que a cópia deste repositório precisa ter.
+fn copy_dirs(header: &RepoHeader) -> Vec<&'static str> {
+    let mut v = COPY_DIRS.to_vec();
+    if header.is_packed() {
+        v.extend(PACKED_DIRS);
+    }
+    v
+}
 const TEMP_DIR: &str = "tmp";
 
 fn dest_err(code: &'static str, msg: impl Into<String>) -> EngineError {
@@ -379,15 +390,9 @@ fn sftp_auth(s: &SftpDetails, access: &DestAccess) -> Result<SftpAuth, EngineErr
 }
 
 /// Repositório sem criptografia (formatos 1 e 2) não vai para a rede.
-/// Formato 4 (pacotes, Fase 14b) ainda não vai para destino nenhum: as
-/// cópias com pacotes são a Fase 14c. Chamado ao cadastrar e a cada envio.
+/// Chamado ao cadastrar e a cada envio. (Formato 4: copiado desde a Fase
+/// 14c, com `packs\` e `index\`.)
 fn refuse_unencrypted_on_network(header: &RepoHeader, medium: Medium) -> Result<(), EngineError> {
-    if header.is_packed() {
-        return Err(dest_err(
-            "destination.format_not_supported",
-            "repositório no formato 4 (pacotes, em teste) ainda não pode ser copiado para um destino; as cópias desse formato chegam numa próxima versão",
-        ));
-    }
     if medium == Medium::Network && !header.is_encrypted() {
         return Err(dest_err(
             "destination.unencrypted_network",
@@ -411,7 +416,7 @@ fn copy_root_is_empty(p: &dyn StorageProvider) -> Result<bool, EngineError> {
 const SYSTEM_DIRS: [&str; 2] = ["System Volume Information", "$RECYCLE.BIN"];
 
 fn is_empty_copy_dir(p: &dyn StorageProvider, d: &str) -> bool {
-    COPY_DIRS.contains(&d)
+    (COPY_DIRS.contains(&d) || PACKED_DIRS.contains(&d))
         && Key::new(d).is_ok_and(|k| {
             p.list(&k).is_ok_and(|f| {
                 f.iter().all(|e| {
@@ -1190,7 +1195,7 @@ fn run_send(
     // mas, se um arquivo dele foi renomeado (ex.: maiúsculas), um commit
     // pode depender dele. Sem enviá-lo, os commits ficam retidos.
     for f in &inv.foreign {
-        if ["objects/", "manifests/", "commits/"]
+        if ["objects/", "packs/", "index/", "manifests/", "commits/"]
             .iter()
             .any(|d| f.starts_with(d))
         {
@@ -1223,7 +1228,7 @@ fn run_send(
             ),
         ));
     }
-    for dir in COPY_DIRS {
+    for dir in copy_dirs(&header) {
         p.ensure_dir(&key(dir)?)?;
     }
     // 2. Chaves.
@@ -1232,6 +1237,8 @@ fn run_send(
     let send_total = (usize::from(inv.header.is_some())
         + inv.keys.len()
         + inv.objects.len()
+        + inv.packs.len()
+        + inv.index.len()
         + inv.manifests.len()
         + inv.commits.len()) as u64;
     let tick = |r: &SendReport, finished: bool| {
@@ -1275,8 +1282,14 @@ fn run_send(
             )),
         )?;
     }
-    // 3. Objetos e manifests.
-    for f in inv.objects.iter().chain(&inv.manifests) {
+    // 3. Objetos (formato 4: pacotes e depois o índice deles) e manifests.
+    for f in inv
+        .objects
+        .iter()
+        .chain(&inv.packs)
+        .chain(&inv.index)
+        .chain(&inv.manifests)
+    {
         send_file(p, &header, f, &remote, report)?;
         tick(report, false);
     }
@@ -1388,9 +1401,17 @@ const KEYS_SENT: &str = "destination.keys_sent";
 /// Arquivo de que a restauração depende (cabeçalho, chaves, dados).
 fn is_copy_file(name: &str) -> bool {
     name == HEADER_FILE
-        || ["keys/", "objects/", "manifests/", "commits/", "journal/"]
-            .iter()
-            .any(|d| name.starts_with(d))
+        || [
+            "keys/",
+            "objects/",
+            "packs/",
+            "index/",
+            "manifests/",
+            "commits/",
+            "journal/",
+        ]
+        .iter()
+        .any(|d| name.starts_with(d))
 }
 
 /// Um minuto da linha do tempo da cópia remota.
@@ -1581,13 +1602,15 @@ fn remote_files(p: &dyn StorageProvider) -> Result<HashMap<String, u64>, EngineE
             out.insert(format!("{dir}/{}", e.name), e.size);
         }
     };
-    for dir in ["manifests", "commits", "keys"] {
+    for dir in ["manifests", "commits", "keys", "index"] {
         add(dir, p.list(&key(dir)?)?);
     }
-    for sub in p.list_dirs(&key("objects")?)? {
-        if let Ok(k) = Key::new(&format!("objects/{sub}")) {
-            let entries = p.list(&k)?;
-            add(&format!("objects/{sub}"), entries);
+    for top in ["objects", "packs"] {
+        for sub in p.list_dirs(&key(top)?)? {
+            if let Ok(k) = Key::new(&format!("{top}/{sub}")) {
+                let entries = p.list(&k)?;
+                add(&format!("{top}/{sub}"), entries);
+            }
         }
     }
     for e in p.list_root()?.0 {
@@ -1813,11 +1836,15 @@ pub fn verify_copy_with(
             .iter()
             .chain(&inv.keys)
             .chain(&inv.objects)
+            .chain(&inv.packs)
+            .chain(&inv.index)
             .chain(&inv.manifests)
             .chain(&inv.commits);
         let check_total = (usize::from(inv.header.is_some())
             + inv.keys.len()
             + inv.objects.len()
+            + inv.packs.len()
+            + inv.index.len()
             + inv.manifests.len()
             + inv.commits.len()) as u64;
         for (i, f) in all.enumerate() {
@@ -2255,6 +2282,7 @@ fn fetch_copy(
     let local = remote_files(&t)?;
     let mut keys = Vec::new();
     let mut data = Vec::new();
+    let mut later = Vec::new();
     let mut commits = Vec::new();
     let mut names: Vec<(&String, &u64)> = remote.iter().collect();
     names.sort();
@@ -2262,8 +2290,14 @@ fn fetch_copy(
         match inventory::classify(rel) {
             Some(FileClass::Header) => {}
             Some(FileClass::Commit) => commits.push((rel.as_str(), size, FileClass::Commit)),
-            Some(c @ (FileClass::Object | FileClass::Manifest)) => {
+            // Pacotes antes do índice deles (ordem dos nomes: "index/" <
+            // "packs/"): primeiro pacotes e objetos, depois índice e
+            // manifests.
+            Some(c @ (FileClass::Object | FileClass::Pack)) => {
                 data.push((rel.as_str(), size, c));
+            }
+            Some(c @ (FileClass::Index | FileClass::Manifest)) => {
+                later.push((rel.as_str(), size, c));
             }
             Some(c) => keys.push((rel.as_str(), size, c)),
             // Arquivo na raiz que não é do repositório (a reserva): ignorado.
@@ -2282,10 +2316,10 @@ fn fetch_copy(
         }
         PutOutcome::AlreadyIdentical => rep.files_already_there += 1,
     }
-    for dir in COPY_DIRS {
+    for dir in copy_dirs(&header) {
         t.ensure_dir(&key(dir)?)?;
     }
-    for &(rel, size, class) in keys.iter().chain(&data) {
+    for &(rel, size, class) in keys.iter().chain(&data).chain(&later) {
         fetch_file(p, &t, &header, (rel, size, class), &local, &mut rep)?;
     }
     // Commits por último: um commit sem um arquivo de que ele depende seria

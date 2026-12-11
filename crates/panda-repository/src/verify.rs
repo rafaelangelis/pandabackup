@@ -539,14 +539,25 @@ impl Repository {
         use std::io::Read;
         const ENC_NONCE_AT: usize = envelope::ENC_PREFIX_LEN;
         let mut audit = NonceAudit::default();
-        let mut seen: HashMap<[u8; panda_crypto::NONCE_LEN], String> = HashMap::new();
+        let mut seen: HashMap<[u8; panda_crypto::NONCE_LEN], (String, Option<Id>)> = HashMap::new();
         let mut files: Vec<(std::path::PathBuf, String, usize)> = Vec::new();
-        let mut note = |label: String, nonce: Option<[u8; panda_crypto::NONCE_LEN]>| match nonce {
+        // `chunk`: pedaço de um pacote. O mesmo pedaço com o mesmo nonce
+        // em dois pacotes é o **mesmo envelope** copiado byte a byte
+        // (reempacotamento, Fase 14c: o pedaço é o HMAC do conteúdo, então
+        // mesmo id = mesmo texto, mesma chave e mesmo nonce = mesmo texto
+        // cifrado). Não é reuso; é contado à parte.
+        let mut note = |label: String,
+                        nonce: Option<[u8; panda_crypto::NONCE_LEN]>,
+                        chunk: Option<Id>| match nonce {
             None => audit.unreadable.push(label),
             Some(n) => {
                 audit.nonces += 1;
-                if let Some(prev) = seen.insert(n, label.clone()) {
-                    audit.duplicates.push(format!("{prev} e {label}"));
+                match seen.get(&n) {
+                    Some((_, Some(prev))) if chunk == Some(*prev) => audit.same_envelope += 1,
+                    Some((prev, _)) => audit.duplicates.push(format!("{prev} e {label}")),
+                    None => {
+                        seen.insert(n, (label, chunk));
+                    }
                 }
             }
         };
@@ -596,12 +607,12 @@ impl Repository {
             let mut buf = vec![0u8; at + panda_crypto::NONCE_LEN];
             let read = std::fs::File::open(&path).and_then(|mut f| f.read_exact(&mut buf));
             if read.is_err() {
-                note(label, None);
+                note(label, None, None);
                 continue;
             }
             let mut nonce = [0u8; panda_crypto::NONCE_LEN];
             nonce.copy_from_slice(&buf[at..]);
-            note(label, Some(nonce));
+            note(label, Some(nonce), None);
         }
         Ok(audit)
     }
@@ -846,6 +857,9 @@ impl Repository {
 #[serde(rename_all = "camelCase")]
 pub struct NonceAudit {
     pub nonces: u64,
+    /// Formato 4: o mesmo envelope de um pedaço em mais de um pacote
+    /// (cópia byte a byte do reempacotamento; não é reuso de nonce).
+    pub same_envelope: u64,
     pub duplicates: Vec<String>,
     pub unreadable: Vec<String>,
 }

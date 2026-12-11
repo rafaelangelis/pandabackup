@@ -22,12 +22,17 @@
 //!
 //! Formato 4 (Fase 14b): a unidade apagada é o **pacote**. Um pacote sai
 //! quando nenhum pedaço dele é usado (ou quando não está no índice: sobra
-//! de backup interrompido); pacote com algum pedaço em uso fica inteiro
-//! (reempacotar é a Fase 14c). Ordem: índice novo sem os pacotes que saem
-//! (gravado e relido) → índices antigos apagados → pacotes apagados.
-//! Queda no meio: pacote fora do índice (a próxima coleta apaga) ou o
-//! mesmo pacote em dois índices; nunca um pedaço em uso sem índice. Nos
-//! relatórios, "objetos" são os pacotes.
+//! de backup interrompido). Pacote com pedaços em uso é **reempacotado**
+//! (Fase 14c) quando pelo menos 25% dele não é usado, ou quando é pequeno
+//! (menos de 1/4 do tamanho alvo) e há outros pequenos para juntar: cada
+//! pedaço em uso é conferido com a chave e copiado byte a byte (o mesmo
+//! envelope) para pacotes novos, publicados como os do backup (releitura
+//! antes do nome). Ordem: pacotes novos → índice novo, sem os que saem e
+//! com os novos (gravado e relido) → índices antigos apagados → pacotes
+//! apagados. Queda no meio: pacote fora do índice (a próxima coleta apaga
+//! depois de conferir que cada pedaço em uso dele está num pacote do
+//! índice) ou o mesmo pacote em dois índices; nunca um pedaço em uso sem
+//! índice. Nos relatórios, "objetos" são os pacotes.
 
 use crate::envelope::Id;
 use crate::fault::FaultPoint;
@@ -58,6 +63,21 @@ pub struct GcRun {
     pub kept_objects: u64,
     /// Arquivos com nome fora do padrão: nunca apagados.
     pub unexpected_files: Vec<String>,
+    /// Formato 4: pacotes reempacotados (já contados em `deleted_objects`),
+    /// pedaços em uso copiados e o tamanho dos pacotes novos gravados
+    /// (espaço liberado = apagado − isto).
+    pub repacked_packs: u64,
+    pub repacked_chunks: u64,
+    pub repacked_bytes: u64,
+}
+
+impl GcRun {
+    /// Espaço que a coleta liberou de fato (o reempacotamento grava
+    /// pacotes novos com o que ainda é usado).
+    pub fn freed_bytes(&self) -> u64 {
+        (self.deleted_object_bytes + self.deleted_manifest_bytes)
+            .saturating_sub(self.repacked_bytes)
+    }
 }
 
 #[cfg(test)]
@@ -245,23 +265,33 @@ pub(crate) struct PackPlan {
     pub(crate) drop_indexed: Vec<(Id, u64)>,
     pub(crate) drop_orphans: Vec<(Id, u64)>,
     pub(crate) unexpected: Vec<String>,
+    /// Pacotes no disco (id → tamanho).
+    pub(crate) on_disk: std::collections::HashMap<Id, u64>,
 }
+
+/// Resultado do reempacotamento: pacotes substituídos (id, tamanho) e os
+/// pacotes novos.
+type Repacked = (Vec<(Id, u64)>, Vec<crate::pack::PackMeta>);
+
+/// Reempacota quando pelo menos isto do pacote não é usado (1/4).
+const REPACK_UNUSED_QUARTERS: u64 = 1;
 
 impl Repository {
     pub(crate) fn pack_plan(&self, refs: &HashSet<Id>) -> Result<PackPlan, RepoError> {
         let scan = self.scan_packs()?;
         let (_, mut unexpected) = self.scan_index_files()?;
         unexpected.extend(scan.unexpected);
+        let on_disk: std::collections::HashMap<Id, u64> = scan.packs.iter().copied().collect();
         let mut plan = PackPlan {
             keep: Vec::new(),
             drop_indexed: Vec::new(),
             drop_orphans: Vec::new(),
             unexpected,
+            on_disk: on_disk.clone(),
         };
         let Some(store) = self.packs() else {
             return Ok(plan);
         };
-        let on_disk: std::collections::HashMap<Id, u64> = scan.packs.iter().copied().collect();
         for meta in &store.index.packs {
             if meta.entries.iter().any(|e| refs.contains(&e.id)) {
                 plan.keep.push(meta.clone());
@@ -326,11 +356,21 @@ impl Repository {
     ) -> Result<(), RepoError> {
         let plan = self.pack_plan(refs)?;
         run.unexpected_files = plan.unexpected;
-        run.kept_objects = plan.keep.len() as u64;
-        if !plan.drop_indexed.is_empty() {
-            self.replace_index(&plan.keep)?;
+        let mut keep = plan.keep;
+        let mut drop = plan.drop_indexed;
+        let candidates = self.repack_candidates(&keep, refs, &plan.on_disk);
+        if !candidates.is_empty() {
+            let (replaced, new) = self.repack(&candidates, refs, &plan.on_disk, run)?;
+            keep.retain(|m| !replaced.iter().any(|(id, _)| *id == m.id));
+            keep.extend(new);
+            run.repacked_packs = replaced.len() as u64;
+            drop.extend(replaced);
         }
-        for (id, len) in plan.drop_indexed.into_iter().chain(plan.drop_orphans) {
+        run.kept_objects = keep.len() as u64;
+        if !drop.is_empty() {
+            self.replace_index(&keep)?;
+        }
+        for (id, len) in drop.into_iter().chain(plan.drop_orphans) {
             let path = self.pack_path(id);
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -342,5 +382,135 @@ impl Repository {
             self.faults.hit(FaultPoint::GcObjectRemoved)?;
         }
         self.reload_index()
+    }
+}
+
+impl Repository {
+    /// Pacotes em uso que valem reempacotar: pelo menos 1/4 sem uso, ou
+    /// pequenos (menos de 1/4 do alvo) que juntos passam do limite. Pacote que
+    /// sumiu do disco fica de fora (a verificação acusa).
+    pub(crate) fn repack_candidates(
+        &self,
+        keep: &[crate::pack::PackMeta],
+        refs: &HashSet<Id>,
+        on_disk: &std::collections::HashMap<Id, u64>,
+    ) -> Vec<Id> {
+        let Some(store) = self.packs() else {
+            return Vec::new();
+        };
+        let small = self.pack_target() / 4;
+        let mut wasteful = Vec::new();
+        let mut smalls = Vec::new();
+        for meta in keep {
+            let Some(&size) = on_disk.get(&meta.id) else {
+                continue;
+            };
+            let total: u64 = meta.entries.iter().map(|e| u64::from(e.len)).sum();
+            let live: u64 = meta
+                .entries
+                .iter()
+                .filter(|e| {
+                    refs.contains(&e.id)
+                        && store
+                            .index
+                            .locate(e.id)
+                            .is_some_and(|(m, w)| m.id == meta.id && w.offset == e.offset)
+                })
+                .map(|e| u64::from(e.len))
+                .sum();
+            if (total - live) * 4 >= total * REPACK_UNUSED_QUARTERS && total > 0 {
+                wasteful.push(meta.id);
+            } else if size < small {
+                smalls.push(meta.id);
+            }
+        }
+        // Pequenos só se juntam quando somam pelo menos o limite: o pacote
+        // novo já não é pequeno e não volta a ser copiado na coleta
+        // seguinte (as cópias em destinos guardam todo pacote enviado).
+        let small_total: u64 = smalls.iter().filter_map(|id| on_disk.get(id)).sum();
+        if smalls.len() >= 2 && small_total >= small {
+            wasteful.extend(smalls);
+        }
+        wasteful
+    }
+
+    /// Copia os pedaços em uso dos pacotes `candidates` para pacotes novos
+    /// (publicados e relidos). Devolve os pacotes substituídos (id,
+    /// tamanho) e os novos. Um pedaço em uso só deixa de ser copiado se já
+    /// está num pacote que fica e existe no disco. Pacote que não confere
+    /// com a chave não é tocado (fica, com aviso).
+    fn repack(
+        &mut self,
+        candidates: &[Id],
+        refs: &HashSet<Id>,
+        on_disk: &std::collections::HashMap<Id, u64>,
+        run: &mut GcRun,
+    ) -> Result<Repacked, RepoError> {
+        if !self.building_is_empty() {
+            return Err(RepoError::GcBlocked(
+                "há pedaços ainda não publicados no pacote em montagem".into(),
+            ));
+        }
+        let first_new = self.packs().map_or(0, |s| s.index.packs.len());
+        let mut copied: HashSet<Id> = HashSet::new();
+        let mut replaced = Vec::new();
+        for &pack in candidates {
+            let bytes = match crate::read_file(
+                &self.pack_path(pack),
+                crate::pack::MAX_PACK_BYTES,
+                "pacote",
+            )
+            .and_then(|b| self.open_pack(pack, &b).map(|e| (b, e)))
+            {
+                Ok(v) => v,
+                Err(e @ (RepoError::Io { .. } | RepoError::Fs(_))) => return Err(e),
+                Err(e) => {
+                    run.unexpected_files.push(format!(
+                        "{}\\{pack} (não confere, não foi reempacotado: {e})",
+                        crate::pack::PACKS_DIR
+                    ));
+                    continue;
+                }
+            };
+            let (bytes, entries) = bytes;
+            let Some(store) = self.packs() else {
+                break;
+            };
+            let indexed = store
+                .index
+                .packs
+                .iter()
+                .find(|m| m.id == pack)
+                .is_some_and(|m| m.entries == entries);
+            if !indexed {
+                run.unexpected_files.push(format!(
+                    "{}\\{pack} (não confere com o índice, não foi reempacotado)",
+                    crate::pack::PACKS_DIR
+                ));
+                continue;
+            }
+            let mut todo = Vec::new();
+            for e in &entries {
+                if !refs.contains(&e.id) || copied.contains(&e.id) {
+                    continue;
+                }
+                let covered = store.index.locate(e.id).is_some_and(|(m, _)| {
+                    m.id != pack && !candidates.contains(&m.id) && on_disk.contains_key(&m.id)
+                });
+                if !covered {
+                    todo.push(*e);
+                }
+            }
+            for e in todo {
+                self.stage_envelope(e.id, &bytes[e.offset as usize..e.end() as usize])?;
+                copied.insert(e.id);
+                run.repacked_chunks += 1;
+            }
+            replaced.push((pack, on_disk.get(&pack).copied().unwrap_or(0)));
+        }
+        self.flush_building()?;
+        let new = self.packs_since(first_new);
+        run.repacked_bytes = new.iter().map(|m| m.size).sum();
+        Ok((replaced, new))
     }
 }

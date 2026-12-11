@@ -1093,3 +1093,79 @@ fn versions_from_before_the_registration_are_not_an_attack() {
     assert!(h.first_change.is_some(), "{h:?}");
     assert_eq!(h.minutes.iter().map(|m| m.deleted).sum::<u64>(), 0);
 }
+
+/// Formato 4 (Fase 14c) no S3: pacotes e índice vão; depois de um
+/// reempacotamento no repositório, o envio leva os pacotes novos (a cópia
+/// guarda os antigos), a cópia baixada passa na conferência completa e a
+/// restauração dela é igual à do original.
+#[test]
+fn a_format_4_copy_follows_repacking_and_restores_identically() {
+    let Some(srv) = server() else { return };
+    let (env, snaps) = common::packed::env_with_snapshots(PW);
+    let cat = env.catalog();
+    let t = srv.fresh();
+    let d = add(&env, &srv, &t);
+    let r = send_with(&cat, &d.id, &srv.opts()).unwrap();
+    assert_eq!(r.result, SendResult::Ok, "{:?}", r.problems);
+    assert_eq!(r.commits_sent, 2);
+    assert!(common::packed::forget_and_repack(&env, PW, &snaps[0]) > 0);
+    let r = send_with(&cat, &d.id, &srv.opts()).unwrap();
+    assert_eq!(r.result, SendResult::Ok, "{:?}", r.problems);
+    assert!(r.files_sent >= 2, "pacote novo e índice novo: {r:?}");
+    let access = srv.access();
+    let quick = verify_copy_with(&cat, &d.id, &access, None, None).unwrap();
+    assert!(quick.is_ok() && quick.not_yet_sent.is_empty(), "{quick:?}");
+    let dl = env.base().join("baixada");
+    let full = verify_copy_with(&cat, &d.id, &access, Some(&creds()), Some(&dl)).unwrap();
+    assert!(full.is_ok(), "{:?} {:?}", full.full, full.downloaded);
+    assert!(dl.join("packs").is_dir() && dl.join("index").is_dir());
+    let (copy, _) = open_copy_with(&cat, &d.id, &access, &creds(), Some(&dl)).unwrap();
+    let original = open_repository_with(&cat, &env.repo_path(), &creds()).unwrap();
+    let a = env.base().join("da-copia");
+    let b = env.base().join("do-original");
+    restore_from(&copy, &cat, &snaps[1], &a);
+    restore_from(&original.repo, &cat, &snaps[1], &b);
+    assert_eq!(files_under(&a), files_under(&b));
+    // O snapshot esquecido aqui continua na cópia e restaura.
+    restore_from(&copy, &cat, &snaps[0], &env.base().join("antigo"));
+}
+
+/// Formato 4 num destino imutável: cada pacote e arquivo de índice volta
+/// com a trava, e a extensão da trava alcança os pacotes.
+#[test]
+fn packs_on_an_immutable_destination_are_locked_and_extended() {
+    let Some(srv) = lock_server() else { return };
+    let (env, _) = common::packed::env_with_snapshots(PW);
+    let cat = env.catalog();
+    let t = srv.fresh();
+    let d = add_locked(&env, &srv, &t);
+    let r = send_with(&cat, &d.id, &srv.opts()).unwrap();
+    assert_eq!(r.result, SendResult::Ok, "{:?}", r.problems);
+    let soon = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    cat.set_lock_renewed_until(&d.id, &soon).unwrap();
+    let r = send_with(&cat, &d.id, &srv.opts()).unwrap();
+    assert_eq!(r.result, SendResult::Ok);
+    assert!(r.locks_extended > 0);
+    let raw = srv.raw(&t);
+    let _held = raw.lock(&Key::new("repo.lock").unwrap()).unwrap();
+    for prefix in ["packs/", "index/"] {
+        let v = raw
+            .list_versions()
+            .unwrap()
+            .into_iter()
+            .find(|v| v.name.starts_with(prefix))
+            .unwrap_or_else(|| panic!("nenhum arquivo em {prefix}"));
+        // Já estendida além de 30 h (o servidor não encurta).
+        let more = raw
+            .ensure_retention(
+                &v.name,
+                &v.version_id,
+                "COMPLIANCE",
+                time::OffsetDateTime::now_utc() + time::Duration::hours(30),
+            )
+            .unwrap();
+        assert!(!more, "{} não teve a trava estendida", v.name);
+    }
+}

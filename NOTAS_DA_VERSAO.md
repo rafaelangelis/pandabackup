@@ -1,16 +1,39 @@
 # PANDA BACKUP — notas da versão
 
-## Próxima versão (em desenvolvimento)
+## 1.0.0-rc.2 (versão candidata)
 
-- **Formato 4 (em teste)**: pedaços guardados em pacotes de ~16 MiB,
-  muito mais rápido para gravar pastas com muitos arquivos pequenos. Por
-  enquanto só pela opção escondida `repo init --formato 4`, e um
-  repositório nesse formato ainda não pode ser copiado para destinos. O
-  aplicativo continua criando repositórios no formato 3.
-- **Volta para a 1.0.0-rc.1**: ela não abre repositórios do formato 4 e
+Segunda versão candidata. Muda o jeito de guardar os dados dos
+repositórios **novos**; os que já existem continuam como estão.
+
+### Novidades
+
+- **Formato 4 (pacotes) é o padrão dos repositórios novos**: os pedaços
+  são guardados em pacotes de ~16 MiB em vez de um arquivo cada. O
+  primeiro backup de uma pasta com muitos arquivos pequenos ficou muito
+  mais rápido (medido na CI com 100 000 arquivos: de 25 minutos para 26
+  segundos); verificação completa e backups seguintes, cerca de 2 a 3
+  vezes mais rápidos. A restauração quase não muda.
+- **Limpeza reempacota**: quando um pacote fica com pelo menos 1/4 sem
+  uso, a limpeza copia o que ainda é usado para um pacote novo e apaga o
+  antigo. O espaço liberado mostrado já desconta o pacote novo.
+- **Cópias com pacotes**: pasta, disco externo, rede, SFTP e S3 (inclusive
+  imutável). As cópias continuam só acrescentando: os pacotes antigos
+  ficam nelas.
+- **Refazer o índice**: se um arquivo do índice do repositório for
+  danificado, a limpeza para e o aplicativo oferece "Refazer o índice",
+  que lê cada pacote e regrava o índice.
+
+### Compatibilidade
+
+- Repositórios criados pela 1.0.0-rc.1 ou anteriores (formatos 1, 2 e 3)
+  abrem, fazem backup, restauram e vão para destinos como antes, sem
+  conversão.
+- **Voltar para a 1.0.0-rc.1**: ela não abre repositórios do formato 4 e
   avisa com uma mensagem genérica ("cabeçalho com JSON inválido: unknown
   field `packing`"), não "formato não suportado". Nada é alterado no
   repositório; abra-o de novo com a versão nova.
+- A criptografia continua **experimental** (sem revisão independente,
+  R45).
 
 ## 1.0.0-rc.1 (versão candidata)
 
