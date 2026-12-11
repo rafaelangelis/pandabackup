@@ -236,6 +236,10 @@ impl Repository {
                 (Some(bytes), self.chunk_id(payload, envelope_id))
             }
         };
+        // Formato 4: o pedaço vai para o pacote em montagem.
+        if self.packs().is_some() {
+            return Ok((id, self.put_packed(id, payload)?));
+        }
         let dest = self.paths.object(id);
         let prepare = perf::span(perf::Stage::ObjPrepare);
         if let Some(dir) = dest.parent() {
@@ -280,6 +284,16 @@ impl Repository {
                 self.check_object(&dest, id, payload, limit)?;
                 Ok((id, false))
             }
+        }
+    }
+
+    /// O pedaço está guardado (formato 4: num pacote indexado que está no
+    /// disco, ou no pacote em montagem; demais: o arquivo do objeto).
+    pub(crate) fn has_object(&self, id: Id) -> bool {
+        if self.packs().is_some() {
+            self.has_chunk(id)
+        } else {
+            self.paths.object(id).is_file()
         }
     }
 
@@ -448,7 +462,7 @@ impl SnapshotWriter<'_> {
             }
             for seg in &st.segments {
                 let id = Id::parse(&seg.object_id).ok_or_else(|| bad("pedaço inválido"))?;
-                if !self.objects.contains(&id) && !self.repo.paths.object(id).is_file() {
+                if !self.objects.contains(&id) && !self.repo.has_object(id) {
                     return Err(RepoError::ObjectMissing(id.to_hex()));
                 }
                 ids.push((id, seg.len));
@@ -690,7 +704,7 @@ impl SnapshotWriter<'_> {
         for s in &entry.segments {
             let id = Id::parse(&s.object_id)
                 .ok_or_else(|| RepoError::InvalidEntryPath(entry.display_path()))?;
-            if !self.repo.paths.object(id).is_file() {
+            if !self.repo.has_object(id) {
                 return Err(RepoError::ObjectMissing(id.to_hex()));
             }
             ids.push((id, s.len));
@@ -761,6 +775,9 @@ impl SnapshotWriter<'_> {
             skipped: self.skipped,
         };
         manifest.validate(repo.id(), &self.snapshot_id, repo.segment_rule())?;
+        // Formato 4: todo pedaço do snapshot num pacote publicado e
+        // indexado antes do manifest.
+        repo.finish_packs()?;
         let json = to_json(&manifest, "manifest")?;
         if json.len() as u64 + envelope::OVERHEAD > format::MAX_MANIFEST_BYTES {
             return Err(RepoError::ManifestTooLarge);

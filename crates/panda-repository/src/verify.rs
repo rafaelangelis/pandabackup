@@ -96,6 +96,14 @@ pub struct VerifyReport {
     pub orphan_objects: u64,
     pub orphan_object_bytes: u64,
     pub orphan_manifests: u64,
+    /// Formato 4: pacotes no índice e o tamanho deles; pacotes no disco
+    /// fora do índice (de backups interrompidos; a coleta os apaga) e
+    /// arquivos de `index\`. Zero nos outros formatos.
+    pub stored_packs: u64,
+    pub stored_pack_bytes: u64,
+    pub orphan_packs: u64,
+    pub orphan_pack_bytes: u64,
+    pub index_files: u64,
     pub pending_journal_entries: u64,
     pub temp_files: u64,
     pub unexpected_files: Vec<String>,
@@ -281,8 +289,8 @@ impl Repository {
                 }
             };
             match level {
-                VerifyLevel::Quick => match std::fs::metadata(&file) {
-                    Ok(m) if size_ok(m.len()) => {}
+                VerifyLevel::Quick => match self.stored_len(id, &file) {
+                    Ok(n) if size_ok(n) => {}
                     Ok(_) => {
                         complete = false;
                         check.problems.push(Problem::new(
@@ -308,15 +316,23 @@ impl Repository {
                     }
                 },
                 VerifyLevel::Full => {
-                    let bytes = match read_file(&file, expected_len, "objeto") {
-                        Ok(b) => b,
-                        Err(RepoError::FileMissing(_)) => {
+                    let decoded = if self.packs().is_some() {
+                        self.read_packed(id, seg.len)
+                    } else {
+                        read_file(&file, expected_len, "objeto")
+                            .and_then(|b| self.decode_object(id, seg.len, &b))
+                    };
+                    match decoded {
+                        Ok(payload) => {
+                            hasher.update(&payload);
+                            size += payload.len() as u64;
+                        }
+                        Err(RepoError::FileMissing(_) | RepoError::ObjectMissing(_)) => {
                             complete = false;
                             check.problems.push(Problem::new(
                                 "object.missing",
                                 format!("{path}: objeto {id} ausente"),
                             ));
-                            continue;
                         }
                         Err(e @ (RepoError::Io { .. } | RepoError::Fs(_))) => {
                             complete = false;
@@ -324,21 +340,6 @@ impl Repository {
                                 UNREADABLE_NOW,
                                 format!("{path}: objeto {id} ilegível agora: {e}"),
                             ));
-                            continue;
-                        }
-                        Err(e) => {
-                            complete = false;
-                            check.problems.push(Problem::new(
-                                "object.corrupt",
-                                format!("{path}: objeto {id}: {e}"),
-                            ));
-                            continue;
-                        }
-                    };
-                    match self.decode_object(id, seg.len, &bytes) {
-                        Ok(payload) => {
-                            hasher.update(&payload);
-                            size += payload.len() as u64;
                         }
                         Err(RepoError::ObjectCorrupt(_)) => {
                             complete = false;
@@ -406,6 +407,11 @@ impl Repository {
             orphan_objects: 0,
             orphan_object_bytes: 0,
             orphan_manifests: 0,
+            stored_packs: 0,
+            stored_pack_bytes: 0,
+            orphan_packs: 0,
+            orphan_pack_bytes: 0,
+            index_files: 0,
             pending_journal_entries: 0,
             temp_files: 0,
             unexpected_files: Vec::new(),
@@ -491,6 +497,9 @@ impl Repository {
                     .push(format!("{MANIFESTS_DIR}\\{n}")),
             }
         }
+        if self.packs().is_some() {
+            self.verify_packs(level, &mut report)?;
+        }
         report.pending_journal_entries = list_names(&self.paths.journal)?.len() as u64;
         report.temp_files = list_names(&self.paths.tmp)?.len() as u64;
         if report.pending_journal_entries > 0 {
@@ -532,7 +541,24 @@ impl Repository {
         let mut audit = NonceAudit::default();
         let mut seen: HashMap<[u8; panda_crypto::NONCE_LEN], String> = HashMap::new();
         let mut files: Vec<(std::path::PathBuf, String, usize)> = Vec::new();
-        for (id, _) in self.scan_objects()?.objects {
+        let mut note = |label: String, nonce: Option<[u8; panda_crypto::NONCE_LEN]>| match nonce {
+            None => audit.unreadable.push(label),
+            Some(n) => {
+                audit.nonces += 1;
+                if let Some(prev) = seen.insert(n, label.clone()) {
+                    audit.duplicates.push(format!("{prev} e {label}"));
+                }
+            }
+        };
+        if self.packs().is_some() {
+            self.pack_nonces(&mut note)?;
+        }
+        for (id, _) in self
+            .scan_objects()?
+            .objects
+            .into_iter()
+            .filter(|_| self.packs().is_none())
+        {
             files.push((
                 self.paths.object(id),
                 format!("{OBJECTS_DIR}\\{id}"),
@@ -570,22 +596,112 @@ impl Repository {
             let mut buf = vec![0u8; at + panda_crypto::NONCE_LEN];
             let read = std::fs::File::open(&path).and_then(|mut f| f.read_exact(&mut buf));
             if read.is_err() {
-                audit.unreadable.push(label);
+                note(label, None);
                 continue;
             }
             let mut nonce = [0u8; panda_crypto::NONCE_LEN];
             nonce.copy_from_slice(&buf[at..]);
-            audit.nonces += 1;
-            if let Some(prev) = seen.insert(nonce, label.clone()) {
-                audit.duplicates.push(format!("{prev} e {label}"));
-            }
+            note(label, Some(nonce));
         }
         Ok(audit)
     }
 
+    /// Tamanho guardado de um pedaço: o arquivo do objeto, ou (formato 4)
+    /// o envelope dentro do pacote, desde que o pacote esteja no disco com
+    /// o tamanho que o índice diz (senão 0: tamanho errado).
+    fn stored_len(&self, id: Id, file: &std::path::Path) -> std::io::Result<u64> {
+        let Some(store) = self.packs() else {
+            return std::fs::metadata(file).map(|m| m.len());
+        };
+        let Some((meta, e)) = store.index.locate(id) else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        let m = std::fs::metadata(self.pack_path(meta.id))?;
+        Ok(if m.len() == meta.size {
+            u64::from(e.len)
+        } else {
+            0
+        })
+    }
+
+    /// Formato 4: arquivos do índice que não puderam ser usados, pacotes do
+    /// índice ausentes ou (verificação completa) que não conferem com a
+    /// chave ou com o índice, pacotes fora do índice e nomes inesperados.
+    fn verify_packs(&self, level: VerifyLevel, report: &mut VerifyReport) -> Result<(), RepoError> {
+        let Some(store) = self.packs() else {
+            return Ok(());
+        };
+        for p in &store.index.problems {
+            report
+                .problems
+                .push(Problem::new("index.corrupt", p.clone()));
+        }
+        let (files, unexpected) = self.scan_index_files()?;
+        report.index_files = files.len() as u64;
+        report.unexpected_files.extend(unexpected);
+        let scan = self.scan_packs()?;
+        report.unexpected_files.extend(scan.unexpected);
+        let on_disk: HashMap<Id, u64> = scan.packs.iter().copied().collect();
+        for meta in &store.index.packs {
+            report.stored_packs += 1;
+            report.stored_pack_bytes += meta.size;
+            let label = format!("{}\\{}", crate::pack::PACKS_DIR, meta.id);
+            match on_disk.get(&meta.id) {
+                None => report.problems.push(Problem::new(
+                    "pack.missing",
+                    format!("{label}: pacote do índice ausente"),
+                )),
+                Some(&n) if n != meta.size => report.problems.push(Problem::new(
+                    "pack.size_mismatch",
+                    format!("{label}: tamanho {n}, o índice diz {}", meta.size),
+                )),
+                Some(_) if level == VerifyLevel::Full => {
+                    match read_file(
+                        &self.pack_path(meta.id),
+                        crate::pack::MAX_PACK_BYTES,
+                        "pacote",
+                    )
+                    .and_then(|b| self.open_pack(meta.id, &b))
+                    {
+                        Ok(entries) if entries == meta.entries => {}
+                        Ok(_) => report.problems.push(Problem::new(
+                            "pack.index_mismatch",
+                            format!("{label}: o pacote não confere com o índice"),
+                        )),
+                        Err(e @ (RepoError::Io { .. } | RepoError::Fs(_))) => report
+                            .problems
+                            .push(Problem::new(UNREADABLE_NOW, format!("{label}: {e}"))),
+                        Err(e) => report
+                            .problems
+                            .push(Problem::new("pack.corrupt", format!("{label}: {e}"))),
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        for (id, len) in scan.packs {
+            if !store.index.contains_pack(id) {
+                report.orphan_packs += 1;
+                report.orphan_pack_bytes += len;
+            }
+        }
+        Ok(())
+    }
+
     /// Todos os arquivos de objeto (id, tamanho no disco) e nomes inesperados.
+    /// Formato 4: os pedaços do índice (id, tamanho do envelope); qualquer
+    /// coisa em `objects\` é inesperada.
     pub(crate) fn scan_objects(&self) -> Result<ObjectScan, RepoError> {
         let mut scan = ObjectScan::default();
+        if let Some(store) = self.packs() {
+            scan.objects = store.index.chunk_sizes().collect();
+            scan.objects.sort();
+            for e in read_dir(&self.paths.objects)? {
+                let n = e.file_name().to_string_lossy().into_owned();
+                scan.unexpected.push(format!("{OBJECTS_DIR}\\{n}"));
+            }
+            return Ok(scan);
+        }
         for dir in read_dir(&self.paths.objects)? {
             let dname = dir.file_name().to_string_lossy().into_owned();
             let is_dir = dir.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -674,6 +790,7 @@ impl Repository {
                 journals.len()
             ));
         }
+        plan.blocked.extend(self.index_blocks_gc());
         let scan = self.scan_objects()?;
         plan.unexpected_files = scan.unexpected;
         let (manifests, unexpected) = self.scan_manifests()?;
@@ -681,7 +798,24 @@ impl Repository {
         if !plan.blocked.is_empty() {
             return Ok(plan);
         }
-        for (id, len) in scan.objects {
+        // Formato 4: a unidade é o pacote (ver `gc.rs`).
+        let objects = if self.packs().is_some() {
+            let packs = self.pack_plan(&refs)?;
+            plan.unexpected_files.extend(packs.unexpected);
+            for meta in &packs.keep {
+                refs.insert(meta.id);
+            }
+            packs
+                .keep
+                .iter()
+                .map(|m| (m.id, m.size))
+                .chain(packs.drop_indexed)
+                .chain(packs.drop_orphans)
+                .collect()
+        } else {
+            scan.objects
+        };
+        for (id, len) in objects {
             if refs.contains(&id) {
                 plan.referenced_objects += 1;
                 plan.referenced_object_bytes += len;

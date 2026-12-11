@@ -26,6 +26,10 @@ pub const REPO_FORMAT_V2: u16 = 2;
 /// (XChaCha20-Poly1305) de objetos, manifests, commits e journal; chaves
 /// sob senha e chave de recuperação.
 pub const REPO_FORMAT_V3: u16 = 3;
+/// Formato 4 (Fase 14b, ADR-040): formato 3 com os pedaços guardados em
+/// pacotes (`packs\`) e o mapa pedaço → pacote em `index\`
+/// (REPOSITORY_FORMAT.md §15). Cifra de cada pedaço igual à do formato 3.
+pub const REPO_FORMAT_V4: u16 = 4;
 /// Formato dos repositórios novos criados pela CLI.
 pub const REPO_FORMAT_LATEST: u16 = REPO_FORMAT_V3;
 /// Parâmetros padrão do formato 2 (escolhidos pela prova de conceito da
@@ -43,6 +47,9 @@ pub const STABILITY_EXPERIMENTAL: &str = "experimental-unencrypted";
 pub const STABILITY_ENCRYPTED: &str = "experimental-encrypted";
 const CODEC_V3: &str = "zstd-3-if-smaller";
 const CRYPTO_V3: &str = "xchacha20poly1305";
+/// Formato 4: formato dos pacotes e tamanho em que um pacote é fechado.
+pub const PACK_FORMAT: &str = "panda-pack-v1";
+pub const PACK_TARGET_SIZE: u32 = 16 * 1024 * 1024;
 /// Tamanho dos pedaços de conteúdo (segmentação fixa, sem CDC).
 pub const SEGMENT_SIZE: u32 = 8 * 1024 * 1024;
 pub const PRESERVATION_CONTENT_ONLY: &str = "content-only";
@@ -156,6 +163,28 @@ pub struct Algorithms {
     /// Formato 3: hierarquia de chaves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<KeysInfo>,
+    /// Formato 4: pedaços em pacotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packing: Option<PackingInfo>,
+}
+
+/// Pacotes do formato 4 (REPOSITORY_FORMAT §15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PackingInfo {
+    pub format: String,
+    /// Um pacote é fechado ao passar deste tamanho (um pedaço maior vai
+    /// sozinho num pacote).
+    pub target_size: u32,
+}
+
+impl PackingInfo {
+    fn v4() -> Self {
+        Self {
+            format: PACK_FORMAT.into(),
+            target_size: PACK_TARGET_SIZE,
+        }
+    }
 }
 
 /// Hierarquia de chaves do formato 3 (REPOSITORY_FORMAT §12). Os valores
@@ -259,6 +288,7 @@ impl Algorithms {
             chunking: None,
             index_key: None,
             keys: None,
+            packing: None,
         }
     }
 
@@ -285,6 +315,7 @@ impl Algorithms {
                 protection: KEY_PROTECTION_NONE.into(),
             }),
             keys: None,
+            packing: None,
         }
     }
 
@@ -296,6 +327,13 @@ impl Algorithms {
         a.crypto = CRYPTO_V3.into();
         a.index_key = None;
         a.keys = Some(KeysInfo::v3());
+        a
+    }
+
+    /// Formato 4: como o 3, com os pedaços em pacotes.
+    pub fn v4(min: u32, avg: u32, max: u32) -> Self {
+        let mut a = Self::v3(min, avg, max);
+        a.packing = Some(PackingInfo::v4());
         a
     }
 
@@ -339,7 +377,14 @@ impl RepoHeader {
         if self.format != FORMAT_NAME {
             return Err(invalid(R, "não é um repositório do PANDA BACKUP"));
         }
-        if ![REPO_FORMAT_V1, REPO_FORMAT_V2, REPO_FORMAT_V3].contains(&self.format_version) {
+        if ![
+            REPO_FORMAT_V1,
+            REPO_FORMAT_V2,
+            REPO_FORMAT_V3,
+            REPO_FORMAT_V4,
+        ]
+        .contains(&self.format_version)
+        {
             return Err(invalid(
                 R,
                 format!("versão de formato {} não suportada", self.format_version),
@@ -348,7 +393,7 @@ impl RepoHeader {
         if !is_canonical_uuid(&self.repository_id) {
             return Err(invalid(R, "identificador do repositório inválido"));
         }
-        let stability = if self.format_version == REPO_FORMAT_V3 {
+        let stability = if self.is_encrypted() {
             STABILITY_ENCRYPTED
         } else {
             STABILITY_EXPERIMENTAL
@@ -359,12 +404,16 @@ impl RepoHeader {
         let a = &self.algorithms;
         let ok = if self.format_version == REPO_FORMAT_V1 {
             *a == Algorithms::v1()
-        } else if self.format_version == REPO_FORMAT_V3 {
+        } else if self.is_encrypted() {
             match a.chunk_params() {
                 Some(p) => {
                     p.validate()
                         .map_err(|r| invalid(R, format!("divisão em pedaços: {r}")))?;
-                    *a == Algorithms::v3(p.min, p.avg, p.max)
+                    if self.is_packed() {
+                        *a == Algorithms::v4(p.min, p.avg, p.max)
+                    } else {
+                        *a == Algorithms::v3(p.min, p.avg, p.max)
+                    }
                 }
                 None => false,
             }
@@ -386,9 +435,14 @@ impl RepoHeader {
         Ok(())
     }
 
-    /// Formato 3: conteúdo e metadados cifrados.
+    /// Formatos 3 e 4: conteúdo e metadados cifrados.
     pub fn is_encrypted(&self) -> bool {
-        self.format_version == REPO_FORMAT_V3
+        self.format_version == REPO_FORMAT_V3 || self.format_version == REPO_FORMAT_V4
+    }
+
+    /// Formato 4: pedaços em pacotes.
+    pub fn is_packed(&self) -> bool {
+        self.format_version == REPO_FORMAT_V4
     }
 }
 

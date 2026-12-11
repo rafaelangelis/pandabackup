@@ -31,6 +31,7 @@ pub const ALL: &[Target] = &[
     ("s3_listing", s3_listing),
     ("text_inputs", text_inputs),
     ("usn_records", usn_records),
+    ("repo_pack", repo_pack),
 ];
 
 /// Limite de descompressão usado no alvo `codec`.
@@ -74,6 +75,9 @@ pub struct RepoFixture {
     /// `index.key`, `keys/keyset`, `keys/password`, `keys/recovery` (os
     /// que existem no formato).
     pub key_files: Vec<Vec<u8>>,
+    /// Formato 4: pacotes e arquivos de `index\` (id, conteúdo).
+    pub packs: Vec<(Id, Vec<u8>)>,
+    pub index_files: Vec<(Id, Vec<u8>)>,
 }
 
 pub struct Fixture {
@@ -122,8 +126,9 @@ impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("pasta temporária da fixture");
         let repos = vec![
-            build(&dir.path().join("formato2"), false),
-            build(&dir.path().join("formato3"), true),
+            build(&dir.path().join("formato2"), 2),
+            build(&dir.path().join("formato3"), 3),
+            build(&dir.path().join("formato4"), 4),
         ];
         Self { _dir: dir, repos }
     }
@@ -136,10 +141,18 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
 }
 
 #[allow(clippy::expect_used)]
-fn build(root: &std::path::Path, encrypted: bool) -> RepoFixture {
+fn build(root: &std::path::Path, format: u16) -> RepoFixture {
+    let encrypted = format >= 3;
     let creds = if encrypted {
-        Repository::init_encrypted(root, APP, PARAMS, PW.as_bytes(), KdfParams::FLOOR)
-            .expect("repositório cifrado");
+        Repository::init_encrypted_format(
+            root,
+            APP,
+            PARAMS,
+            PW.as_bytes(),
+            KdfParams::FLOOR,
+            format == 4,
+        )
+        .expect("repositório cifrado");
         Credentials::password(PW)
     } else {
         Repository::init(root, APP).expect("repositório");
@@ -172,10 +185,15 @@ fn build(root: &std::path::Path, encrypted: bool) -> RepoFixture {
             if objects.iter().any(|o: &Object| o.id == id) {
                 continue;
             }
+            let file = if format == 4 {
+                repo::packed_envelope(&repo, id).expect("pedaço no pacote")
+            } else {
+                read(paths.object(id))
+            };
             objects.push(Object {
                 id,
                 len: s.len,
-                file: read(paths.object(id)),
+                file,
                 plain: repo.read_object(id, s.len).expect("objeto"),
             });
         }
@@ -193,6 +211,28 @@ fn build(root: &std::path::Path, encrypted: bool) -> RepoFixture {
     .filter(|p| p.is_file())
     .map(read)
     .collect();
+    let list = |dir: std::path::PathBuf| -> Vec<(Id, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Some(id) = p.file_name().and_then(|n| n.to_str()).and_then(Id::parse)
+                {
+                    out.push((id, read(p)));
+                }
+            }
+        }
+        out.sort_by_key(|(id, _)| *id);
+        out
+    };
+    let packs = list(paths.packs.clone());
+    let index_files = list(paths.index.clone());
     let header = read(root.join(panda_repository::HEADER_FILE));
     let commit = read(paths.commit(&snapshot));
     let manifest = read(paths.manifest(manifest_id));
@@ -208,6 +248,8 @@ fn build(root: &std::path::Path, encrypted: bool) -> RepoFixture {
         manifest_rec,
         objects,
         key_files,
+        packs,
+        index_files,
     }
 }
 
@@ -254,6 +296,46 @@ pub fn repo_record(data: &[u8]) {
                         "manifest alterado aceito no formato autenticado"
                     );
                 }
+            }
+        }
+    });
+}
+
+/// Formato 4: `[tipo][índice] bytes` como pacote (com e sem chave) ou
+/// como arquivo de `index\`.
+///
+/// Propriedades: um pacote só é aceito (com ou sem chave) se for idêntico
+/// ao gravado (o nome é o BLAKE3 do conteúdo); um arquivo de índice
+/// alterado nunca é aceito com conteúdo diferente (AEAD).
+pub fn repo_pack(data: &[u8]) {
+    let [k, i, rest @ ..] = data else {
+        return;
+    };
+    with_fixture(|fx| {
+        let Some(f) = fx.repos.iter().find(|f| !f.packs.is_empty()) else {
+            return;
+        };
+        if k % 2 == 0 {
+            let (id, original) = &f.packs[usize::from(*i) % f.packs.len()];
+            if repo::pack_keyless(&id.to_hex(), rest).is_ok() {
+                assert!(
+                    rest == original.as_slice(),
+                    "pacote alterado aceito sem chave"
+                );
+            }
+            if repo::pack(&f.repo, *id, rest).is_ok() {
+                assert!(
+                    rest == original.as_slice(),
+                    "pacote alterado aceito com chave"
+                );
+            }
+        } else {
+            let (id, original) = &f.index_files[usize::from(*i) % f.index_files.len()];
+            if let (Ok(got), Ok(want)) = (
+                repo::repo_index(&f.repo, *id, rest),
+                repo::repo_index(&f.repo, *id, original),
+            ) {
+                assert!(got == want, "índice alterado aceito com conteúdo diferente");
             }
         }
     });
@@ -378,6 +460,18 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
             out
         }),
         "repo_header" => with_fixture(|fx| fx.repos.iter().map(|f| f.header.clone()).collect()),
+        "repo_pack" => with_fixture(|fx| {
+            let mut out = Vec::new();
+            for f in &fx.repos {
+                for (i, (_, b)) in f.packs.iter().enumerate() {
+                    out.push([&[0, i as u8][..], b].concat());
+                }
+                for (i, (_, b)) in f.index_files.iter().enumerate() {
+                    out.push([&[1, i as u8][..], b].concat());
+                }
+            }
+            out
+        }),
         "codec" => {
             let mut out = Vec::new();
             for plain in [

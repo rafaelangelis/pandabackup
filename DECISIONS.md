@@ -2598,7 +2598,7 @@ servem na CI sem instalar nada).
 atualizado. Nova ação de falha só para testes (`CorruptReadBack`).
 Nenhuma mudança de formato nem de catálogo.
 
-## ADR-039 --- Pacotes para pedaços pequenos: prova de conceito e proposta do formato 4 (Fase 14a: medição aceita; formato 4 proposto)
+## ADR-039 --- Pacotes para pedaços pequenos: prova de conceito e proposta do formato 4 (Fase 14a: medição aceita; formato 4 feito na 14b, ADR-040)
 
 **Contexto.** Depois da 13e (ADR-038), o custo que sobra por arquivo
 pequeno no backup é o flush e o rename de cada objeto (R39). Agrupar
@@ -2659,8 +2659,56 @@ paralelo (rejeitada pela medição); aceitar o custo atual (possível: o
 backup incremental do monitor só relê o que mudou; o custo pesa no
 primeiro backup e em pastas com muitos arquivos novos).
 
-**Situação.** A medição (14a) foi aprovada pelo usuário em 2026-12-11; a proposta do formato 4 (14b/14c) continua só proposta, sem aprovação.
+**Situação.** A medição (14a) foi aprovada pelo usuário em 2026-12-11. Em 2026-12-11 o usuário aprovou fazer a 14b antes da auditoria (R45) e o plano dela; o desenho final está no ADR-040, que corrige três pontos desta proposta: (a) o tamanho de cada pedaço continua legível por quem tem o conteúdo do pacote (o prefixo do envelope traz o tamanho em claro), então o ganho no R43 é parcial; (b) o mapa pedaço → pacote fica no repositório (`index\`), não no catálogo, porque as cópias precisam dele; (c) a 1.0.0-rc.1 recusa o formato 4 com a mensagem genérica de cabeçalho inválido.
 
 **Consequências.** Nada do aplicativo mudou na 14a. Job sob demanda
 `pacotes` no workflow de robustez. A decisão de fazer a 14b, e se antes
 da auditoria (R45), é do usuário.
+
+## ADR-040 --- Formato 4: pedaços em pacotes (Fase 14b, aceito)
+
+**Contexto.** ADR-039 (medição aprovada) e aprovação do usuário em
+2026-12-11 para fazer a 14b antes da auditoria (R45). Formato completo em
+REPOSITORY_FORMAT.md §15.
+
+**Decisões.**
+
+1.  **Envelope de cada pedaço igual ao do formato 3** (mesma chave,
+    mesmo contexto autenticado com o id do pedaço). O tamanho de cada
+    pedaço continua legível por quem tem o conteúdo do pacote; esconder
+    exigiria mudar o envelope e ampliar a auditoria. Ganho no R43
+    parcial: a listagem de arquivos só mostra pacotes de ~16 MiB.
+2.  **Mapa pedaço → pacote no repositório** (`index\`, envelope cifrado
+    com a chave de metadados), não no catálogo: as cópias e um computador
+    novo precisam dele. Pode ser refeito a partir do índice que cada
+    pacote leva no fim (`repo indice --refazer`).
+3.  **Nome do pacote = BLAKE3 do arquivo inteiro**: confere sem a senha
+    (cópias, inventário), como os manifests.
+4.  **Pacotes de 16 MiB**, valor fixo no cabeçalho (outro é recusado);
+    todos os pedaços em pacotes, inclusive os grandes (um caminho só).
+5.  **Mesma ordem segura de gravação** (temporário → flush → releitura
+    pelo mesmo handle e comparação → rename sem substituir), arquivo de
+    índice a cada 64 pacotes (~1 GiB) e antes do manifest: um backup
+    grande que cai no meio não perde o que já gravou.
+6.  **Coleta simples**: apaga só pacotes sem nenhum pedaço em uso, e
+    pacote fora do índice só depois de ler o índice dele e confirmar que
+    cada pedaço em uso também está num pacote indexado. Índice com
+    arquivo ilegível bloqueia a coleta. Reempacotar fica para a 14c.
+7.  **Só pela opção escondida** `repo init --formato 4` e **sem cópias
+    para destinos** até a 14c (recusado ao cadastrar e ao enviar, código
+    `destination.format_not_supported`). O aplicativo continua criando o
+    formato 3.
+8.  **Monitor**: vigia `packs\` e `index\`; pacote tocado é conferido com
+    a chave (`check_pack_file`), e pacote que não confere vira alerta.
+
+**Alternativas.** Índice só no catálogo (rejeitada: cópias sem índice);
+pacote nomeado por número aleatório (rejeitada: sem conferência sem
+chave); esconder o tamanho dos pedaços cifrando o prefixo (adiada:
+mudaria o envelope auditado); um arquivo de índice só, regravado a cada
+backup (rejeitada: regravar tudo a cada backup e mais estrago numa queda).
+
+**Riscos.** R136 (estrago maior: um setor ruim afeta vários arquivos);
+índice inteiro na memória (estimativa ~100 bytes por pedaço; o estresse
+da CI mede); a rc.1 recusa com mensagem genérica (NOTAS).
+
+**Situação.** Implementado na 14b e aprovado pelo usuário em 2026-12-11 (CI 48805380828 e Robustez 48789916242 verdes; medição em TESTING §26). Reempacotamento, cópias com pacotes e formato 4 como padrão ficam para a 14c, com aprovação própria.

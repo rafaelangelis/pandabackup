@@ -185,7 +185,8 @@ fn churn(rng: &mut Rng, src: &Path, round: u64) {
     }
 }
 
-fn setup(encrypted: bool, rng: &mut Rng) -> Lab {
+fn setup(format: u16, rng: &mut Rng) -> Lab {
+    let encrypted = format >= 3;
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().to_path_buf();
     let lab = Lab {
@@ -206,10 +207,10 @@ fn setup(encrypted: bool, rng: &mut Rng) -> Lab {
     // Um arquivo maior, para o backup e a restauração durarem mais.
     std::fs::write(lab.src.join("grande.bin"), rng.bytes(4_000_000)).unwrap();
     let mut init = vec!["repo", "init"];
-    if encrypted {
-        init.push("--kdf-minimo");
-    } else {
-        init.extend(["--formato", "2"]);
+    match format {
+        2 => init.extend(["--formato", "2"]),
+        4 => init.extend(["--kdf-minimo", "--formato", "4"]),
+        _ => init.push("--kdf-minimo"),
     }
     init.push(lab.repo_s());
     lab.ok(&init);
@@ -268,14 +269,11 @@ fn forget_long_ago(lab: &Lab, id: &str) {
     panda_engine::retention::forget(&cat, &o.repo, id, false, past).unwrap();
 }
 
-fn quedas(encrypted: bool) {
+fn quedas(format: u16) {
     let seed = seed();
-    eprintln!(
-        "quedas (formato {}): PANDA_QUEDAS_SEED={seed}",
-        if encrypted { 3 } else { 2 }
-    );
+    eprintln!("quedas (formato {format}): PANDA_QUEDAS_SEED={seed}");
     let mut rng = Rng(seed);
-    let lab = setup(encrypted, &mut rng);
+    let lab = setup(format, &mut rng);
     let src_s = lab.src.to_str().unwrap().to_owned();
     let backup = ["snapshot", "create", lab.repo_s(), "--dir", &src_s];
 
@@ -421,10 +419,15 @@ fn quedas(encrypted: bool) {
 
 #[test]
 fn quedas_sorteadas_no_formato_2() {
-    quedas(false);
+    quedas(2);
 }
 
 #[test]
 fn quedas_sorteadas_no_formato_3_cifrado() {
-    quedas(true);
+    quedas(3);
+}
+
+#[test]
+fn quedas_sorteadas_no_formato_4_pacotes() {
+    quedas(4);
 }

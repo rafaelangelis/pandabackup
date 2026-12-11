@@ -70,6 +70,10 @@ pub enum Kind {
     PasswordSlot,
     /// Formato 3: chave mestra cifrada pela chave de recuperação.
     RecoverySlot,
+    /// Formato 4: índice no fim de um pacote (pedaços do pacote).
+    PackIndex,
+    /// Formato 4: arquivo de `index\` (pacotes e seus pedaços).
+    RepoIndex,
 }
 
 impl Kind {
@@ -84,6 +88,8 @@ impl Kind {
             Self::Keyset => *b"PBKY",
             Self::PasswordSlot => *b"PBKP",
             Self::RecoverySlot => *b"PBKR",
+            Self::PackIndex => *b"PBPX",
+            Self::RepoIndex => *b"PBIX",
         }
     }
 
@@ -98,6 +104,8 @@ impl Kind {
             Self::Keyset => "chaves do repositório",
             Self::PasswordSlot => "arquivo da senha",
             Self::RecoverySlot => "arquivo da chave de recuperação",
+            Self::PackIndex => "índice do pacote",
+            Self::RepoIndex => "índice do repositório",
         }
     }
 
@@ -113,6 +121,8 @@ impl Kind {
             Self::Keyset => b"keyset",
             Self::PasswordSlot => b"password-slot",
             Self::RecoverySlot => b"recovery-slot",
+            Self::PackIndex => b"pack-index",
+            Self::RepoIndex => b"repo-index",
         }
     }
 }

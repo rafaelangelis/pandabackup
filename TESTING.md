@@ -1180,3 +1180,65 @@ Leitura dos resultados:
   nesta máquina ganhou, até ~30%). Fica descartado (ADR-038, decisão 4).
 - **A restauração não muda com pacotes**: o custo é o flush de cada
   arquivo do usuário restaurado (5,9 ms no C: da CI, 4,9 ms aqui).
+
+## 26. Fase 14b — formato 4 com pacotes (ADR-040)
+
+Testes novos (todos rodam na CI comum, salvo indicação):
+
+- `panda-repository` `tests_pack.rs` (12): backup e leitura pelos
+  pacotes; conteúdo igual reaproveitado sem pacote novo; queda em
+  **cada** ponto de `FaultPoint::ALL_PACKED` (14) nunca deixa snapshot
+  falso; pacote que não relê igual nunca é publicado; pedaços indexados
+  antes de uma queda reaproveitados no backup seguinte; pacote alterado
+  acusado pela verificação completa e pela conferência do arquivo
+  (monitor); índice perdido nunca faz a coleta apagar dados em uso e é
+  refeito; índice corrompido bloqueia a coleta até `repo indice
+  --refazer`; coleta remove só pacotes sem uso e mantém os snapshots
+  restantes inteiros; queda em cada ponto da coleta (`GC_PACKED`);
+  regras do cabeçalho do formato 4; índice de outro repositório recusado.
+- `pack.rs` (unitários): ida e volta e regras do índice do pacote e do
+  repositório; quantidades declaradas nunca alocam além da entrada;
+  rodapés e layouts inválidos recusados.
+- `panda-engine` `crash.rs`: o formato 4 entra na queda **de processo de
+  verdade** em todos os pontos.
+- `panda-cli` `quedas.rs`: `quedas_sorteadas_no_formato_4_pacotes`;
+  `pacotes.rs`: criar pela opção escondida, backup, restauração igual à
+  origem, índice apagado acusado e refeito, verificação completa com a
+  linha "Pacotes", destino recusado (`destination.format_not_supported`).
+- `panda-monitor`: caminhos de `packs\` e `index\` vigiados como os de
+  `objects\`.
+- `panda-fuzz`: alvo novo `repo_pack` (pacote e índice, sem e com chave:
+  o que é aceito tem de ser idêntico ao original); repositório de
+  exemplo dos fuzzers também no formato 4. Robustez: cargo-fuzz com
+  AddressSanitizer inclui o alvo.
+- Volta para a 1.0.0-rc.1 (manual, executável da rc.1 contra um
+  repositório formato 4 criado pela versão nova): recusa sem alterar
+  nada, com `repo.invalid_record` ("unknown field `packing`"); a versão
+  nova abre e verifica depois. Registrado em NOTAS_DA_VERSAO.
+
+### 26.1 Medição no produto (robustez, `estresse_formatos`)
+
+100 000 arquivos pequenos, mesmo teste (`muitos_arquivos`, release),
+runner `windows-latest`, repositório no disco C: (%TEMP%), formatos 3 e 4
+lado a lado no mesmo run (Robustez 48789916242, 2026-12-11):
+
+| Etapa | Formato 3 | Formato 4 | |
+|---|---|---|---|
+| backup completo | 1510,2 s, 337 MiB | **26,3 s**, 380 MiB | 57× mais rápido |
+| backup sem mudanças | 56,0 s, 367 MiB | 27,5 s, 376 MiB | 2× |
+| backup com 1000 mudanças | 75,9 s, 367 MiB | 34,9 s, 377 MiB | 2,2× |
+| verificação completa | 45,6 s, 201 MiB | 16,1 s, 210 MiB | 2,8× |
+| restauração completa | 879,4 s, 196 MiB | 709,6 s, 205 MiB | 1,2× |
+
+Leitura:
+
+- O ganho estimado na 14a se confirma no produto: o backup inicial de
+  muitos arquivos pequenos deixa de ser dominado por um flush e um
+  rename por pedaço.
+- **Memória**: +43 MiB no pico do backup com 100 000 pedaços (índice em
+  memória e pacote em montagem), dentro do teto do teste (2 GiB).
+- **Restauração** quase não muda (o custo é o flush de cada arquivo
+  restaurado, TESTING §25); continua o ponto lento com muitos arquivos
+  pequenos (R124).
+- Execuções da CI da 14b: CI 48789911751 (4 jobs verdes) e Robustez
+  48789916242 (todos os jobs verdes).

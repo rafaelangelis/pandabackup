@@ -7,7 +7,7 @@ use crate::format::{CommitRecord, Manifest};
 use crate::{Id, RepoError, RepoHeader, Repository};
 
 /// Todos os tipos de envelope.
-pub const KINDS: [Kind; 9] = [
+pub const KINDS: [Kind; 11] = [
     Kind::RepoHeader,
     Kind::Object,
     Kind::Manifest,
@@ -17,6 +17,8 @@ pub const KINDS: [Kind; 9] = [
     Kind::Keyset,
     Kind::PasswordSlot,
     Kind::RecoverySlot,
+    Kind::PackIndex,
+    Kind::RepoIndex,
 ];
 
 /// Cabeçalho `PANDA-REPOSITORY`.
@@ -67,4 +69,33 @@ pub fn envelopes(bytes: &[u8]) {
 pub fn codec_encode(plain: &[u8]) -> (u8, Vec<u8>) {
     let (c, stored) = crate::codec::encode(plain);
     (c, stored.into_owned())
+}
+
+/// Formato 4: pacote `id` lido com a chave (estrutura, BLAKE3, índice e
+/// pedaços autenticados).
+pub fn pack(
+    repo: &Repository,
+    id: Id,
+    bytes: &[u8],
+) -> Result<Vec<crate::pack::PackEntry>, RepoError> {
+    repo.open_pack(id, bytes)
+}
+
+/// Formato 4: conferência sem chave de um pacote chamado `name`.
+pub fn pack_keyless(name: &str, bytes: &[u8]) -> Result<(), RepoError> {
+    crate::pack::check_pack_bytes(name, bytes)
+}
+
+/// Formato 4: arquivo de `index\` chamado `id`.
+pub fn repo_index(
+    repo: &Repository,
+    id: Id,
+    bytes: &[u8],
+) -> Result<Vec<crate::pack::PackMeta>, RepoError> {
+    repo.decode_index_file(id, bytes)
+}
+
+/// Formato 4: envelope de um pedaço como está no pacote (sementes).
+pub fn packed_envelope(repo: &Repository, id: Id) -> Result<Vec<u8>, RepoError> {
+    repo.packed_envelope(id)
 }

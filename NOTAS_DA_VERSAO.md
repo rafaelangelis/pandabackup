@@ -1,5 +1,17 @@
 # PANDA BACKUP — notas da versão
 
+## Próxima versão (em desenvolvimento)
+
+- **Formato 4 (em teste)**: pedaços guardados em pacotes de ~16 MiB,
+  muito mais rápido para gravar pastas com muitos arquivos pequenos. Por
+  enquanto só pela opção escondida `repo init --formato 4`, e um
+  repositório nesse formato ainda não pode ser copiado para destinos. O
+  aplicativo continua criando repositórios no formato 3.
+- **Volta para a 1.0.0-rc.1**: ela não abre repositórios do formato 4 e
+  avisa com uma mensagem genérica ("cabeçalho com JSON inválido: unknown
+  field `packing`"), não "formato não suportado". Nada é alterado no
+  repositório; abra-o de novo com a versão nova.
+
 ## 1.0.0-rc.1 (versão candidata)
 
 Primeira versão candidata. Serve para testar o programa inteiro antes da

@@ -55,6 +55,32 @@ jobs:
           SEGUNDOS: ${{ inputs.fuzz_segundos || 300 }}
         run: scripts/robustez/fuzz.ps1 -Segundos $env:SEGUNDOS
 
+  # Fase 14b: o mesmo backup de 100 000 arquivos pequenos nos formatos 3
+  # (um arquivo por pedaço) e 4 (pacotes), lado a lado, no disco C: do
+  # runner (%TEMP%). Roda também com so_pacotes.
+  estresse_formatos:
+    name: Muitos arquivos no formato ${{ matrix.formato }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        formato: [3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Muitos arquivos (release; linhas MEDIDA)
+        env:
+          PANDA_ESTRESSE_FORMATO: ${{ matrix.formato }}
+        run: cargo test --release --locked -p panda-cli --test estresse -- --ignored --test-threads=1 --nocapture muitos_arquivos
+
   estresse:
     name: Estresse, quedas sorteadas e fuzzing estável
     if: ${{ !inputs.so_pacotes }}

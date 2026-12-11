@@ -16,12 +16,13 @@ use std::process::Command;
 
 const ENV_POINT: &str = "PANDA_TEST_CRASH_POINT";
 const ENV_BASE: &str = "PANDA_TEST_CRASH_BASE";
-/// Formato do repositório da rodada (2 = sem senha, 3 = cifrado).
+/// Formato do repositório da rodada (2 = sem senha, 3 = cifrado, 4 =
+/// cifrado com pacotes).
 const ENV_FORMAT: &str = "PANDA_TEST_CRASH_FORMAT";
 const PW: &str = "senha-das-quedas-123";
 
 fn creds(format: u16) -> Credentials {
-    if format == 3 {
+    if format >= 3 {
         Credentials::password(PW)
     } else {
         Credentials::None
@@ -70,21 +71,24 @@ fn crash_child() {
 #[test]
 fn crash_at_every_point_is_recovered() {
     let exe = std::env::current_exe().unwrap();
-    // Fase 7: todos os pontos no formato 2 e no formato 3 (cifrado).
+    // Fase 7: todos os pontos no formato 2 e no formato 3 (cifrado);
+    // Fase 14b: os do formato 4 (pacotes e índice no lugar dos objetos).
     for (format, point) in [2u16, 3]
         .into_iter()
         .flat_map(|f| FaultPoint::ALL.into_iter().map(move |p| (f, p)))
+        .chain(FaultPoint::ALL_PACKED.into_iter().map(|p| (4u16, p)))
     {
         let env = Env::new();
         let baseline = {
             let cat = env.catalog();
-            if format == 3 {
-                init_repository_encrypted(
+            if format >= 3 {
+                init_repository_encrypted_format(
                     &cat,
                     &env.repo_path(),
                     APP,
                     PW.as_bytes(),
                     KdfParams::FLOOR,
+                    format == 4,
                 )
                 .unwrap();
             } else {
@@ -136,7 +140,7 @@ fn crash_at_every_point_is_recovered() {
         }
         let v = o.repo.verify(VerifyLevel::Full).unwrap();
         assert!(v.is_ok(), "{point:?}: {v:?}");
-        if format == 3 {
+        if format >= 3 {
             // Nenhum nonce repetido, nem depois da queda.
             assert!(v.nonces_checked > 0, "{point:?}");
             let audit = o.repo.nonce_audit().unwrap();
@@ -180,8 +184,18 @@ fn crash_at_every_point_is_recovered() {
             plan.orphan_objects.iter().all(|x| !used.contains(&x.id)),
             "{point:?}: lista um objeto em uso"
         );
-        assert_eq!(plan.orphan_objects.len() as u64, v.orphan_objects);
-        if !point.is_after_commit() && point != FaultPoint::JournalWritten {
+        // Formato 4: a coleta lista pacotes (ver gc.rs), não pedaços; antes
+        // de o pacote ser publicado não sobra nada.
+        if format < 4 {
+            assert_eq!(plan.orphan_objects.len() as u64, v.orphan_objects);
+        }
+        let nothing_published = matches!(
+            point,
+            FaultPoint::JournalWritten
+                | FaultPoint::PackTempWritten
+                | FaultPoint::PackBeforePublish
+        );
+        if !point.is_after_commit() && !nothing_published {
             assert!(
                 !plan.orphan_objects.is_empty(),
                 "{point:?}: objetos do snapshot interrompido não listados"

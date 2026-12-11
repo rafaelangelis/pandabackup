@@ -83,3 +83,10 @@ path = "fuzz_targets/usn_records.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "repo_pack"
+path = "fuzz_targets/repo_pack.rs"
+test = false
+doc = false
+bench = false

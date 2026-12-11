@@ -31,6 +31,7 @@ fn todos_os_alvos_tem_teste() {
         "s3_listing",
         "text_inputs",
         "usn_records",
+        "repo_pack",
     ];
     let todos: Vec<&str> = targets::ALL.iter().map(|(n, _)| *n).collect();
     assert_eq!(todos, testados);
@@ -118,4 +119,8 @@ fn exportar_sementes() {
             std::fs::write(dir.join(format!("semente-{i}")), s).unwrap();
         }
     }
+}
+#[test]
+fn repo_pack() {
+    rodar("repo_pack");
 }

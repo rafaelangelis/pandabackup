@@ -482,32 +482,50 @@ mod tests {
         )
     }
 
+    /// Prazo do cliente nos testes: generoso, porque o runner da CI roda
+    /// muitos testes ao mesmo tempo. Os testes nunca esperam o servidor
+    /// sem antes saber que o cliente conectou: um cliente que falha faz o
+    /// teste falhar, em vez de deixá-lo preso em `accept` (o `main` da CI
+    /// estourou 90 minutos assim em 2026-12-11).
+    const CLIENT_WAIT: Duration = Duration::from_secs(30);
+
+    /// Cria a primeira instância (o nome já é nosso) e espera o cliente numa
+    /// thread à parte; devolve a instância conectada quando ele chegar.
+    fn serve_in_background(
+        l: &mut PipeListener,
+    ) -> std::thread::JoinHandle<Result<PipeConn, FsError>> {
+        let inst = l.listen().unwrap();
+        std::thread::spawn(move || inst.wait_for_client().map(|()| inst))
+    }
+
     #[test]
     fn a_client_talks_to_the_server_and_sees_its_pid() {
         let name = unique();
         let mut l = PipeListener::new(&name, &only_me_and_system()).unwrap();
-        let n2 = name.clone();
-        let client = std::thread::spawn(move || {
-            let mut c = PipeConn::connect(&n2, Duration::from_secs(5)).unwrap();
-            assert_eq!(c.server_pid().unwrap(), std::process::id());
-            c.write_all(b"oi").unwrap();
-            let mut back = [0u8; 5];
-            c.read_exact(&mut back).unwrap();
-            back
+        let waiting = serve_in_background(&mut l);
+        let mut c = PipeConn::connect(&name, CLIENT_WAIT).expect("o cliente não conectou");
+        let server = std::thread::spawn(move || {
+            let mut s = waiting.join().unwrap().unwrap();
+            let mut got = [0u8; 2];
+            s.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"oi");
+            let tok = s.client_token().unwrap();
+            assert_eq!(
+                tok.user().unwrap(),
+                crate::token::process_token().unwrap().user().unwrap()
+            );
+            assert_eq!(s.client_pid().unwrap(), std::process::id());
+            s.write_all(b"tchau").unwrap();
+            s.finish();
         });
-        let mut s = l.accept().unwrap();
-        let mut got = [0u8; 2];
-        s.read_exact(&mut got).unwrap();
-        assert_eq!(&got, b"oi");
-        let tok = s.client_token().unwrap();
-        assert_eq!(
-            tok.user().unwrap(),
-            crate::token::process_token().unwrap().user().unwrap()
-        );
-        assert_eq!(s.client_pid().unwrap(), std::process::id());
-        s.write_all(b"tchau").unwrap();
-        s.finish();
-        assert_eq!(&client.join().unwrap(), b"tchau");
+        assert_eq!(c.server_pid().unwrap(), std::process::id());
+        c.write_all(b"oi").unwrap();
+        let mut back = [0u8; 5];
+        // Se o servidor falhar, a instância fecha e a leitura dá erro.
+        let read = c.read_exact(&mut back);
+        server.join().unwrap();
+        read.unwrap();
+        assert_eq!(&back, b"tchau");
     }
 
     /// Cliente que conecta e não manda nada, ou que não lê a resposta: o
@@ -517,16 +535,29 @@ mod tests {
         let name = unique();
         let mut l = PipeListener::new(&name, &only_me_and_system()).unwrap();
         let n2 = name.clone();
+        let waiting = serve_in_background(&mut l);
         let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (connected, ready) = std::sync::mpsc::channel::<Result<(), FsError>>();
         let client = std::thread::spawn(move || {
-            let mut c = PipeConn::connect(&n2, Duration::from_secs(5)).unwrap();
+            let mut c = match PipeConn::connect(&n2, CLIENT_WAIT) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = connected.send(Err(e));
+                    return;
+                }
+            };
+            let _ = connected.send(Ok(()));
             // Fica calado até o servidor desistir de esperar.
             wait.recv().unwrap();
             c.write_all(b"oi").unwrap();
             // E nunca lê a resposta; só desconecta no fim do teste.
             wait.recv().ok();
         });
-        let mut s = l.accept().unwrap();
+        ready
+            .recv()
+            .expect("a thread do cliente morreu")
+            .expect("o cliente não conectou");
+        let mut s = waiting.join().unwrap().unwrap();
         // Mesma sessão do Windows que este processo (o cliente é ele).
         assert!(s.client_session().is_ok());
         let t = Instant::now();
@@ -548,12 +579,9 @@ mod tests {
     fn a_second_server_cannot_take_a_name_already_in_use() {
         let name = unique();
         let mut a = PipeListener::new(&name, &only_me_and_system()).unwrap();
-        let n2 = name.clone();
-        let t = std::thread::spawn(move || {
-            let _c = PipeConn::connect(&n2, Duration::from_secs(5)).unwrap();
-        });
-        let _conn = a.accept().unwrap();
-        t.join().unwrap();
+        let waiting = serve_in_background(&mut a);
+        let _c = PipeConn::connect(&name, CLIENT_WAIT).expect("o cliente não conectou");
+        let _conn = waiting.join().unwrap().unwrap();
         // A outra "primeira instância" com o mesmo nome é recusada.
         let mut b = PipeListener::new(&name, &only_me_and_system()).unwrap();
         assert!(b.accept().is_err());

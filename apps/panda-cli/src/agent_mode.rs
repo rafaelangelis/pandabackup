@@ -95,6 +95,14 @@ pub(crate) fn policy(ctx: &ChildContext, cmd: &Command) -> Result<Policy, Err> {
             RepoCmd::Abrir { .. } => ADMIN,
             RepoCmd::Verify { .. } | RepoCmd::List | RepoCmd::Estatisticas { .. } => USER,
             RepoCmd::Gc { .. } => ADMIN,
+            // Refazer o índice grava no repositório.
+            RepoCmd::Indice { refazer, .. } => {
+                if *refazer {
+                    ADMIN
+                } else {
+                    USER
+                }
+            }
             RepoCmd::Esquecer { desfazer, .. } => {
                 if *desfazer {
                     USER

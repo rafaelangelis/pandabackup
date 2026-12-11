@@ -379,7 +379,15 @@ fn sftp_auth(s: &SftpDetails, access: &DestAccess) -> Result<SftpAuth, EngineErr
 }
 
 /// Repositório sem criptografia (formatos 1 e 2) não vai para a rede.
+/// Formato 4 (pacotes, Fase 14b) ainda não vai para destino nenhum: as
+/// cópias com pacotes são a Fase 14c. Chamado ao cadastrar e a cada envio.
 fn refuse_unencrypted_on_network(header: &RepoHeader, medium: Medium) -> Result<(), EngineError> {
+    if header.is_packed() {
+        return Err(dest_err(
+            "destination.format_not_supported",
+            "repositório no formato 4 (pacotes, em teste) ainda não pode ser copiado para um destino; as cópias desse formato chegam numa próxima versão",
+        ));
+    }
     if medium == Medium::Network && !header.is_encrypted() {
         return Err(dest_err(
             "destination.unencrypted_network",

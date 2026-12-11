@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hasher};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -34,20 +34,37 @@ struct Lab {
     base: PathBuf,
     repo: PathBuf,
     src: PathBuf,
+    /// Formato do repositório (`PANDA_ESTRESSE_FORMATO`: 2 sem senha,
+    /// padrão; 3 cifrado; 4 cifrado com pacotes, Fase 14b).
+    format: u64,
 }
+
+/// Senha dos repositórios cifrados do estresse (só para o teste).
+const PW: &str = "senha-do-estresse-123";
 
 impl Lab {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().to_path_buf();
+        let format = env_num("PANDA_ESTRESSE_FORMATO", 2);
         let lab = Self {
             repo: base.join("repo"),
             src: base.join("origem"),
             base,
             _dir: dir,
+            format,
         };
         std::fs::create_dir_all(&lab.src).unwrap();
-        lab.ok("init", &["repo", "init", "--formato", "2", lab.repo_s()]);
+        eprintln!("MEDIDA formato do repositório: {format}");
+        let repo = lab.repo_s().to_owned();
+        match format {
+            2 => lab.ok("init", &["repo", "init", "--formato", "2", &repo]),
+            3 => lab.ok("init", &["repo", "init", "--kdf-minimo", &repo]),
+            _ => lab.ok(
+                "init",
+                &["repo", "init", "--kdf-minimo", "--formato", "4", &repo],
+            ),
+        };
         lab
     }
 
@@ -60,18 +77,30 @@ impl Lab {
     }
 
     fn spawn(&self, args: &[&str]) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_pandabackup-cli"))
-            .arg("--data-dir")
-            .arg(&self.base)
-            .args(["--vss", "nunca"])
+        let encrypted = self.format >= 3;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pandabackup-cli"));
+        c.arg("--data-dir").arg(&self.base).args(["--vss", "nunca"]);
+        if encrypted {
+            c.arg("--senha-stdin");
+        }
+        let mut child = c
             .args(args)
             .env_remove("PANDA_LOG")
             .env("PANDA_PERFIL", "1")
-            .stdin(Stdio::null())
+            .stdin(if encrypted {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap()
+            .unwrap();
+        if let Some(mut stdin) = child.stdin.take() {
+            // Uma senha por pergunta (o init pede duas vezes).
+            let _ = stdin.write_all(format!("{PW}\n{PW}\n").as_bytes());
+        }
+        child
     }
 
     /// Roda, mede (tempo e pico de memória) e devolve a saída.

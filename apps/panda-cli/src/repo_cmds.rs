@@ -32,8 +32,9 @@ pub enum RepoCmd {
         /// de calibrar ~1 s neste computador. Para testes.
         #[arg(long, hide = true)]
         kdf_minimo: bool,
-        /// Compatibilidade/testes: cria no formato 2, SEM criptografia.
-        #[arg(long, hide = true, value_parser = clap::value_parser!(u16).range(2..=2))]
+        /// Compatibilidade/testes: `2` cria no formato 2, SEM criptografia;
+        /// `4` cria no formato 4 (pedaços em pacotes, em teste: Fase 14b).
+        #[arg(long, hide = true, value_parser = parse_hidden_format)]
         formato: Option<u16>,
     },
     /// Abre um repositório que já existe (computador novo, catálogo
@@ -81,6 +82,17 @@ pub enum RepoCmd {
         /// Só mostra o que seria removido; nada é apagado.
         #[arg(long)]
         simular: bool,
+    },
+    /// Formato 4 (pacotes, em teste): mostra o índice do repositório; com
+    /// `--refazer`, refaz o índice lendo e conferindo cada pacote (índice
+    /// perdido ou corrompido). Pacote que não confere fica de fora e é
+    /// listado; nada é apagado.
+    #[command(hide = true)]
+    Indice {
+        /// Pasta do repositório.
+        repo: PathBuf,
+        #[arg(long)]
+        refazer: bool,
     },
     /// Regras de retenção: definir, mostrar, prévia e aplicar (marcar).
     #[command(subcommand)]
@@ -219,10 +231,16 @@ pub(crate) fn bytes_text(n: u64) -> String {
 }
 
 fn print_format(h: &RepoHeader) {
+    if h.is_packed() {
+        println!(
+            "Pedaços guardados em pacotes de ~16 MiB (formato 4, EM TESTE). Este repositório ainda não pode ser copiado para destinos."
+        );
+    }
     if h.is_encrypted() {
         if let Some(c) = &h.algorithms.chunking {
             println!(
-                "Formato 3: cifrado (XChaCha20-Poly1305), comprimido (Zstandard quando reduz), pedaços definidos pelo conteúdo (mínimo {}, médio {}, máximo {}).",
+                "Formato {}: cifrado (XChaCha20-Poly1305), comprimido (Zstandard quando reduz), pedaços definidos pelo conteúdo (mínimo {}, médio {}, máximo {}).",
+                h.format_version,
                 bytes_text(u64::from(c.min_size)),
                 bytes_text(u64::from(c.avg_size)),
                 bytes_text(u64::from(c.max_size))
@@ -586,6 +604,54 @@ pub fn run_repo(json: bool, dirs: &AppDirs, cmd: &RepoCmd) -> CmdResult {
             }
             Ok(ExitCode::SUCCESS)
         }
+        RepoCmd::Indice { repo, refazer } => {
+            let mut opened = open_repo(json, &cat, repo)?;
+            let err = |e: panda_repository::RepoError| (e.code(), e.to_string());
+            if *refazer {
+                let r = opened.repo.rebuild_index().map_err(err)?;
+                let _ = cat.record_audit(
+                    "repository.index_rebuilt",
+                    r.bad_packs.is_empty(),
+                    Some(opened.repo.id()),
+                );
+                if json {
+                    print_json(&r);
+                } else {
+                    println!(
+                        "Índice refeito: {} pacote(s), {} pedaço(s); {} arquivo(s) de índice gravado(s), {} antigo(s) apagado(s).",
+                        r.packs, r.chunks, r.index_files_written, r.index_files_removed
+                    );
+                    for b in &r.bad_packs {
+                        println!("Pacote que não confere (deixado de fora, não apagado): {b}");
+                    }
+                    for f in &r.unexpected_files {
+                        println!("Arquivo inesperado (nunca removido): {f}");
+                    }
+                }
+                return Ok(if r.bad_packs.is_empty() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                });
+            }
+            let st = opened.repo.index_status().map_err(err)?;
+            if json {
+                print_json(&st);
+            } else {
+                println!(
+                    "Índice: {} pacote(s), {} pedaço(s), {} arquivo(s) de índice.",
+                    st.packs, st.chunks, st.index_files
+                );
+                for p in &st.problems {
+                    println!("Arquivo do índice que não pôde ser usado: {p}");
+                }
+            }
+            Ok(if st.problems.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
         RepoCmd::Gc { repo, simular } => crate::retention_cmds::run_gc(json, &cat, repo, *simular),
         RepoCmd::Retencao(c) => crate::retention_cmds::run_retencao(json, &cat, c),
         RepoCmd::Esquecer {
@@ -690,6 +756,12 @@ fn print_verify(r: &VerifyReport) {
         "Objetos guardados: {} ({} bytes no disco)",
         r.stored_objects, r.stored_object_bytes
     );
+    if r.format_version >= 4 {
+        println!(
+            "Pacotes: {} no índice ({} bytes), {} arquivo(s) de índice; {} fora do índice ({} bytes; a coleta apaga)",
+            r.stored_packs, r.stored_pack_bytes, r.index_files, r.orphan_packs, r.orphan_pack_bytes
+        );
+    }
     if r.orphan_objects > 0 || r.orphan_manifests > 0 {
         println!(
             "Não referenciados por snapshot concluído (de operações interrompidas; não são apagados): {} objeto(s), {} bytes; {} manifest(s)",
@@ -1484,6 +1556,15 @@ fn print_restore(r: &RestoreReport) {
     }
 }
 
+/// `--formato` escondido: só 2 (sem cifra) ou 4 (pacotes).
+fn parse_hidden_format(s: &str) -> Result<u16, String> {
+    match s {
+        "2" => Ok(2),
+        "4" => Ok(4),
+        _ => Err("use 2 ou 4".into()),
+    }
+}
+
 /// `repo init` (aqui ou dentro do serviço).
 fn init_repo(
     json: bool,
@@ -1493,7 +1574,7 @@ fn init_repo(
     kdf_minimo: bool,
     formato: Option<u16>,
 ) -> CmdResult {
-    if formato.is_some() {
+    if formato == Some(2) {
         let out = panda_engine::init_repository(cat, repo, APP_VERSION).map_err(eng_err)?;
         if json {
             print_json(&out);
@@ -1508,9 +1589,15 @@ fn init_repo(
     }
     let password = crate::secrets::new_password()?;
     let (kdf, took) = kdf_params(kdf_minimo)?;
-    let made =
-        panda_engine::init_repository_encrypted(cat, repo, APP_VERSION, password.as_bytes(), kdf)
-            .map_err(eng_err)?;
+    let made = panda_engine::init_repository_encrypted_format(
+        cat,
+        repo,
+        APP_VERSION,
+        password.as_bytes(),
+        kdf,
+        formato == Some(4),
+    )
+    .map_err(eng_err)?;
     let (out, rk) = (&made.outcome, &made.recovery_key);
     // A partir daqui o repositório existe: nada pode impedir que a
     // chave de recuperação seja mostrada. Falhas viram avisos.

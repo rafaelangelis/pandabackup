@@ -306,11 +306,13 @@ fn repo_touch(path: &[u16], action: &str) -> Option<Option<String>> {
     let parts: Vec<&str> = text.split('\\').filter(|c| !c.is_empty()).collect();
     let first = parts.first().map(|c| c.to_ascii_lowercase());
     match (first.as_deref(), parts.len()) {
-        (Some("objects"), 3) => Some(Some(parts[2].to_owned())),
+        // Formato 4: pacotes no lugar dos objetos (o nome diz qual é qual
+        // pelo formato do repositório).
+        (Some("objects" | "packs"), 3) => Some(Some(parts[2].to_owned())),
         // A pasta de um prefixo "alterada" = um arquivo dentro dela mudou
         // (o aviso do arquivo vem junto); sumida ou renomeada = sincronizar.
-        (Some("objects"), 2) if action == "modified" => None,
-        (Some("objects" | "manifests" | "commits" | "keys"), _) => Some(None),
+        (Some("objects" | "packs"), 2) if action == "modified" => None,
+        (Some("objects" | "manifests" | "commits" | "keys" | "packs" | "index"), _) => Some(None),
         // Cabeçalho e chave do índice (formato 2); o lock muda sempre.
         (Some(name), 1)
             if name.eq_ignore_ascii_case(panda_repository::HEADER_FILE)
@@ -689,15 +691,25 @@ impl Runner<'_> {
         let touched = std::mem::take(&mut self.repos[r].touched);
         let mut bad = Vec::new();
         let mut retry = HashSet::new();
+        let packed = opened.repo.header().is_packed();
         for name in touched {
             let Some(id) = Id::parse(&name) else { continue };
-            match opened.repo.check_object_file(id) {
+            let checked = if packed {
+                opened.repo.check_pack_file(id)
+            } else {
+                opened.repo.check_object_file(id)
+            };
+            match checked {
                 // Sumiço: a sincronização já conferiu quem usa o objeto (a
                 // coleta apaga os que ninguém usa).
                 Ok(()) | Err(RepoError::ObjectMissing(_)) => {}
                 Err(RepoError::ObjectCorrupt(_)) => bad.push((
                     format!("objects\\{}\\{name}", &name[..2]),
                     "objeto alterado: o conteúdo não confere com o nome".to_owned(),
+                )),
+                Err(RepoError::PackCorrupt(_)) => bad.push((
+                    format!("packs\\{}\\{name}", &name[..2]),
+                    "pacote alterado: o conteúdo não confere com o nome ou com a chave".to_owned(),
                 )),
                 Err(e) => {
                     tracing::warn!(code = e.code(), "objeto ilegível agora; nova tentativa");
@@ -1325,5 +1337,32 @@ mod tests {
         assert_eq!(k, k2);
         // Surrogate isolado não quebra a chave.
         assert_eq!(key_of(&[0x61, 0xD800]).len(), 1);
+    }
+
+    #[test]
+    fn packs_and_index_files_are_watched_like_objects() {
+        let w = |p: &str, a: &str| repo_touch(&p.encode_utf16().collect::<Vec<_>>(), a);
+        let id = "ab".to_owned() + &"0".repeat(62);
+        // Arquivo de objeto ou de pacote: conferido pelo nome.
+        assert_eq!(
+            w(&format!("objects\\ab\\{id}"), "modified"),
+            Some(Some(id.clone()))
+        );
+        assert_eq!(
+            w(&format!("packs\\ab\\{id}"), "modified"),
+            Some(Some(id.clone()))
+        );
+        assert_eq!(
+            w(&format!("packs\\ab\\{id}"), "removed"),
+            Some(Some(id.clone()))
+        );
+        // Pasta de prefixo "alterada": o aviso do arquivo vem junto.
+        assert_eq!(w("packs\\ab", "modified"), None);
+        // Índice e pastas sumidas: sincronizar.
+        assert_eq!(w(&format!("index\\{id}"), "removed"), Some(None));
+        assert_eq!(w("packs\\ab", "removed"), Some(None));
+        // Criação não interessa; tmp e lock também não.
+        assert_eq!(w(&format!("packs\\ab\\{id}"), "added"), None);
+        assert_eq!(w("tmp\\x.tmp", "modified"), None);
     }
 }

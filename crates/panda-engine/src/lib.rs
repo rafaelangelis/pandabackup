@@ -216,13 +216,28 @@ pub fn init_repository_encrypted(
     password: &[u8],
     kdf: KdfParams,
 ) -> Result<EncryptedInit, EngineError> {
+    init_repository_encrypted_format(catalog, path, app_version, password, kdf, false)
+}
+
+/// Como [`init_repository_encrypted`]; `packed` cria no **formato 4**
+/// (pedaços em pacotes, Fase 14b; só pela opção escondida da CLI até a
+/// Fase 14c).
+pub fn init_repository_encrypted_format(
+    catalog: &Catalog,
+    path: &Path,
+    app_version: &str,
+    password: &[u8],
+    kdf: KdfParams,
+    packed: bool,
+) -> Result<EncryptedInit, EngineError> {
     let location = location_of(path)?;
     let params = ChunkParams {
         min: panda_repository::format::DEFAULT_CHUNK_MIN,
         avg: panda_repository::format::DEFAULT_CHUNK_AVG,
         max: panda_repository::format::DEFAULT_CHUNK_MAX,
     };
-    let (out, rk) = Repository::init_encrypted(path, app_version, params, password, kdf)?;
+    let (out, rk) =
+        Repository::init_encrypted_format(path, app_version, params, password, kdf, packed)?;
     let registered = catalog
         .upsert_repository(
             &out.header.repository_id,

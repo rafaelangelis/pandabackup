@@ -19,6 +19,15 @@
 //!
 //! Só arquivos com nome do padrão do repositório são apagados; qualquer
 //! outro é listado e deixado onde está.
+//!
+//! Formato 4 (Fase 14b): a unidade apagada é o **pacote**. Um pacote sai
+//! quando nenhum pedaço dele é usado (ou quando não está no índice: sobra
+//! de backup interrompido); pacote com algum pedaço em uso fica inteiro
+//! (reempacotar é a Fase 14c). Ordem: índice novo sem os pacotes que saem
+//! (gravado e relido) → índices antigos apagados → pacotes apagados.
+//! Queda no meio: pacote fora do índice (a próxima coleta apaga) ou o
+//! mesmo pacote em dois índices; nunca um pedaço em uso sem índice. Nos
+//! relatórios, "objetos" são os pacotes.
 
 use crate::envelope::Id;
 use crate::fault::FaultPoint;
@@ -97,6 +106,7 @@ impl Repository {
                 journals.len()
             ));
         }
+        blocked.extend(self.index_blocks_gc());
         let mut refs = HashSet::new();
         let mut mrefs = HashSet::new();
         let mut remaining: Vec<&String> = Vec::new();
@@ -187,7 +197,11 @@ impl Repository {
             ));
         }
 
-        // 3. Objetos e manifests sem uso.
+        // 3. Objetos (formato 4: pacotes) e manifests sem uso.
+        if self.packs().is_some() {
+            self.delete_unused_packs(refs, run)?;
+            return self.delete_unused_manifests(mrefs, run);
+        }
         let scan = self.scan_objects()?;
         run.unexpected_files = scan.unexpected;
         for (id, len) in scan.objects {
@@ -200,6 +214,14 @@ impl Repository {
             run.deleted_object_bytes += len;
             self.faults.hit(FaultPoint::GcObjectRemoved)?;
         }
+        self.delete_unused_manifests(mrefs, run)
+    }
+
+    fn delete_unused_manifests(
+        &mut self,
+        mrefs: &HashSet<Id>,
+        run: &mut GcRun,
+    ) -> Result<(), RepoError> {
         let (manifests, unexpected) = self.scan_manifests()?;
         run.unexpected_files.extend(unexpected);
         for (id, len) in manifests {
@@ -212,5 +234,113 @@ impl Repository {
             self.faults.hit(FaultPoint::GcManifestRemoved)?;
         }
         Ok(())
+    }
+}
+
+/// Formato 4: pacotes que ficam (algum pedaço em uso) e que saem (id,
+/// tamanho no disco): do índice sem nenhum pedaço em uso, ou no disco fora
+/// do índice.
+pub(crate) struct PackPlan {
+    pub(crate) keep: Vec<crate::pack::PackMeta>,
+    pub(crate) drop_indexed: Vec<(Id, u64)>,
+    pub(crate) drop_orphans: Vec<(Id, u64)>,
+    pub(crate) unexpected: Vec<String>,
+}
+
+impl Repository {
+    pub(crate) fn pack_plan(&self, refs: &HashSet<Id>) -> Result<PackPlan, RepoError> {
+        let scan = self.scan_packs()?;
+        let (_, mut unexpected) = self.scan_index_files()?;
+        unexpected.extend(scan.unexpected);
+        let mut plan = PackPlan {
+            keep: Vec::new(),
+            drop_indexed: Vec::new(),
+            drop_orphans: Vec::new(),
+            unexpected,
+        };
+        let Some(store) = self.packs() else {
+            return Ok(plan);
+        };
+        let on_disk: std::collections::HashMap<Id, u64> = scan.packs.iter().copied().collect();
+        for meta in &store.index.packs {
+            if meta.entries.iter().any(|e| refs.contains(&e.id)) {
+                plan.keep.push(meta.clone());
+            } else if let Some(&len) = on_disk.get(&meta.id) {
+                plan.drop_indexed.push((meta.id, len));
+            } else {
+                // Já sumiu do disco: só sai do índice.
+                plan.drop_indexed.push((meta.id, 0));
+            }
+        }
+        for (id, len) in scan.packs {
+            if store.index.contains_pack(id) {
+                continue;
+            }
+            // Fora do índice: só sai se o próprio índice do pacote (lido e
+            // autenticado) mostra que cada pedaço dele em uso também está
+            // num pacote do índice que existe no disco (cópia de um pacote
+            // que caiu antes de ser indexado). Um índice perdido nunca faz
+            // a coleta apagar dados em uso.
+            let label = format!("{}\\{id}", crate::pack::PACKS_DIR);
+            match crate::read_file(&self.pack_path(id), crate::pack::MAX_PACK_BYTES, "pacote")
+                .and_then(|b| self.open_pack(id, &b))
+            {
+                Ok(entries)
+                    if entries.iter().all(|e| {
+                        !refs.contains(&e.id)
+                            || store
+                                .index
+                                .locate(e.id)
+                                .is_some_and(|(m, _)| on_disk.contains_key(&m.id))
+                    }) =>
+                {
+                    plan.drop_orphans.push((id, len));
+                }
+                Ok(_) => plan.unexpected.push(format!(
+                    "{label} (fora do índice, com pedaços em uso: refaça o índice)"
+                )),
+                Err(e @ (RepoError::Io { .. } | RepoError::Fs(_))) => return Err(e),
+                Err(e) => plan
+                    .unexpected
+                    .push(format!("{label} (fora do índice e não confere: {e})")),
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Formato 4: índice com arquivos que não puderam ser usados impede a
+    /// coleta (não se sabe onde estão os pedaços deles).
+    pub(crate) fn index_blocks_gc(&self) -> Option<String> {
+        let problems = self.packs().map_or(0, |s| s.index.problems.len());
+        (problems > 0).then(|| {
+            format!(
+                "{problems} arquivo(s) do índice do repositório não puderam ser usados; refaça o índice (repo indice --refazer)"
+            )
+        })
+    }
+
+    fn delete_unused_packs(
+        &mut self,
+        refs: &HashSet<Id>,
+        run: &mut GcRun,
+    ) -> Result<(), RepoError> {
+        let plan = self.pack_plan(refs)?;
+        run.unexpected_files = plan.unexpected;
+        run.kept_objects = plan.keep.len() as u64;
+        if !plan.drop_indexed.is_empty() {
+            self.replace_index(&plan.keep)?;
+        }
+        for (id, len) in plan.drop_indexed.into_iter().chain(plan.drop_orphans) {
+            let path = self.pack_path(id);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(RepoError::io("apagar pacote", e)),
+            }
+            run.deleted_objects += 1;
+            run.deleted_object_bytes += len;
+            self.faults.hit(FaultPoint::GcObjectRemoved)?;
+        }
+        self.reload_index()
     }
 }

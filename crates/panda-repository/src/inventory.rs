@@ -15,6 +15,7 @@
 //! dados. Commits publicados depois da listagem ficam para o próximo envio.
 
 use crate::envelope::{self, Kind};
+use crate::pack::{INDEX_DIR, PACKS_DIR};
 use crate::{
     COMMITS_DIR, HEADER_FILE, KEY_FILE, KEYS_DIR, KEYSET_FILE, MANIFESTS_DIR, OBJECTS_DIR,
     PASSWORD_FILE, RECOVERY_FILE, RepoError, RepoHeader, format,
@@ -36,6 +37,10 @@ pub enum FileClass {
     Object,
     Manifest,
     Commit,
+    /// Formato 4: pacote de pedaços (nome = BLAKE3 do arquivo).
+    Pack,
+    /// Formato 4: arquivo de `index\` (nome = BLAKE3 do envelope).
+    Index,
 }
 
 impl FileClass {
@@ -52,9 +57,10 @@ impl FileClass {
             Self::Keyset => Kind::Keyset,
             Self::PasswordSlot => Kind::PasswordSlot,
             Self::RecoverySlot => Kind::RecoverySlot,
-            Self::Object => Kind::Object,
+            Self::Object | Self::Pack => Kind::Object,
             Self::Manifest => Kind::Manifest,
             Self::Commit => Kind::Commit,
+            Self::Index => Kind::RepoIndex,
         }
     }
 
@@ -70,6 +76,8 @@ impl FileClass {
             Self::Object => 16 * 1024 * 1024,
             Self::Manifest => format::MAX_MANIFEST_BYTES,
             Self::Commit => format::MAX_RECORD_BYTES,
+            Self::Pack => crate::pack::MAX_PACK_BYTES,
+            Self::Index => crate::pack::MAX_INDEX_FILE_BYTES,
         }
     }
 }
@@ -95,6 +103,9 @@ pub struct Inventory {
     pub manifests: Vec<RepoFile>,
     /// Registros de commit listados **antes** de objetos e manifests.
     pub commits: Vec<RepoFile>,
+    /// Formato 4: pacotes e arquivos de `index\`.
+    pub packs: Vec<RepoFile>,
+    pub index: Vec<RepoFile>,
     /// Itens que não são do repositório (nome fora do padrão, pasta onde
     /// deveria haver arquivo, link). Não são copiados; quem chama avisa.
     pub foreign: Vec<String>,
@@ -127,6 +138,10 @@ pub fn classify(rel: &str) -> Option<FileClass> {
         [OBJECTS_DIR, d, n] if is_hex(d, 2) && is_hex(n, 64) && n.starts_with(d) => {
             Some(FileClass::Object)
         }
+        [PACKS_DIR, d, n] if is_hex(d, 2) && is_hex(n, 64) && n.starts_with(d) => {
+            Some(FileClass::Pack)
+        }
+        [INDEX_DIR, n] if is_hex(n, 64) => Some(FileClass::Index),
         _ => None,
     }
 }
@@ -198,6 +213,37 @@ pub fn inventory_observed(root: &Path, between: impl FnOnce()) -> Result<Invento
         inv.objects.extend(files);
     }
     inv.objects.sort_by(|a, b| a.rel.cmp(&b.rel));
+    // Formato 4 (as pastas só existem nele).
+    if root.join(INDEX_DIR).is_dir() {
+        inv.index = list_flat(
+            root,
+            INDEX_DIR,
+            FileClass::Index,
+            |n| is_hex(n, 64),
+            &mut inv.foreign,
+        )?;
+    }
+    let packs_dir = root.join(PACKS_DIR);
+    if packs_dir.is_dir() {
+        crate::refuse_reparse(&packs_dir)?;
+        for e in crate::read_dir(&packs_dir)? {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ft = e.file_type().map_err(|e| RepoError::io("ler packs", e))?;
+            if !(ft.is_dir() && !ft.is_symlink() && is_hex(&name, 2)) {
+                inv.foreign.push(format!("{PACKS_DIR}/{name}"));
+                continue;
+            }
+            let prefix = name.clone();
+            inv.packs.extend(list_flat(
+                root,
+                &format!("{PACKS_DIR}/{name}"),
+                FileClass::Pack,
+                |n| is_hex(n, 64) && n.starts_with(&prefix),
+                &mut inv.foreign,
+            )?);
+        }
+        inv.packs.sort_by(|a, b| a.rel.cmp(&b.rel));
+    }
     Ok(inv)
 }
 
@@ -258,14 +304,20 @@ fn list_flat(
 /// a chave): só a verificação completa confere.
 pub fn check_file(header: &RepoHeader, file: &RepoFile, bytes: &[u8]) -> Result<(), RepoError> {
     let kind = file.class.kind();
+    if file.class == FileClass::Pack {
+        let name = file.rel.rsplit('/').next().unwrap_or_default();
+        return crate::pack::check_pack_bytes(name, bytes);
+    }
     let encrypted = header.is_encrypted()
         && matches!(
             file.class,
-            FileClass::Object | FileClass::Manifest | FileClass::Commit
+            FileClass::Object | FileClass::Manifest | FileClass::Commit | FileClass::Index
         );
     if encrypted {
         let view = envelope::parse_encrypted(kind, bytes)?;
-        if matches!(file.class, FileClass::Manifest) && !file.rel.ends_with(&view.id.to_hex()) {
+        if matches!(file.class, FileClass::Manifest | FileClass::Index)
+            && !file.rel.ends_with(&view.id.to_hex())
+        {
             return Err(RepoError::ObjectCorrupt(format!(
                 "{}: nome não confere com o conteúdo",
                 file.rel
@@ -302,6 +354,10 @@ mod tests {
             (format!("manifests/{h}"), Some(FileClass::Manifest)),
             (format!("commits/{snap}"), Some(FileClass::Commit)),
             (format!("objects/ab/{h}"), Some(FileClass::Object)),
+            (format!("packs/ab/{h}"), Some(FileClass::Pack)),
+            (format!("index/{h}"), Some(FileClass::Index)),
+            (format!("packs/cd/{h}"), None),
+            (format!("index/ab/{h}"), None),
             // Fora do padrão.
             (format!("objects/cd/{h}"), None),
             (format!("objects/AB/{h}"), None),

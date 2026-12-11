@@ -39,6 +39,7 @@ pub mod format;
 pub mod fuzzing;
 mod gc;
 pub mod inventory;
+pub mod pack;
 pub mod progress;
 mod verify;
 mod writer;
@@ -132,6 +133,11 @@ pub enum RepoError {
     ObjectCorrupt(String),
     #[error("o objeto {0} não existe no repositório")]
     ObjectMissing(String),
+    /// Formato 4: pacote (ou arquivo de índice) que não confere.
+    #[error("pacote ou índice do repositório corrompido: {0}")]
+    PackCorrupt(String),
+    #[error("este repositório não guarda os pedaços em pacotes (formato {0})")]
+    NotPacked(u16),
     #[error("a releitura após a gravação falhou ({0}); o snapshot não foi concluído")]
     VerifyAfterWrite(&'static str),
     #[error("caminho de entrada inválido: {0}")]
@@ -230,6 +236,8 @@ impl RepoError {
             Self::Fs(_) | Self::Io { .. } => "repo.io_error",
             Self::ObjectCorrupt(_) => "repo.object_corrupt",
             Self::ObjectMissing(_) => "repo.object_missing",
+            Self::PackCorrupt(_) => "repo.pack_corrupt",
+            Self::NotPacked(_) => "repo.not_packed",
             Self::VerifyAfterWrite(_) => "repo.verify_after_write_failed",
             Self::InvalidEntryPath(_) => "repo.invalid_entry_path",
             Self::DuplicatePath(_) => "repo.duplicate_path",
@@ -286,6 +294,9 @@ pub struct RepoPaths {
     pub journal: PathBuf,
     pub tmp: PathBuf,
     pub keys: PathBuf,
+    /// Formato 4: pacotes e índice do repositório.
+    pub packs: PathBuf,
+    pub index: PathBuf,
     pub keyset: PathBuf,
     pub password_slot: PathBuf,
     pub recovery_slot: PathBuf,
@@ -304,6 +315,8 @@ impl RepoPaths {
             journal: root.join(JOURNAL_DIR),
             tmp: root.join(TMP_DIR),
             keys: root.join(KEYS_DIR),
+            packs: root.join(pack::PACKS_DIR),
+            index: root.join(pack::INDEX_DIR),
             keyset: root.join(KEYS_DIR).join(KEYSET_FILE),
             password_slot: root.join(KEYS_DIR).join(PASSWORD_FILE),
             recovery_slot: root.join(KEYS_DIR).join(RECOVERY_FILE),
@@ -390,6 +403,8 @@ pub struct Repository {
     keyset: Option<panda_crypto::Keyset>,
     /// BLAKE3 do arquivo de cabeçalho (liga o keyset ao cabeçalho).
     header_hash: [u8; 32],
+    /// Formato 4: índice dos pacotes e pacote em montagem.
+    packs: Option<pack::PackStore>,
     _lock: FileLock,
     faults: Faults,
 }
@@ -604,7 +619,7 @@ impl Repository {
             repository_id: uuid::Uuid::new_v4().to_string(),
             created_at: now_utc(),
             created_by_app_version: app_version.into(),
-            stability: if format_version == format::REPO_FORMAT_V3 {
+            stability: if format_version >= format::REPO_FORMAT_V3 {
                 format::STABILITY_ENCRYPTED.into()
             } else {
                 format::STABILITY_EXPERIMENTAL.into()
@@ -686,6 +701,19 @@ impl Repository {
         password: &[u8],
         kdf: KdfParams,
     ) -> Result<(InitOutcome, RecoveryKey), RepoError> {
+        Self::init_encrypted_format(root, app_version, params, password, kdf, false)
+    }
+
+    /// Como [`init_encrypted`](Self::init_encrypted); `packed` cria no
+    /// **formato 4** (pedaços em pacotes, Fase 14b).
+    pub fn init_encrypted_format(
+        root: &Path,
+        app_version: &str,
+        params: ChunkParams,
+        password: &[u8],
+        kdf: KdfParams,
+        packed: bool,
+    ) -> Result<(InitOutcome, RecoveryKey), RepoError> {
         params.validate().map_err(RepoError::InvalidChunkParams)?;
         check_password(password)?;
         kdf.validate().map_err(crypto_err)?;
@@ -696,12 +724,30 @@ impl Repository {
             Err(e) => return Err(RepoError::io("criar pasta das chaves", e)),
         }
         refuse_reparse(&paths.keys)?;
+        if packed {
+            for dir in [&paths.packs, &paths.index] {
+                match std::fs::create_dir(dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(RepoError::io("criar pasta de pacotes", e)),
+                }
+                refuse_reparse(dir)?;
+            }
+        }
 
-        let header = Self::new_header(
-            app_version,
-            format::REPO_FORMAT_V3,
-            format::Algorithms::v3(params.min, params.avg, params.max),
-        );
+        let header = if packed {
+            Self::new_header(
+                app_version,
+                format::REPO_FORMAT_V4,
+                format::Algorithms::v4(params.min, params.avg, params.max),
+            )
+        } else {
+            Self::new_header(
+                app_version,
+                format::REPO_FORMAT_V3,
+                format::Algorithms::v3(params.min, params.avg, params.max),
+            )
+        };
         header.validate()?;
         let json = to_json(&header, "cabeçalho")?;
         let (header_bytes, _) = envelope::seal(Kind::RepoHeader, &json);
@@ -921,10 +967,22 @@ impl Repository {
                 return Err(RepoError::MissingDir(name));
             }
         }
+        if header.is_packed() {
+            for (dir, name) in [
+                (&paths.packs, pack::PACKS_DIR),
+                (&paths.index, pack::INDEX_DIR),
+            ] {
+                refuse_reparse(dir)?;
+                if !dir.is_dir() {
+                    return Err(RepoError::MissingDir(name));
+                }
+            }
+        }
         refuse_reparse(&paths.tmp)?;
         if !paths.tmp.is_dir() {
             std::fs::create_dir(&paths.tmp).map_err(|e| RepoError::io("recriar tmp", e))?;
         }
+        let packed = header.is_packed();
         let mut repo = Self {
             paths,
             header,
@@ -933,10 +991,21 @@ impl Repository {
             master,
             keyset,
             header_hash,
+            packs: None,
             _lock: lock,
             faults: Faults::default(),
         };
         let report = repo.recover()?;
+        if packed {
+            let index = repo.load_index()?;
+            if !index.problems.is_empty() {
+                tracing::error!(
+                    problems = index.problems.len(),
+                    "arquivos do índice do repositório não puderam ser usados"
+                );
+            }
+            repo.packs = Some(pack::PackStore::new(index));
+        }
         Ok((repo, report))
     }
 
@@ -1348,6 +1417,9 @@ impl Repository {
     /// Lê um objeto (pedaço de conteúdo) conferindo o envelope, o
     /// identificador e o tamanho esperado. Devolve só o conteúdo.
     pub fn read_object(&self, id: Id, len: u32) -> Result<Vec<u8>, RepoError> {
+        if self.packs.is_some() {
+            return self.read_packed(id, len);
+        }
         let path = self.paths.object(id);
         let bytes = read_file(&path, self.object_file_limit(len), "objeto")?;
         self.decode_object(id, len, &bytes)
@@ -1358,6 +1430,9 @@ impl Repository {
     /// (Fase 11: arquivo tocado no repositório enquanto o monitor vigia).
     /// Sumiu: `ObjectMissing`; não confere: `ObjectCorrupt`.
     pub fn check_object_file(&self, id: Id) -> Result<(), RepoError> {
+        if self.packs.is_some() {
+            return self.check_packed_chunk(id);
+        }
         let max = self.segment_rule().max();
         let path = self.paths.object(id);
         // Outros erros de leitura (arquivo preso por outro programa) voltam
@@ -1532,7 +1607,9 @@ fn is_empty_or_incomplete_init(paths: &RepoPaths) -> Result<bool, RepoError> {
             }
             return Ok(false);
         }
-        let known = DATA_DIRS.contains(&name.as_ref());
+        let known = DATA_DIRS.contains(&name.as_ref())
+            || name == pack::PACKS_DIR
+            || name == pack::INDEX_DIR;
         if !(known && ft.is_dir() && read_dir(&entry.path())?.is_empty()) {
             return Ok(false);
         }
@@ -1660,3 +1737,5 @@ mod tests_cdc;
 mod tests_crypto;
 #[cfg(test)]
 mod tests_gc;
+#[cfg(test)]
+mod tests_pack;

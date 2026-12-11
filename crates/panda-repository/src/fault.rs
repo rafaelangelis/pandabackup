@@ -31,6 +31,18 @@ pub enum FaultPoint {
     GcObjectRemoved,
     /// Coleta de lixo: um manifest sem uso apagado.
     GcManifestRemoved,
+    /// Formato 4: pacote gravado no temporário, antes do flush.
+    PackTempWritten,
+    /// Formato 4: pacote com flush, antes de ser promovido.
+    PackBeforePublish,
+    /// Formato 4: pacote promovido, ainda fora do índice.
+    PackPublished,
+    IndexTempWritten,
+    IndexBeforePublish,
+    /// Formato 4: arquivo de índice publicado (antes do manifest).
+    IndexPublished,
+    /// Formato 4, coleta: índice novo gravado, antigos ainda presentes.
+    GcIndexWritten,
 }
 
 impl FaultPoint {
@@ -47,6 +59,34 @@ impl FaultPoint {
         Self::CommitBeforePublish,
         Self::CommitPublished,
         Self::JournalCleared,
+    ];
+
+    /// Pontos do protocolo de commit no formato 4 (pacotes e índice no
+    /// lugar dos objetos).
+    pub const ALL_PACKED: [Self; 14] = [
+        Self::JournalWritten,
+        Self::PackTempWritten,
+        Self::PackBeforePublish,
+        Self::PackPublished,
+        Self::IndexTempWritten,
+        Self::IndexBeforePublish,
+        Self::IndexPublished,
+        Self::ManifestTempWritten,
+        Self::ManifestBeforePublish,
+        Self::ManifestPublished,
+        Self::CommitTempWritten,
+        Self::CommitBeforePublish,
+        Self::CommitPublished,
+        Self::JournalCleared,
+    ];
+
+    /// Coleta de lixo no formato 4 (o ponto de objeto apagado vale para
+    /// pacote apagado).
+    pub const GC_PACKED: [Self; 4] = [
+        Self::GcCommitRemoved,
+        Self::GcIndexWritten,
+        Self::GcObjectRemoved,
+        Self::GcManifestRemoved,
     ];
 
     /// Pontos da coleta de lixo (só a coleta passa por eles).
@@ -72,13 +112,21 @@ impl FaultPoint {
             Self::GcCommitRemoved => "gc_commit_removed",
             Self::GcObjectRemoved => "gc_object_removed",
             Self::GcManifestRemoved => "gc_manifest_removed",
+            Self::PackTempWritten => "pack_temp_written",
+            Self::PackBeforePublish => "pack_before_publish",
+            Self::PackPublished => "pack_published",
+            Self::IndexTempWritten => "index_temp_written",
+            Self::IndexBeforePublish => "index_before_publish",
+            Self::IndexPublished => "index_published",
+            Self::GcIndexWritten => "gc_index_written",
         }
     }
 
     pub fn from_name(s: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
-            .chain(Self::GC)
+            .chain(Self::ALL_PACKED)
+            .chain(Self::GC_PACKED)
             .find(|p| p.name() == s)
     }
 
@@ -101,7 +149,8 @@ pub enum FaultAction {
     /// destrutores nem fechar nada de forma ordenada (simula uma queda).
     /// Usa `exit` e não `abort` para não abrir o relatório de erro do Windows.
     Crash,
-    /// Só em [`FaultPoint::ObjectTempWritten`]: troca um byte do que foi
+    /// Só em [`FaultPoint::ObjectTempWritten`] e
+    /// [`FaultPoint::PackTempWritten`]: troca um byte do que foi
     /// relido do temporário (simula o arquivo não guardar o que foi
     /// gravado). Fase 13e: a conferência precisa recusar antes de publicar.
     CorruptReadBack,

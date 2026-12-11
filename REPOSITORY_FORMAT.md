@@ -1274,3 +1274,122 @@ o 1º. Depois, com o binário da 9c:
   3 snapshots, restauração idêntica.
 - Senha de teste procurada em todos os arquivos de dados das três pastas:
   nenhuma ocorrência.
+
+## 15. Formato 4 (Fase 14b) — pedaços em pacotes (EM TESTE)
+
+Formato 3 com os pedaços guardados em **pacotes** de ~16 MiB em vez de um
+arquivo por pedaço (ADR-039: a prova de conceito mediu 2,5 → 0,009 ms por
+pedaço pequeno aqui e 10,1 → 0,012 ms no disco lento da CI; ADR-040).
+Na Fase 14b ele só é criado pela opção escondida `repo init --formato 4`
+e **não pode ser copiado para destinos** (`destination.format_not_supported`);
+o aplicativo continua criando repositórios no formato 3 até a Fase 14c
+(coleta com reempacotamento e cópias).
+
+### 15.1 O que muda em relação ao formato 3
+
+- Cabeçalho: `formatVersion: 4`, algoritmos do formato 3 mais
+  `packing: {"format": "panda-pack-v1", "targetSize": 16777216}`. O
+  tamanho alvo é fixo (outro valor é recusado).
+- Pastas novas `packs\` e `index\`. `objects\` existe e fica vazia
+  (qualquer coisa nela é "inesperada").
+- **A cifra de cada pedaço não muda**: o envelope de um pedaço dentro do
+  pacote é byte a byte o objeto do formato 3 (§12.4: mesma chave de
+  dados, mesmo contexto autenticado com o id do pedaço). Manifests,
+  commits, journal e chaves não mudam.
+- Dois tipos novos de envelope cifrado (chave de metadados, id 0):
+  `PBPX` (índice do pacote, contexto `pack-index`) e `PBIX` (arquivo de
+  `index\`, contexto `repo-index`).
+
+### 15.2 Pacote (`packs\xx\<64 hex>`)
+
+```text
+offset   tamanho  campo
+0        4        magic "PBPK"
+4        2        versão do pacote, u16 LE (= 1)
+6        2        reservado (= 0)
+8        ...      envelopes dos pedaços (§12.4), um depois do outro
+I        n        índice do pacote: envelope PBPX; nome lógico
+                  autenticado = BLAKE3 hex dos bytes [0, I)
+I+n      8        I, u64 LE
+I+n+8    4        n, u32 LE
+I+n+12   4        magic "PBPT"
+```
+
+- **Nome = BLAKE3 do arquivo inteiro**: confere sem a senha (cópias,
+  inventário), como os manifests.
+- Índice do pacote (conteúdo, antes da compressão e da cifra):
+  `versão u16 (= 1) ‖ reservado u16 ‖ quantidade u32 ‖ entradas`, cada
+  uma `id do pedaço (32) ‖ posição u64 ‖ tamanho do envelope u32`. As
+  entradas cobrem `[8, I)` em ordem, sem buraco nem sobreposição, sem id
+  repetido; cada envelope tem pelo menos o tamanho de um envelope vazio.
+- O pacote fecha quando passa de 16 MiB; um pedaço que não cabe no que
+  falta abre o próximo (pedaço grande vai sozinho). Limite de leitura:
+  64 MiB.
+
+### 15.3 Índice do repositório (`index\<64 hex>`)
+
+Envelope `PBIX` (nome do arquivo = BLAKE3 do envelope, nome lógico
+autenticado `index`) com `versão u16 (= 1) ‖ reservado u16 ‖ quantidade
+de pacotes u32` e, por pacote, `id (32) ‖ tamanho do arquivo u64 ‖
+quantidade u32 ‖ entradas` (mesma forma de §15.2; o tamanho tem de caber
+os pedaços, o índice do pacote e o rodapé). É o mapa pedaço → pacote,
+lido inteiro ao abrir o repositório (estimativa: ~100 bytes de memória por pedaço; o estresse da CI mede o pico).
+O mesmo pacote em mais de um arquivo é permitido (vale o primeiro);
+arquivo que não autentica ou não confere não impede a abertura: os
+pedaços dele ficam ausentes, a verificação acusa `index.corrupt` e a
+coleta não roda até `repo indice --refazer`, que lê e confere cada
+pacote com a chave e regrava o índice (os arquivos antigos só são
+apagados depois dos novos gravados e relidos).
+
+### 15.4 Ordem de gravação e quedas
+
+Pedaço → pacote em montagem (memória). Pacote cheio, ou no fim do
+snapshot: temporário em `tmp\` → flush → releitura **pelo mesmo
+handle** e comparação byte a byte (ADR-038) → rename sem substituir. A
+cada 64 pacotes (~1 GiB) e antes do manifest: arquivo de `index\` com
+os pacotes ainda não indexados (gravado e relido). Depois: manifest →
+commit, como no formato 3.
+
+| Queda em | Fica no disco | Depois |
+|---|---|---|
+| antes do rename do pacote | temporário | a abertura limpa `tmp\` |
+| pacote publicado, fora do índice | pacote órfão | a coleta apaga (lendo o índice do próprio pacote, §15.5) |
+| índice publicado, antes do commit | pedaços indexados sem snapshot | o próximo backup reaproveita; a coleta apaga o pacote se ninguém usar |
+| depois do commit | snapshot concluído | — |
+
+Pontos de falha: `pack_temp_written`, `pack_before_publish`,
+`pack_published`, `index_temp_written`, `index_before_publish`,
+`index_published`, mais os do manifest e do commit (`FaultPoint::ALL_PACKED`).
+
+### 15.5 Coleta de lixo
+
+A unidade apagada é o **pacote** (nos relatórios, "objetos" são pacotes):
+
+- pacote do índice sem nenhum pedaço em uso: sai do índice (índice novo
+  gravado e relido → índices antigos apagados → pacote apagado);
+- pacote fora do índice: só é apagado se o índice **do próprio pacote**
+  (lido e autenticado) mostra que cada pedaço dele em uso também está
+  num pacote do índice que existe. Senão fica e é listado — um índice
+  perdido nunca faz a coleta apagar dados em uso;
+- pacote com algum pedaço em uso fica inteiro (reempacotar é a Fase 14c).
+
+Ponto de falha novo: `gc_index_written` (`FaultPoint::GC_PACKED`).
+
+### 15.6 O que fica visível sem a senha
+
+Como §12.6, menos o tamanho de cada objeto **na listagem de arquivos**:
+quem só lista a pasta (provedor de nuvem, cópia) vê pacotes de ~16 MiB.
+**Quem tem o conteúdo dos pacotes ainda consegue ler o tamanho de cada
+pedaço** (o prefixo de cada envelope, §12.4, traz o tamanho do selado em
+claro). Esconder isso exigiria mudar o envelope; não foi feito para não
+ampliar a auditoria (ADR-040). O ganho no R43 é parcial.
+
+### 15.7 Compatibilidade
+
+- Formatos 1, 2 e 3: inalterados, sem conversão.
+- Esta versão lê e grava os formatos 3 e 4. A versão 1.0.0-rc.1 (e
+  anteriores) **recusa** abrir o formato 4, mas com a mensagem genérica
+  de cabeçalho inválido (campo `packing` desconhecido), não "formato não
+  suportado"; não há como corrigir versões já distribuídas.
+- Catálogo: sem migração (o formato fica em `repositories.format_version`;
+  a trava contra rebaixamento compara o número).
