@@ -1367,3 +1367,64 @@ faltando daria 0xC0000135).
 (`Write-Host` vai para o fluxo de informação, que `2>&1` não pega);
 `queda-de-energia-vm.ps1` passou a usar `*>&1`. A aprovação de cada rodada
 (pelo código de saída) não dependia disso.
+
+## 29. Destino S3 imutável na AWS de verdade (Fase 11b, R89)
+
+Executado em 2026-12-12 numa conta AWS do usuário criada para o teste,
+com a CLI da 1.0.0-rc.3 e dados de teste (pasta temporária, `--data-dir`).
+Até aqui o Object Lock só tinha sido provado no SeaweedFS da CI.
+
+**Preparo (feito pelo AWS CLI com o acesso do dono da conta, via
+`aws login`).** Bucket `pandabackup-teste-2881` em `us-east-2`, criado com
+Object Lock (versionamento ligado junto), retenção padrão **COMPLIANCE de 1
+dia** e acesso público bloqueado. Usuário IAM só para o teste, com política
+em linha limitada ao bucket: listar, ler (inclusive versões), gravar, ler e
+estender a trava, e **apagar objetos e versões**. Essa última permissão foi
+dada de propósito: assim, a recusa só pode vir da trava, não da falta de
+permissão (a dúvida da revisão interna no R89). Sem
+`s3:BypassGovernanceRetention`.
+
+| Passo | Resultado |
+|---|---|
+| `destino adicionar --imutavel-dias 30` (o bucket tem 1) | recusado: `destination.not_immutable`, "objeto de prova ficou bloqueado só até …; o mínimo pedido é 30 dia(s)" |
+| `destino adicionar --imutavel-dias 1` | cadastrado; prova no cadastro: `mode` COMPLIANCE, `credentialCanDelete` true (aviso mostrado no `destino listar`) |
+| `destino enviar` | 8 arquivos (1 074 560 bytes), "tudo na cópia travado até pelo menos 14/12/2026 00:24:02 (trava de 8 versões estendida agora)" |
+| `destino verificar` (sem senha) | cópia íntegra |
+| `destino historico` | "8 novo(s)", "Nada gravado por cima nem apagado." |
+| `destino recuperar` (computador novo, sem cadastro) | 8 arquivos, completa; `repo verify --full` OK; restauração igual à origem (30 arquivos, SHA-256) |
+
+**Provas com o acesso de administrador da conta** (`AccountFullAccessRole`),
+num pacote da cópia travado até 2026-12-14T03:24:02Z:
+
+- apagar a versão: `AccessDenied ... because object protected by object lock`;
+- encurtar a trava para dali a 1 hora: a mesma recusa;
+- trocar para GOVERNANCE com `--bypass-governance-retention`: a mesma recusa;
+- depois das tentativas: trava e conteúdo iguais.
+
+**Ataque simulado (administrador).** O administrador gravou 5 000 bytes
+aleatórios **por cima** do mesmo pacote (nova versão) e pôs uma marca de
+exclusão num arquivo do índice.
+
+- `destino historico`: código 2, "1 GRAVADO(S) POR CIMA, 1 APAGADO(S)", com
+  o comando para baixar a cópia de antes (`--em "2026-12-12T15:26:51Z"`).
+- `destino verificar`: código 2, "o pacote está na cópia com tamanho
+  diferente"; lembra que as versões anteriores continuam no bucket.
+- `destino recuperar --em "2026-12-12T15:26:51Z"`: 8 arquivos, completa;
+  `repo verify --full` OK; restauração igual à origem (30 arquivos).
+
+Uma primeira tentativa com `--em "2026-12-12 12:24"` (minuto do envio, hora
+local) baixou um ponto **anterior** ao fim do envio e corretamente não achou
+repositório (`repo.not_a_repository`): o `--em` sugerido pelo `historico` é
+o certo.
+
+**Limpeza.** A chave e o usuário IAM de teste foram apagados no mesmo dia.
+O bucket só pode ser esvaziado depois de 2026-12-14T03:24Z (COMPLIANCE).
+
+**Observações para depois (não bloqueiam):**
+
+- a AWS diferencia a recusa da trava ("because object protected by object
+  lock") da falta de permissão; a prova do cadastro aceita qualquer 403
+  (R89). Dá para exigir, além do 403, que a extensão da trava funcione e
+  que encurtar seja recusado, sem depender do texto da mensagem;
+- a saída de texto da CLI chama o destino S3 de "(pasta de rede)", porque o
+  meio gravado é `network`. É só um rótulo.

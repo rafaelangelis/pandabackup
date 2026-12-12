@@ -146,8 +146,11 @@ linha do tempo (`destino historico`); migração 0012, sem dependências
 novas. **Aprovada** (2026-12-07), com as 11 decisões do relatório final
 (recomendações seguidas): GOVERNANCE só se a chave do app não contornar;
 exceção dos dois `DELETE` no objeto de prova; extensão de todas as
-versões (a fatia de chave antiga fica travada, R87). Validação em serviço
-real (AWS) pendente de conta do usuário.
+versões (a fatia de chave antiga fica travada, R87). **Validada na AWS
+S3** em 2026-12-12 (TESTING §29): cadastro, envio, trava estendida,
+recuperação num computador novo, administrador da conta sem conseguir
+apagar nem encurtar a trava, ataque detectado e cópia de antes dele
+restaurada. Outros provedores (B2, R2, Wasabi) não testados (R89).
 
 ## Fase "Agente" --- Serviço Windows
 
