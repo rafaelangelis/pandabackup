@@ -1,5 +1,5 @@
 ﻿# Confere que nenhum executável do instalador depende do Visual C++
-# Redistributable (R130). Num Windows limpo não existe vcruntime140.dll nem
+# Redistributable (R142). Num Windows limpo não existe vcruntime140.dll nem
 # msvcp140.dll: a CLI (que também é o serviço) e a bandeja não abriam
 # (0xC0000135, visto na VM do R122). O runtime vai dentro dos executáveis
 # (.cargo/config.toml, +crt-static; o app Tauri pelo tauri-build). O UCRT

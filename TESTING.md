@@ -913,7 +913,7 @@ de tela de verdade (NVDA/Narrador).
 | Quedas sorteadas (`apps/panda-cli/tests/quedas.rs`, toda suíte) | o executável real da CLI encerrado com `TerminateProcess` num instante sorteado de um backup, de uma coleta de lixo (snapshot esquecido fora da janela) ou de uma restauração; depois de cada queda: verificação completa, nenhum snapshot pela metade, todo concluído restaura a pasta exata do momento dele, restauração interrompida nunca publica o destino, próximo backup funciona; formatos 2 e 3; 6 rodadas por formato (60 no job; `PANDA_QUEDAS`, `PANDA_QUEDAS_SEED`) |
 | Estresse (`apps/panda-cli/tests/estresse.rs`, job de robustez, release) | 100 000 arquivos (completo, sem mudança, 1 000 mudanças, verificação, restauração igual); arquivo de 5 GiB esparso com marcas em volta de 2³² (restaurado igual byte a byte); 300 snapshots (listar, verificar, coleta simulada, restaurar o mais antigo); monitor + backups + coleta + verificação ao mesmo tempo (cada comando termina bem ou recusa por ocupado; no fim, verificação completa e toda versão concluída restaura). Linhas `MEDIDA` com tempo e pico de memória; teto conferido: 2 GiB por processo |
 | Disco cheio (`scripts/robustez/disco-cheio.ps1`, só CI) | repositório num disco virtual de 96 MB com 160 MB de origem: o backup falha (nunca "concluído"), verificação completa passa, nada pela metade; com menos dados o backup volta (com coleta se preciso) e restaura igual; restauração para o disco cheio falha sem publicar o destino |
-| Queda de energia real (`scripts/robustez/queda-de-energia-vm.ps1`, manual) | VM Hyper-V desligada "na tomada" em instantes sorteados durante backups contínuos; depois de religar, verificação completa e cada snapshot concluído igual a um estado gravado (com flush) antes de um backup. **Não executado** (R122) |
+| Queda de energia real (`scripts/robustez/queda-de-energia-vm.ps1`, manual) | VM Hyper-V desligada "na tomada" em instantes sorteados durante backups contínuos; depois de religar, verificação completa e cada snapshot concluído igual a um estado gravado (com flush) antes de um backup. **Executado** em 2026-12-11/12: 75 quedas, nenhuma falha (§28) |
 | Memória (`panda-fs-windows`, `process.rs`) | pico de memória do próprio processo conhecido e crescendo com 64 MiB alocados |
 
 **Resultados nesta máquina** (2026-12-10; Windows 10, MSVC):
@@ -1023,7 +1023,7 @@ a versão nova, instala a **anterior** sem o serviço; ela abre o catálogo
 
 **O que fica manual antes da 1.0** (roteiro): instalador com interface
 (R130), rollback com migração de catálogo (sem versão anterior publicada
-até a 1.0), queda de energia em VM (R122), S3 imutável na AWS (R89,
+até a 1.0), S3 imutável na AWS (R89,
 Fase 11b), assinatura com certificado real (R125).
 
 **Testes novos da revisão de segurança e das correções (13c):**
@@ -1303,3 +1303,67 @@ variação entre rodadas de ±20%):
 
 O índice compacto não mudou o tempo do formato 4 em relação à 14b (26,3 s
 no backup completo, dentro da variação).
+
+## 28. Queda de energia de verdade em VM (R122) e runtime do Visual C++ (R142)
+
+Executado nesta máquina de desenvolvimento em 2026-12-11/12, a pedido do
+usuário, com `scripts/robustez/executar-r122.ps1` (elevado; cria a VM com
+`criar-vm-queda.ps1` e chama `queda-de-energia-vm.ps1`). A CLI testada é a
+da **1.0.0-rc.2 publicada** (prefixo do SHA-256 `857BCB2F4D490359`).
+
+**Ambiente.** VM Hyper-V de geração 2, sem placa de rede, 4 GB e 4
+processadores, com Windows 11 Enterprise Evaluation 24H2 (10.0.26100)
+aplicado direto no disco virtual (ISO oficial, SHA-256 `755a90d4…`),
+sem checkpoints; o hospedeiro corta a VM com `Stop-VM -TurnOff` (é como
+puxar a tomada) em um instante sorteado entre 5 e 90 s depois que o laço de
+backups começa. Cada rodada: muda 15 dos 300 arquivos da origem, grava o
+estado esperado com flush **antes** do backup e faz snapshot sem parar até
+o corte; depois de religar, `repo verify --full`, nenhum snapshot que não
+seja `committed` ou `failed`, e cada snapshot concluído ainda não conferido
+(mais o último) restaurado e comparado, por SHA-256 de cada arquivo, com
+os estados gravados. Repositórios cifrados (`--kdf-minimo`, senha pela
+entrada padrão).
+
+| | Formato 4 (padrão) | Formato 3 |
+|---|---|---|
+| quedas de energia | 50 | 25 |
+| falhas | **0** | **0** |
+| snapshots concluídos ao fim | 535 | 230 |
+| snapshots marcados `failed` (cortados no meio) | 9 | 12 |
+| restaurações conferidas (soma das rodadas) | 584 | 253 |
+| cortes | 5–89 s depois do início | 5–89 s |
+| duração | 19h33 → 01h29 | 01h29 → 03h47 |
+
+Todo snapshot concluído restaurou exatamente um dos estados gravados; a
+verificação completa passou depois de cada queda; os snapshots cortados no
+meio ficaram como `failed`, nunca pela metade. Logs (fora do repositório):
+`F:\panda-r122\formato-4\queda-de-energia.log`,
+`formato-3\queda-de-energia.log` e `executar-r122.log` (transcrição com a
+saída do convidado em cada rodada).
+
+**Defeito achado (R142).** Na VM limpa, a CLI da rc.2 não abriu: código
+`-1073741515` (0xC0000135, DLL não encontrada). O Windows 11 sem o Visual C++
+Redistributable não tem `vcruntime140.dll`, e a CLI e a bandeja a
+importavam (o app da janela não: o tauri-build já embute o runtime). Para o
+teste seguir, o roteiro copiou a DLL do hospedeiro para junto da CLI
+(`CLI com vcruntime140.dll ao lado: 0|pandabackup-cli 1.0.0-rc.2`). Corrigido
+em `main` 6ef40d8: `+crt-static` em `.cargo/config.toml` e
+`scripts/instalador/conferir-dll.ps1` no `gerar.ps1`, que recusa o
+instalador se algum executável importar vcruntime/msvcp. CI 48892614659 e
+48901023148: o instalador atual e o de uma versão acima saem sem nenhuma
+DLL do Visual C++ Redistributable; o conferidor recusa a CLI da rc.2
+(`PROIBIDA pandabackup-cli.exe: VCRUNTIME140.dll`).
+
+**Confirmado na VM limpa (2026-12-12, `testar-rc3.ps1`, log
+`F:\panda-r122\testar-rc3.log`):** com a CLI e a bandeja da 1.0.0-rc.3
+sozinhas numa pasta nova, sem `vcruntime140.dll` no System32 nem ao lado,
+`--version` respondeu `1.0.0-rc.3` (código 0); repositório cifrado criado,
+snapshot, `repo verify --full` e restauração deram código 0, e os 20
+arquivos restaurados são iguais aos originais (SHA-256). A bandeja carregou
+e saiu com código 0 (a sessão remota não tem área de trabalho; uma DLL
+faltando daria 0xC0000135).
+
+**Ajuste do roteiro.** O log de cada rodada saía sem a saída do convidado
+(`Write-Host` vai para o fluxo de informação, que `2>&1` não pega);
+`queda-de-energia-vm.ps1` passou a usar `*>&1`. A aprovação de cada rodada
+(pelo código de saída) não dependia disso.

@@ -92,7 +92,7 @@ $codigo = $LASTEXITCODE
 Pop-Location
 if ($codigo -ne 0) { Falha "tauri build terminou com código $codigo" }
 
-Write-Host '== Conferindo que nada depende do Visual C++ Redistributable (R130)'
+Write-Host '== Conferindo que nada depende do Visual C++ Redistributable (R142)'
 $exes = @((Join-Path $raiz 'target\release\panda-backup.exe'))
 foreach ($n in 'pandabackup-cli', 'pandabackup-bandeja') { $exes += Join-Path $bin "$n-$triple.exe" }
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'conferir-dll.ps1') @exes

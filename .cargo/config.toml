@@ -5,7 +5,7 @@ PERL = { value = 'C:\Strawberry\perl\bin\perl.exe', force = false }
 # Tipos TypeScript gerados pelo ts-rs (ADR-009) vão para o frontend.
 TS_RS_EXPORT_DIR = { value = "apps/desktop/src/bindings", relative = true }
 
-# R130: o C runtime (vcruntime140.dll) entra dentro dos executáveis. Sem
+# R142: o C runtime (vcruntime140.dll) entra dentro dos executáveis. Sem
 # isto, a CLI (que também é o serviço) e a bandeja não abrem num Windows sem o
 # Visual C++ Redistributable (visto na VM limpa do R122: 0xC0000135). O app
 # Tauri já fazia o mesmo pelo tauri-build. scripts/instalador/conferir-dll.ps1

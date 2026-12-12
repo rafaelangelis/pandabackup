@@ -1,6 +1,10 @@
 # PANDA BACKUP — notas da versão
 
-## Próxima versão (em desenvolvimento)
+## 1.0.0-rc.3 (versão candidata)
+
+Terceira versão candidata, só com correções. Nenhum formato muda: os
+repositórios e o catálogo da rc.2 continuam como estão. Para atualizar,
+basta rodar o instalador novo por cima.
 
 ### Correção: Windows sem o Visual C++ Redistributable
 
