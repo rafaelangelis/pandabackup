@@ -11,12 +11,18 @@
 # disco já existem. A senha da conta da VM é sorteada e gravada em
 # <Pasta>\vm-senha.txt (VM descartável, sem rede). Depois de pronta, rode
 # queda-de-energia-vm.ps1 com -Credencial (ver executar-r122.ps1).
+#
+# -LoginAutomatico (R130, teste do instalador com interface): a conta de
+# teste entra sozinha a cada inicialização e a tela nunca bloqueia, para
+# existir uma área de trabalho onde as janelas aparecem.
 param(
     [Parameter(Mandatory = $true)][string]$Iso,
     [Parameter(Mandatory = $true)][string]$Pasta,
     [string]$VM = 'PandaQueda',
     [int]$MemoriaGB = 4,
     [int]$Processadores = 4,
+    [string]$NomeComputador = 'PANDAQUEDA',
+    [switch]$LoginAutomatico,
     [switch]$Confirmo
 )
 $ErrorActionPreference = 'Stop'
@@ -47,7 +53,12 @@ try {
     $imagens = Get-WindowsImage -ImagePath $wim
     $escolhida = $imagens | Where-Object { $_.ImageName -match 'Enterprise' } | Select-Object -First 1
     if (-not $escolhida) { $escolhida = $imagens | Select-Object -First 1 }
-    Log "imagem: $($escolhida.ImageName) (índice $($escolhida.ImageIndex))"
+    # Idioma da imagem: o unattend usa o mesmo (uma imagem pt-BR não tem o
+    # pacote en-US) e o nome local do grupo de administradores muda.
+    $idioma = @((Get-WindowsImage -ImagePath $wim -Index $escolhida.ImageIndex).Languages)[0]
+    if (-not $idioma) { $idioma = 'en-US' }
+    $grupoAdm = if ($idioma -eq 'pt-BR') { 'Administradores' } else { 'Administrators' }
+    Log "imagem: $($escolhida.ImageName) (índice $($escolhida.ImageIndex), idioma $idioma)"
 
     New-VHD -Path $vhdx -SizeBytes 64GB -Dynamic | Out-Null
     $disco = Mount-VHD -Path $vhdx -Passthru | Get-Disk
@@ -66,19 +77,30 @@ try {
         & "$env:SystemRoot\System32\bcdboot.exe" "${W}:\Windows" /s "${S}:" /f UEFI | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "bcdboot falhou ($LASTEXITCODE)" }
 
+        $autoLogon = ''
+        if ($LoginAutomatico) {
+            $autoLogon = @"
+      <AutoLogon>
+        <Enabled>true</Enabled>
+        <LogonCount>9999</LogonCount>
+        <Username>panda</Username>
+        <Password><Value>$senha</Value><PlainText>true</PlainText></Password>
+      </AutoLogon>
+"@
+        }
         $xml = @"
 <?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="specialize">
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <ComputerName>PANDAQUEDA</ComputerName>
+      <ComputerName>$NomeComputador</ComputerName>
     </component>
   </settings>
   <settings pass="oobeSystem">
     <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <InputLocale>0416:00010416</InputLocale>
-      <SystemLocale>en-US</SystemLocale>
-      <UILanguage>en-US</UILanguage>
+      <SystemLocale>$idioma</SystemLocale>
+      <UILanguage>$idioma</UILanguage>
       <UserLocale>pt-BR</UserLocale>
     </component>
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
@@ -94,12 +116,12 @@ try {
         <LocalAccounts>
           <LocalAccount wcm:action="add">
             <Name>panda</Name>
-            <Group>Administrators</Group>
+            <Group>$grupoAdm</Group>
             <Password><Value>$senha</Value><PlainText>true</PlainText></Password>
           </LocalAccount>
         </LocalAccounts>
       </UserAccounts>
-      <TimeZone>E. South America Standard Time</TimeZone>
+$autoLogon      <TimeZone>E. South America Standard Time</TimeZone>
     </component>
   </settings>
 </unattend>
@@ -133,6 +155,15 @@ $info = Invoke-Command -Session $s {
     powercfg /change standby-timeout-ac 0 | Out-Null
     powercfg /change hibernate-timeout-ac 0 | Out-Null
     powercfg /hibernate off | Out-Null
+    if ($using:LoginAutomatico) {
+        # Tela sempre ligada e sem bloqueio: as janelas do teste precisam
+        # de uma área de trabalho ativa.
+        powercfg /change monitor-timeout-ac 0 | Out-Null
+        $p = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization'
+        New-Item -Path $p -Force | Out-Null
+        Set-ItemProperty -Path $p -Name NoLockScreen -Value 1 -Type DWord
+        Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name InactivityTimeoutSecs -Value 0 -Type DWord
+    }
     $os = Get-CimInstance Win32_OperatingSystem
     [pscustomobject]@{
         Windows    = "$($os.Caption) $($os.Version)"
