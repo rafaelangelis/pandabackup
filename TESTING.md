@@ -999,7 +999,7 @@ CI; **Robustez** = `robustez.yml` (diário às 05:00 UTC e sob pedido);
 | §9 Dependências auditadas | CI (`cargo-deny`, `pnpm audit --prod`) | licenças, vulnerabilidades e origens |
 | §9 Logs sem segredos | Suíte | §10 "Logs", "CLI (ponta a ponta)" |
 | §9 Formato e migrações documentados | Suíte (checksums congelados, fixtures de fases antigas) | DATABASE.md §8.4, REPOSITORY_FORMAT.md, `docs/MIGRACAO_E_ROLLBACK.md` |
-| §9 Instalador/atualizador | Instalador; **Manual** (interface, R130) | §21; rollback para a versão anterior (passo 7 do teste) |
+| §9 Instalador/atualizador | Instalador; **Manual** (interface, R130; executado numa VM em §30) | §21; rollback para a versão anterior (passo 7 do teste) |
 | §9 Restore drill | Instalador (ensaio); **Manual** (AWS, Fase 11b) | abaixo; `docs/usuario/perdi-o-computador.md` |
 | Serviço do Windows | Agente | §11–§13 |
 | Interface | Suíte (frontend) | §10 "Interface", §14–§17 |
@@ -1428,3 +1428,80 @@ O bucket só pode ser esvaziado depois de 2026-12-14T03:24Z (COMPLIANCE).
   que encurtar seja recusado, sem depender do texto da mensagem;
 - a saída de texto da CLI chama o destino S3 de "(pasta de rede)", porque o
   meio gravado é `network`. É só um rótulo.
+
+## 30. Instalador com interface numa VM limpa (R130)
+
+Executado em 2026-12-12, a pedido do usuário, com
+`scripts/instalador/interface/executar-r130.ps1` (elevado, no hospedeiro).
+O instalador testado é o **da 1.0.0-rc.3 publicada** (SHA-256
+`7eafe4e9…fc4565f`, igual ao da release); para a atualização, um instalador
+`1.0.0-rc.99` gerado só para o teste (numa cópia descartável do código com
+a versão trocada à mão; `gerar.ps1 -Versao` é só da CI).
+
+**Ambiente.** VM Hyper-V de geração 2, sem placa de rede, criada por
+`criar-vm-queda.ps1 -LoginAutomatico` com o **Windows 11 Enterprise
+Evaluation 26H2 em português** (10.0.26300, ISO oficial
+`29BD7592…D76C09`), sem o Visual C++ Redistributable. Login automático
+numa conta administradora comum; um ponto de restauração "limpa" logo
+depois da primeira inicialização.
+
+**Como roda.** Para cada cenário o hospedeiro grava uma tarefa agendada
+na sessão da área de trabalho da VM, que roda o piloto
+`scripts/instalador/interface/guiar.ps1`. O piloto abre o instalador ou o
+desinstalador como uma pessoa faria e lê as janelas pelas mensagens do
+Windows (texto de cada controle, estado das caixas e opções, botões
+habilitados). Clica só no que a regra do cenário manda; tira foto da tela
+e da janela a cada mudança; uma janela não esperada que fique mais de 30 s
+na tela, com botão habilitado, é anotada e fechada (nenhuma apareceu).
+Depois de cada cenário o hospedeiro confere pelo PowerShell Direct:
+versão no registro e na CLI, pasta do programa, atalho no menu Iniciar,
+serviço, pastas de dados e repositório.
+
+| Cenário (roteiro manual §A) | Resultado | O que apareceu / estado depois |
+|---|---|---|
+| UAC (A1) | OK | dois cliques no instalador abriram o pedido de administrador (`consent.exe`); nada instalado |
+| Instalação nova (A1) | OK | textos em português sem caractere trocado; pergunta do serviço → Sim; página final com "Executar" e "Criar atalho"; app abriu ("Bem-vindo ao PANDA BACKUP"); rc.3 no registro e na CLI, serviço `Running`, atalho no menu |
+| Primeiro uso (A2) | OK | `repo init` cifrado, snapshot de 25 arquivos, `agente adotar`, `agente status` = rodando/adotado (código 0 em todos) |
+| Desinstalar com backups entregues (A3) | OK | "A desinstalação foi cancelada e nada foi removido… Configurações > Serviço > Devolver ao meu usuário"; página "Desinstalação Abortada"; programa, serviço e repositório intactos |
+| Atualizar (A4) | OK | página "já instalado" com a opção padrão "Desinstalar antes de instalar"; sem a janela de desinstalação cancelada; rc.99 no registro e na CLI, serviço `Running`, repositório presente |
+| Versão anterior por cima (A5) | OK | "Já está instalada uma versão mais nova… (1.0.0-rc.99)… (1.0.0-rc.3)"; nada mudou |
+| App aberto (A8) | OK | "PANDA BACKUP está aberto! Clique OK para fechar ele."; o instalador fechou o app e seguiu |
+| Devolver e desinstalar (A7) | OK | `agente devolver`; a caixa do cache diz que backups, catálogo, chaves e configurações nunca são apagados; janela final diz onde os dados ficaram; programa removido, dados do usuário, do serviço e repositório mantidos |
+| Reinstalar (A7) | OK | pergunta do serviço → Não; `snapshot list` mostra o repositório e o snapshot de antes |
+| Instalar sem o serviço (A6, VM limpa de novo) | OK | pergunta do serviço → Não; termina sem erro; app abriu; serviço não instalado |
+
+Resultado completo fora do repositório: `F:\panda-r130\executar-r130.log`
+(transcrição), `F:\panda-r130\saida\<cenário>\` (`passos.txt`,
+`comandos.txt`, `estado.txt`, fotos `tela-NN.png`/`janela-NN.png`). Nove
+cenários passaram na rodada de 19h05 a 19h35; o de UAC, repetido sozinho
+às 22h35 (ver abaixo).
+
+**Ajustes do roteiro ao longo das rodadas** (nenhum mudou o produto):
+
+- a automação da interface do Windows (UI Automation) via os botões do
+  instalador como texto e não clicava; o piloto passou a usar as
+  mensagens do Windows (`WM_GETTEXT`, `BM_GETCHECK`, `BN_CLICKED`);
+- o desinstalador se copia para a pasta temporária e roda como `Un`; o
+  piloto e a limpeza entre cenários passaram a conhecê-lo;
+- uma janela de transição vazia do instalador era tomada por janela não
+  esperada; a regra passou a exigir botão habilitado e 30 s seguidos;
+- logo depois de voltar ao ponto "limpa", a 1ª tentativa de rodar a tarefa
+  agendada fica em `0x41303` mesmo com o relógio acertado, e a 2ª roda; e
+  o piloto leva até ~8 min para começar (compilação e antivírus). O
+  hospedeiro confere se a tarefa começou e tenta de novo, e espera até 20
+  min por cenário;
+- a primeira VM usava a ISO de avaliação 24H2 de 2024, **vencida**: o
+  Windows desligava sozinho a cada hora e derrubava a rodada. Trocada pela
+  26H2 em português; `criar-vm-queda.ps1` passou a usar o idioma da
+  imagem no `unattend.xml` (grupo "Administradores" em pt-BR).
+
+**Observações de texto (não bloqueiam; mudar só com aprovação):**
+
+- durante a cópia aparece por um instante, em inglês, "Size:101 Kb
+  Files:1 Folders:" (o `${GetSize}` do modelo NSIS do Tauri);
+- o título das janelas do instalador termina com um espaço ("Instalação do
+  PANDA BACKUP ");
+- a mensagem de app aberto é a padrão do Tauri, informal ("…para fechar
+  ele.");
+- na página "Desinstalação Abortada" só "Cancelar" fica habilitado
+  (comportamento padrão do NSIS); fecha normalmente.

@@ -12,6 +12,11 @@ o `.sha256` ao lado). Sem certificado de assinatura, o SmartScreen avisa:
 
 ## A. Instalador com interface (R130)
 
+Automatizado numa VM Hyper-V por
+`scripts\instalador\interface\executar-r130.ps1` (elevado; cria a VM,
+roda os itens abaixo com um piloto na área de trabalho dela e confere o
+estado). Última execução: 1.0.0-rc.3, 2026-12-12, todos OK (TESTING §30).
+
 1. **Instalação nova.** Rode o instalador com dois cliques.
    - [ ] Textos em português, sem caracteres trocados.
    - [ ] Pede administrador (UAC).
