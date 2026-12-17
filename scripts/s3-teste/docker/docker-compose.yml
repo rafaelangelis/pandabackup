@@ -1,0 +1,28 @@
+# Servidor S3 de TESTE local em Docker (substitui o bucket da AWS do
+# TESTING §29): SeaweedFS 4.56, o mesmo da CI, só em 127.0.0.1.
+# Use pelo docker.ps1 (gera as chaves e cria os buckets travados).
+# Os dados ficam no volume "panda-s3-dados" (disco do Docker em D:\Docker).
+name: panda-s3
+services:
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.56
+    container_name: panda-s3
+    restart: unless-stopped
+    command:
+      - mini
+      - -dir=/data
+      - -ip=127.0.0.1
+      - -ip.bind=0.0.0.0
+      - -admin.ui=false
+      - -master.volumeSizeLimitMB=128
+      - -s3.port=8333
+      - -s3.config=/config/seaweed-s3.json
+      - -s3.autoCreateBucket=false
+      - -bucket=panda-teste
+    ports:
+      - "127.0.0.1:8333:8333"
+    volumes:
+      - panda-s3-dados:/data
+      - ${PANDA_S3_CONFIG_DIR}:/config:ro
+volumes:
+  panda-s3-dados:

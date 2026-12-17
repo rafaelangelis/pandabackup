@@ -1505,3 +1505,35 @@ cenários passaram na rodada de 19h05 a 19h35; o de UAC, repetido sozinho
   ele.");
 - na página "Desinstalação Abortada" só "Cancelar" fica habilitado
   (comportamento padrão do NSIS); fecha normalmente.
+
+## 31. S3 imutável local em Docker, no lugar da AWS (2026-12-16)
+
+A pedido do usuário, a conta de teste da AWS (§29) deixou de ser usada.
+O S3 de teste local passa a ser o **SeaweedFS 4.56 em Docker** (o mesmo
+servidor e versão da CI), em `scripts/s3-teste/docker/`:
+`docker.ps1 subir` gera as chaves em `D:\Docker\panda-s3` (fora do
+repositório), sobe o contêiner só em `127.0.0.1:8333` (dados no volume
+`panda-s3-dados`, no disco do Docker em `D:\Docker`) e cria os buckets
+`panda-teste`, `panda-trava` (COMPLIANCE 1 dia) e `panda-trava-gov`
+(GOVERNANCE 1 dia) com as mesmas identidades da CI.
+
+Executado nesta máquina (Docker Desktop 4.103, motor 29.10.2) com
+`PANDA_REQUIRE_S3_TESTS=1`:
+
+| Teste | Resultado |
+|---|---|
+| `panda-storage --test s3` | 25 passaram |
+| `panda-engine --test destinations_s3` | 26 passaram, 1 ignorado (processo filho) |
+| `panda-cli --test destinos_s3` | 5 passaram |
+
+Inclui os 16 testes de trava (cadastro imutável, extensão que nunca
+encurta, credencial sem direito de estender, bucket que parou de travar,
+ataque com a credencial do app). O HTTPS com certificado recusado e o
+Garage (S3 sem gravações condicionais) continuam no `wsl.ps1`/CI.
+
+Também nesta data: o teste `tests_pack::unchanged_content_is_reused_without_new_packs`
+falhava em ~3% das execuções (6 de 200 aqui; 1 vez na CI do PR #2): o
+arquivo "novo" de 5000 bytes era maior que o pedaço mínimo do teste
+(4096), e o corte, que depende da chave sorteada do repositório, às
+vezes dava dois pedaços. Defeito do teste, não do programa; o arquivo
+passou a ter 3000 bytes (0 falhas em 300).

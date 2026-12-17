@@ -1,5 +1,29 @@
 # PANDA BACKUP — notas da versão
 
+## 1.0.0
+
+Primeira versão final. Os mesmos formatos e correções da 1.0.0-rc.3:
+os repositórios e o catálogo das versões candidatas continuam como
+estão. Para atualizar, basta rodar o instalador novo por cima.
+
+### O que muda em relação à rc.3
+
+- Instalador: as mensagens de "o PANDA BACKUP está aberto" foram
+  reescritas em português correto, e não aparece mais, durante a cópia,
+  o texto em inglês "Size:… Files:… Folders:".
+
+### Importante
+
+- **O instalador não tem assinatura digital.** O Windows mostra o aviso
+  "o Windows protegeu o computador" / "editor desconhecido"; clique em
+  "Mais informações" e "Executar assim mesmo". Para conferir que o
+  arquivo é o original, compare o SHA-256 dele com o publicado na página
+  da versão no GitHub.
+- A criptografia dos repositórios ainda não passou por revisão de
+  segurança independente (só revisão interna e testes). O aviso continua
+  na janela e na linha de comando: não guarde dados importantes **só**
+  num repositório cifrado; mantenha outra cópia.
+
 ## 1.0.0-rc.3 (versão candidata)
 
 Terceira versão candidata, só com correções. Nenhum formato muda: os
