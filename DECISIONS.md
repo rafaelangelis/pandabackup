@@ -2783,5 +2783,29 @@ no `main` aprovada pelo usuário em 2026-12-11.
     de versão do keyset (pré-requisito da rotação, R46).
 3.  Kit de orçamento (`07-pedido-de-orcamento.md`); o envio é do usuário.
 
-**Situação.** Implementado no branch `revisao-r45-wip`; aguarda aprovação.
+**Situação.** **Aceito** em 2026-12-11 (aprovado pelo usuário; juntado no `main` em f7ad268).
 
+## ADR-043 --- Versão 1.0.0 sem certificado de assinatura (aceito)
+
+**Contexto.** O instalador tem o pipeline de assinatura pronto (13b),
+mas nunca houve certificado (R125). O serviço da Microsoft (Azure
+Artifact Signing) não atende o Brasil; as alternativas são certificados
+OV/IV pagos todo ano. Em 2026-12-16 o usuário decidiu não comprar e
+liberou a versão final.
+
+**Decisões.**
+
+1.  Sem certificado de assinatura: o instalador continua sem assinatura;
+    o Windows mostra o aviso do SmartScreen ("editor desconhecido"). A
+    conferência de que o instalador é o original é o SHA-256 publicado na
+    página da release. R125 fica aceito, não resolvido.
+2.  O pipeline de assinatura continua no código e testado na CI com
+    certificado de teste, para quando (se) houver certificado.
+3.  Testes do S3 imutável passam a usar o SeaweedFS em Docker local
+    (`scripts/s3-teste/docker/`), o mesmo servidor da CI; a conta de teste
+    na AWS deixa de ser usada (TESTING §31).
+4.  Versão `1.0.0`: as mesmas correções e formatos da rc.3, mais os
+    textos do instalador (R130). O aviso de criptografia ainda sem revisão
+    independente (R45) continua na janela e na CLI.
+
+**Situação.** **Aceito** em 2026-12-16 (pedido do usuário).

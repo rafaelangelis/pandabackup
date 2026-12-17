@@ -180,9 +180,11 @@ fn unchanged_content_is_reused_without_new_packs() {
     assert!(out.reused_objects > 60);
     assert_eq!(files_in(&repo.paths().packs), before);
     assert_eq!(contents(&repo, &snap), expected(&files));
-    // Um arquivo novo: só um pacote a mais.
+    // Um arquivo novo: só um pacote a mais. Menor que o pedaço mínimo
+    // (P.min), para ser sempre um pedaço só: com 5000 bytes o corte, que
+    // depende da chave sorteada do repositório, às vezes dava dois.
     let mut more = files.clone();
-    more.push(("novo.txt".into(), noise(b"novo", 5000)));
+    more.push(("novo.txt".into(), noise(b"novo", 3000)));
     let (snap, out) = backup(&mut repo, &more).unwrap();
     assert_eq!(out.new_objects, 1);
     assert_eq!(files_in(&repo.paths().packs).len(), before.len() + 1);

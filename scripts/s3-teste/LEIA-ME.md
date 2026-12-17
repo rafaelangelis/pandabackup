@@ -55,3 +55,21 @@ do `weed mini` (mestre 9333, filer 8888 etc.) são as mesmas.
 - `PANDA_S3_TLS_ENDPOINT`: porta HTTPS (teste do certificado recusado).
 - `PANDA_S3_NOCOND_*`: Garage (teste do servidor sem condições).
 - `PANDA_REQUIRE_S3_EXTRA_TESTS=1`: torna os dois acima obrigatórios.
+
+## Local em Docker (no lugar da AWS)
+
+Com o Docker Desktop instalado (aqui em `D:\Docker`):
+
+```powershell
+powershell -File scripts\s3-teste\docker\docker.ps1 subir   # 1ª vez gera chaves e cria os buckets travados
+. "D:\Docker\panda-s3\env.ps1"                              # variáveis PANDA_S3_*
+$env:PANDA_REQUIRE_S3_TESTS = "1"
+cargo test -p panda-storage --test s3 -p panda-engine --test destinations_s3 -p panda-cli --test destinos_s3
+powershell -File scripts\s3-teste\docker\docker.ps1 parar
+```
+
+SeaweedFS 4.56 (mesmo da CI) só em `127.0.0.1:8333`, com as identidades
+`panda`, `semtrava` e `admin` e os buckets `panda-teste`, `panda-trava`
+(COMPLIANCE) e `panda-trava-gov` (GOVERNANCE). Chaves e marcas em
+`D:\Docker\panda-s3` (nunca no repositório); dados no volume Docker
+`panda-s3-dados`. Ver TESTING §31.
