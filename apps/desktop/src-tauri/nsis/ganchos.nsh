@@ -21,6 +21,28 @@
 
 !define MUI_CUSTOMFUNCTION_GUIINIT PandaAoAbrir
 
+; O modelo usa ${GetSize} (FileFunc.nsh) só para somar o tamanho do
+; uninstall.exe ao EstimatedSize do registro; o GetSize do NSIS escreve na
+; tela, em inglês, "Size:101 Kb Files:1 Folders:". Troca pelo mesmo cálculo
+; sem escrever nada (tamanho do uninstall.exe em KiB, 1 arquivo, 0 pastas).
+; Se o modelo passar a chamar com outras opções, a geração para aqui.
+!macro PandaTamanhoDoDesinstalador _PATH _OPTIONS _RESULT1 _RESULT2 _RESULT3
+  !if `${_OPTIONS}` != `/M=uninstall.exe /S=0K /G=0`
+    !error "ganchos.nsh: o modelo chama GetSize com '${_OPTIONS}'; revisar PandaTamanhoDoDesinstalador"
+  !endif
+  StrCpy ${_RESULT1} 0
+  ClearErrors
+  FileOpen ${_RESULT2} "${_PATH}\uninstall.exe" r
+  IfErrors +3
+    FileSeek ${_RESULT2} 0 END ${_RESULT1}
+    FileClose ${_RESULT2}
+  IntOp ${_RESULT1} ${_RESULT1} / 1024
+  StrCpy ${_RESULT2} 1
+  StrCpy ${_RESULT3} 0
+!macroend
+!undef GetSize
+!define GetSize `!insertmacro PandaTamanhoDoDesinstalador`
+
 ; Inserida no nível de cima, depois das definições e variáveis do modelo:
 ; lugar para as funções.
 !macro NSIS_HOOK_PREFINISHPAGE

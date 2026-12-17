@@ -123,6 +123,9 @@ fn o_idioma_tem_todas_as_chaves_e_diz_que_dados_ficam() {
         .find(|l| l.starts_with("LangString deleteAppData "))
         .unwrap();
     assert!(delete.contains("nunca são apagados"), "{delete}");
+    // Textos do modelo do Tauri trocados por português correto (R130).
+    assert!(!t.contains("fechar ele"), "texto informal do modelo");
+    assert!(!t.contains("janela dele"), "texto informal do modelo");
 }
 
 #[test]
@@ -136,6 +139,9 @@ fn os_ganchos_cuidam_do_servico_e_da_atualizacao() {
         "!define MUI_CUSTOMFUNCTION_GUIINIT PandaAoAbrir",
         "agente pos-instalacao",
         "agente pre-desinstalacao",
+        // GetSize do NSIS escreve "Size:... Files:... Folders:" em inglês.
+        "!undef GetSize",
+        "!define GetSize `!insertmacro PandaTamanhoDoDesinstalador`",
     ] {
         assert!(t.contains(m), "falta {m}");
     }

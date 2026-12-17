@@ -70,10 +70,24 @@ try {
         throw "a VM $VM não respondeu em 10 minutos"
     }
 
+    # Instaladores e piloto vão para a VM a cada rodada e depois de cada volta
+    # ao ponto "limpa" (que guarda o C:\r130 de quando foi criado); o SHA-256
+    # de dentro da VM tem de ser o de <Pasta>.
+    function Copiar($s) {
+        Invoke-Command -Session $s { New-Item -ItemType Directory -Force 'C:\r130' | Out-Null }
+        foreach ($f in 'setup-rc3.exe', 'setup-rc99.exe') {
+            $origem = Join-Path $Pasta $f
+            Copy-Item -ToSession $s -Path $origem -Destination "C:\r130\$f" -Force
+            $aqui = (Get-FileHash $origem -Algorithm SHA256).Hash
+            $la = Invoke-Command -Session $s -ArgumentList $f { param($n) (Get-FileHash "C:\r130\$n" -Algorithm SHA256).Hash }
+            if ($la -ne $aqui) { throw "$f na VM ($la) diferente de $origem ($aqui)" }
+            Log "$f na VM: SHA-256 $aqui"
+        }
+        Copy-Item -ToSession $s -Path (Join-Path $PSScriptRoot 'guiar.ps1') -Destination 'C:\r130\guiar.ps1' -Force
+    }
+
     $s = Sessao
     if (-not (Get-VMSnapshot -VMName $VM -Name 'limpa' -ErrorAction SilentlyContinue)) {
-        Invoke-Command -Session $s { New-Item -ItemType Directory -Force 'C:\r130' | Out-Null }
-        foreach ($f in 'setup-rc3.exe', 'setup-rc99.exe') { Copy-Item -ToSession $s -Path (Join-Path $Pasta $f) -Destination "C:\r130\$f" -Force }
         Remove-PSSession $s
         Set-VM -Name $VM -CheckpointType Standard
         Checkpoint-VM -Name $VM -SnapshotName 'limpa'
@@ -87,8 +101,7 @@ try {
         Log 'VM voltou ao ponto "limpa" (rodada nova)'
         $s = Sessao
     }
-    # O piloto vai sempre na versão atual do repositório.
-    Copy-Item -ToSession $s -Path (Join-Path $PSScriptRoot 'guiar.ps1') -Destination 'C:\r130\guiar.ps1' -Force
+    Copiar $s
 
     # Dispara a tarefa e confere que ela começou de fato; senão, tenta de novo.
     # Visto em todas as rodadas: logo depois de voltar ao ponto "limpa", mesmo
@@ -148,7 +161,7 @@ try {
             Restore-VMSnapshot -VMName $VM -Name 'limpa' -Confirm:$false
             Log 'VM voltou ao ponto "limpa" para instalar sem o serviço'
             $s = Sessao
-            Copy-Item -ToSession $s -Path (Join-Path $PSScriptRoot 'guiar.ps1') -Destination 'C:\r130\guiar.ps1' -Force
+            Copiar $s
         }
         Log "== cenário $cen"
         $nivel = if ($cen -eq 'uac') { 'Limited' } else { 'Highest' }
