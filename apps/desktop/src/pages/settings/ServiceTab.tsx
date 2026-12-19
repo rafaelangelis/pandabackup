@@ -104,6 +104,12 @@ export function ServiceTab({
           O administrador que confirmar precisa ser você (o seu usuário do
           Windows). O catálogo original fica intacto; dá para devolver depois.
         </p>
+        <p>
+          <strong>Recomendado: ligue o BitLocker</strong> no disco do Windows.
+          As chaves lembradas e as senhas dos destinos passam a ser protegidas
+          só por este computador: sem BitLocker, quem levar o disco consegue
+          abrir os backups sem a senha.
+        </p>
       </>
     ),
     done: "Pronto: os repositórios agora são do serviço.",

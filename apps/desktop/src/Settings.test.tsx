@@ -553,6 +553,34 @@ describe("Configurações: senha", () => {
 });
 
 describe("Configurações: serviço", () => {
+  it("entregar os backups recomenda o BitLocker antes de pedir administrador (R139)", async () => {
+    state.handler = defaultHandler({
+      serviceStatus: () => ({
+        service: {
+          service: "PandaBackup",
+          installed: true,
+          running: true,
+          owner: null,
+          adoptedAt: null,
+        },
+        thisUserRoutesToService: null,
+      }),
+      vssState: () => ({ service: "PandaBackup", vss: false }),
+    });
+    await openSettings("Serviço");
+    await userEvent.click(
+      await screen.findByRole("button", {
+        name: "Entregar os backups ao serviço…",
+      }),
+    );
+    const conf = await screen.findByRole("dialog", {
+      name: "Entregar os backups ao serviço",
+    });
+    expect(within(conf).getByText(/ligue o BitLocker/)).toBeTruthy();
+    expect(within(conf).getByText(/quem levar o disco/)).toBeTruthy();
+    expect(state.calls.some((c) => c.op === "agentAdopt")).toBe(false);
+  });
+
   it("instalar explica, roda como administrador e mostra a recusa do UAC", async () => {
     let installed = false;
     let refuse = true;

@@ -885,9 +885,15 @@ fn adopt(json: bool, dirs: &AppDirs, name: &str) -> CmdResult {
         println!(
             "Só o serviço grava nesses repositórios. Seus comandos vão para ele; `--local` usa o catálogo antigo, que ficou intacto."
         );
+        println!("{BITLOCKER_ADVICE}");
     }
     Ok(ExitCode::SUCCESS)
 }
+
+/// R139: depois da adoção as chaves ficam com o DPAPI da conta do serviço,
+/// que depende só de segredos da máquina. O estado do BitLocker não é
+/// conferido (exigiria WMI); a recomendação vale sempre.
+pub(crate) const BITLOCKER_ADVICE: &str = "RECOMENDADO: ligue o BitLocker no disco do Windows. As chaves lembradas e as senhas dos destinos agora ficam protegidas só por este computador: sem BitLocker, quem levar o disco consegue abrir os backups sem a senha.";
 
 /// Dentro do serviço: importa o que a adoção deixou em `pasta`.
 fn receive(json: bool, dirs: &AppDirs, pasta: &Path) -> CmdResult {
