@@ -493,6 +493,9 @@ pedaços em uso; teste de colisão/índice.
 - A semente da tabela GEAR vem da chave (HMAC com domínio próprio):
   fronteiras diferentes por repositório (com a criptografia da Fase 7,
   tamanhos de pedaços não identificam conteúdo conhecido).
+  *Nota de 2026-12-18:* essa avaliação não se manteve. A semente tem só
+  64 bits e os tamanhos dos pedaços ficam visíveis; com texto conhecido a
+  semente provavelmente pode ser recuperada (RISKS R43 e R140).
 - Comparação byte a byte ao reaproveitar (não só o HMAC): detecta objeto
   trocado mesmo por quem tem a chave em texto claro nesta fase.
 - Medidas só reais e no momento do backup (bytes lidos, objetos e bytes
@@ -1285,7 +1288,8 @@ as recomendações — inclusive a extensão de **todas** as versões, R87):
    alteração de fora.
 7. Validação em serviço real (AWS S3, R2, B2): **pendente** — depende de
    uma conta do usuário. Testado no SeaweedFS (Object Lock real, os dois
-   modos), mesmo método da 9c.
+   modos), mesmo método da 9c. *Nota de 2026-12-18:* AWS S3 validado em
+   2026-12-12 (TESTING §29, RISKS R89); R2 e B2 continuam sem validação.
 8. Exceção à regra "nunca apaga nada no S3" (9c): no cadastro imutável,
    o app manda dois `DELETE`, **só no próprio objeto de prova** (um com
    versão, que precisa ser recusado; um sem, que diz se a chave cria

@@ -32,7 +32,7 @@ ou bucket S3 lidos por terceiros, backup antigo guardado.
   cifrado é **recusada** na leitura (nunca aceita como o gravado); arquivo
   movido para outro nome, tipo ou repositório não abre; o cabeçalho em claro
   não pode ser alterado sem o keyset recusar; rebaixar para formato sem
-  cifra é recusado (`SECURITY.md:86-95`; `REPOSITORY_FORMAT.md` §12.4,
+  cifra é recusado (`SECURITY.md:89-98`; `REPOSITORY_FORMAT.md` §12.4,
   §12.8). Formato 4: o mesmo vale para pacotes e índices (`01-desenho.md`
   §15); perder ou adulterar o índice do repositório nunca pode fazer a
   coleta apagar dados em uso (P28).
@@ -62,14 +62,14 @@ ou bucket S3 lidos por terceiros, backup antigo guardado.
   trocar, reter, servir versões antigas, responder com dados arbitrários
   (listagens XML do S3, cabeçalhos HTTP), mentir sobre o Object Lock.
 - **Objetivo de segurança**: o servidor só recebe arquivos já cifrados; o
-  envio não usa a senha (`SECURITY.md:415-416, 447-448, 479-480`); o que ele
+  envio não usa a senha (`SECURITY.md:439-440, 471-472, 503-504`); o que ele
   devolve é conferido ao abrir com a senha (mesmo código e mesma verificação
   do original); alteração é recusada na leitura; arquivo **apagado** só é
   percebido ao abrir com a senha (snapshots afetados apontados) e a
   restauração falha no arquivo que falta em vez de restaurar errado
-  (`SECURITY.md:449-456`); a chave do servidor SFTP é conferida antes de
-  qualquer segredo ser enviado (`SECURITY.md:432-437`); o segredo S3 nunca
-  trafega (só assina) e só HTTPS é aceito (`SECURITY.md:471-478`).
+  (`SECURITY.md:473-480`); a chave do servidor SFTP é conferida antes de
+  qualquer segredo ser enviado (`SECURITY.md:456-461`); o segredo S3 nunca
+  trafega (só assina) e só HTTPS é aceito (`SECURITY.md:495-502`).
 - Imutabilidade só é provada por comportamento (apagar versão recusado com
   403, retenção estendida e relida), não só por cabeçalho; um serviço que
   mentisse de forma consistente passaria (R89, `docs/RISKS.md:96`).
@@ -89,10 +89,16 @@ ou bucket S3 lidos por terceiros, backup antigo guardado.
   proteção (operações sensíveis exigem administrador + senha digitada, com
   a chave lembrada ignorada); segredos só trafegam no pipe depois de o
   cliente conferir o processo do serviço; quadros com segredos são zerados
-  e nunca vão para o log (`SECURITY.md:112-145`).
+  e nunca vão para o log (`SECURITY.md:115-148`).
 - Este atacante está aqui por causa da guarda das chaves; o pipe, as ACLs e
   a personificação são tema de pentest (fora do escopo principal, ver
   `README.md` §2.3). Riscos: R94–R101 (`docs/RISKS.md:101-108`).
+- Limite conhecido (R139, `docs/RISKS.md:145`, achado A7 da revisão
+  interna): o DPAPI da conta virtual do serviço depende só de segredos da
+  máquina. Quem leva o disco (sem BitLocker) decifra as chaves lembradas,
+  os segredos de destinos e a chave do catálogo do serviço sem nenhuma
+  senha. Antes da adoção, o segredo de logon do usuário também era
+  necessário. Recomendação ao usuário: BitLocker no disco do sistema.
 
 ### A5 — Erro acidental (não atacante)
 
@@ -106,7 +112,7 @@ contador a perder (`DECISIONS.md:524-527`).
 1. **Confidencialidade** de conteúdo e metadados do formato 3 contra A1 e A3.
 2. **Integridade e autenticidade por registro**: objeto, manifest, commit e
    journal alterados nunca são aceitos com conteúdo diferente do gravado; o
-   fuzzing confere essa propriedade (`crates/panda-fuzz/src/targets.rs:215-260`).
+   fuzzing confere essa propriedade (`crates/panda-fuzz/src/targets.rs:257-302`).
 3. **Ligação ao contexto**: tipo, id do repositório, nome lógico, versão,
    codec, algoritmo e id da chave autenticados; o cabeçalho autenticado
    pelo keyset.
@@ -129,13 +135,13 @@ contador a perder (`DECISIONS.md:524-527`).
 
 | Não objetivo | Detalhe | Risco |
 |---|---|---|
-| Esconder tamanhos e quantidades | Sem a senha ficam visíveis: tamanho de cada objeto no disco (comprimido antes de cifrar), quantidade de objetos e snapshots, datas no sistema de arquivos, o cabeçalho (tamanhos dos pedaços, data de criação, id). A sequência de tamanhos pode reconhecer arquivos conhecidos; quem põe um arquivo na origem e vê o repositório descobre se o conteúdo já estava lá (deduplicação observável). Não há packs nem preenchimento (ver `README.md` D2–D4) | R43 (`docs/RISKS.md:49`); `REPOSITORY_FORMAT.md` §12.6 |
+| Esconder tamanhos e quantidades | Sem a senha ficam visíveis: tamanho de cada objeto no disco (comprimido antes de cifrar), quantidade de objetos e snapshots, datas no sistema de arquivos, o cabeçalho (tamanhos dos pedaços, data de criação, id). A sequência de tamanhos pode reconhecer arquivos conhecidos; quem põe um arquivo na origem e vê o repositório descobre se o conteúdo já estava lá (deduplicação observável). Não há preenchimento. No formato 4 os pedaços ficam em pacotes de ~16 MiB, mas o tamanho de cada pedaço continua legível no prefixo do envelope: ganho parcial (`01-desenho.md` §15). A semente da divisão tem 64 bits e provavelmente pode ser recuperada com texto conhecido e tamanhos (R140) | R43 (`docs/RISKS.md:49`), R140 (`docs/RISKS.md:146`); `REPOSITORY_FORMAT.md` §12.6 |
 | Revogar a senha antiga | Troca de senha só regrava o slot da mesma chave mestra; cópias antigas (inclusive versões travadas no S3) abrem com a senha antiga | R46 (`docs/RISKS.md:52`), R87 (`docs/RISKS.md:94`) |
 | Proteger contra malware com os direitos do usuário quando a chave está lembrada | DPAPI do usuário não distingue programas | R42 (`docs/RISKS.md:48`), R61, R79 |
-| Autenticar formatos 1 e 2 | Só detectam corrupção acidental; quem grava na pasta altera sem ser notado | R16 (`docs/RISKS.md:22`), R38 (`docs/RISKS.md:44`), `SECURITY.md:91-95` |
-| Garantir completude/atualidade do conjunto de snapshots sem o catálogo | Cada registro é autenticado isoladamente; um snapshot apagado inteiro (commit + dados) só é percebido pelo catálogo local ou pela linha do tempo do destino imutável | `SECURITY.md:384-401, 449-456`; ver P8 em `05-perguntas-abertas.md` |
-| Zerar todas as cópias de segredos na memória | Restam cópias no buffer da entrada padrão, nos buffers do `serde_json` do pipe e na biblioteca SSH | R133 (`docs/RISKS.md:139`), `SECURITY.md:462-464` |
-| Rotação de chaves | Só a chave de dados tem rotação, e só no formato (sem comando); índice, metadados e mestra não rodam | `REPOSITORY_FORMAT.md:815-818` |
+| Autenticar formatos 1 e 2 | Só detectam corrupção acidental; quem grava na pasta altera sem ser notado | R16 (`docs/RISKS.md:22`), R38 (`docs/RISKS.md:44`), `SECURITY.md:94-98` |
+| Garantir completude/atualidade do conjunto de snapshots sem o catálogo | Cada registro é autenticado isoladamente; um snapshot apagado inteiro (commit + dados) só é percebido pelo catálogo local ou pela linha do tempo do destino imutável | `SECURITY.md:408-425, 473-480`; ver P8 em `05-perguntas-abertas.md` |
+| Zerar todas as cópias de segredos na memória | Restam cópias no buffer da entrada padrão, nos buffers do `serde_json` do pipe e na biblioteca SSH | R133 (`docs/RISKS.md:139`), `SECURITY.md:486-488` |
+| Rotação de chaves | Só a chave de dados tem rotação, e só no formato (sem comando); índice, metadados e mestra não rodam | `REPOSITORY_FORMAT.md:826-829` |
 | Garantia de imutabilidade pelo app | Quem garante é o servidor (Object Lock); o app prova e mantém. Brechas: marca de exclusão, GOVERNANCE com contorno, trava que vence sem envios, conta do bucket | R83–R90 (`docs/RISKS.md:90-97`) |
 
 ## 5. Riscos do `docs/RISKS.md` ligados à criptografia
@@ -157,3 +163,7 @@ contador a perder (`DECISIONS.md:524-527`).
 | R106 | 113 | senha da pasta de rede guardada com DPAPI da conta do serviço |
 | R117 | 123 | SIDs e permissões no manifest (cifrado no formato 3) |
 | R133 | 139 | cópias de segredos não zeradas na memória |
+| R136, R137 | 142, 143 | formato 4: dano num pacote atinge vários arquivos; cópias que só acrescentam guardam pacotes antigos |
+| R139 | 145 | depois da adoção, DPAPI da conta do serviço sem BitLocker: quem leva o disco decifra as chaves guardadas (aberto) |
+| R140 | 146 | semente de 64 bits da divisão por conteúdo provavelmente recuperável com texto conhecido e tamanhos (aberto) |
+| R141 | 147 | formato 4: a leitura usa só a cópia do pedaço que o índice aponta; só disponibilidade (aberto) |
