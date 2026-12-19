@@ -389,12 +389,38 @@ fn phase_14c_repository_v4_with_packs_still_verifies_and_restores() {
     // manifest v4) com dois snapshots de uma pasta com fluxo alternativo,
     // nome Unicode, 30 arquivos pequenos e um de 300 000 bytes. Ver
     // tests/fixtures/README.md.
+    packed_fixture(
+        "repo-v4-fase14c",
+        "senha-fixture-fase14c",
+        4,
+        "aec18d94-4030-497b-9a50-0c50c07644e9",
+        "e4479014-382e-4906-9297-0315abd816f4",
+    );
+}
+
+#[test]
+fn r140_repository_v5_with_padme_still_verifies_and_restores() {
+    // Gravado pelo binário do R140 (formato 5: tabela da chave e Padmé)
+    // com as mesmas duas versões da pasta do `repo-v4-fase14c`. Ver
+    // tests/fixtures/README.md.
+    packed_fixture(
+        "repo-v5-r140",
+        "senha-fixture-r140",
+        5,
+        "52334754-c93b-4144-8591-75aab1d60a39",
+        "8edfb734-1535-4828-b2a4-646490d386a7",
+    );
+}
+
+/// Repositório de exemplo com pacotes (formatos 4 e 5) e as duas versões
+/// da pasta `Documentos` da Fase 14c.
+fn packed_fixture(name: &str, password: &str, format: u16, first: &str, second: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");
-    copy_named_fixture("repo-v4-fase14c", &root);
-    let creds = panda_repository::Credentials::password("senha-fixture-fase14c");
+    copy_named_fixture(name, &root);
+    let creds = panda_repository::Credentials::password(password);
     let (repo, _) = Repository::open_with(&root, &creds).unwrap();
-    assert_eq!(repo.format_version(), 4);
+    assert_eq!(repo.format_version(), format);
     let v = repo.verify(VerifyLevel::Full).unwrap();
     assert!(v.is_ok(), "{v:?}");
     assert_eq!(
@@ -404,8 +430,6 @@ fn phase_14c_repository_v4_with_packs_still_verifies_and_restores() {
     assert!(v.snapshots.iter().all(|s| s.manifest_version == Some(4)));
     let audit = repo.nonce_audit().unwrap();
     assert!(audit.duplicates.is_empty() && audit.unreadable.is_empty());
-    let first = "aec18d94-4030-497b-9a50-0c50c07644e9";
-    let second = "e4479014-382e-4906-9297-0315abd816f4";
     // BLAKE3 do `dados.bin` original (300 000 bytes pseudoaleatórios).
     let big = "407d4ca3b1394a22a9c0fe5047521998fc5b2ed65c12e60166b2488d8e9911d6";
     for (id, report) in [

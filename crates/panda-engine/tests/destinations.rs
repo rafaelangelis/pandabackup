@@ -85,8 +85,21 @@ fn files_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Arquivos dentro de `dir`, contando os das subpastas (`packs\\xx\\<id>`:
+/// contar só as entradas de `packs\\` dava as pastas de prefixo, e um pacote
+/// novo com prefixo já existente não mudava a conta).
 fn count_files(dir: &Path) -> usize {
-    std::fs::read_dir(dir).map_or(0, |rd| rd.count())
+    std::fs::read_dir(dir).map_or(0, |rd| {
+        rd.map(|e| {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                count_files(&e.path())
+            } else {
+                1
+            }
+        })
+        .sum()
+    })
 }
 
 #[test]

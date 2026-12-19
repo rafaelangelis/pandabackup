@@ -59,3 +59,14 @@ Prova que versões novas continuam lendo pacotes, índice, verificação
 completa (inclusive a auditoria de nonces) e restauração do formato 4.
 **Nunca altere.**
 
+
+`repo-v5-r140/`: repositório **formato 5** (R140, ADR-044: tabela GEAR da
+chave e objetos com preenchimento Padmé; senha `senha-fixture-r140`, KDF
+mínimo de teste) criado pelo binário do R140 (branch `r140-formato-5`) com
+`snapshot create --dir` da mesma pasta `Documentos` do `repo-v4-fase14c`,
+restaurada de lá nas duas versões (1º snapshot
+`52334754-c93b-4144-8591-75aab1d60a39` = conteúdo do `aec18d94-…`; 2º
+`8edfb734-1535-4828-b2a4-646490d386a7` = conteúdo do `e4479014-…`). Dois
+pacotes e dois arquivos de índice; `objects\`, `journal\` e `tmp\` vazias
+(criadas pelo teste). Prova que versões novas continuam lendo o formato 5.
+**Nunca altere.**

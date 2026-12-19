@@ -22,7 +22,8 @@
 //! offset  tamanho  campo
 //! 0       4        magic
 //! 4       2        versão do envelope, u16 LE (= 2)
-//! 6       1        codec do conteúdo cifrado (0 = nenhum, 1 = zstd)
+//! 6       1        codec do conteúdo cifrado (0 = nenhum, 1 = zstd;
+//!                  formato 5, objetos: 2 = nenhum + Padmé, 3 = zstd + Padmé)
 //! 7       1        criptografia (1 = XChaCha20-Poly1305)
 //! 8       4        id da chave (u32 LE; 0 = chave de metadados)
 //! 12      4        reservado (= 0)
@@ -46,6 +47,10 @@ pub const ENC_PREFIX_LEN: usize = 24;
 /// Bytes de um envelope cifrado além do conteúdo (prefixo, nonce, tag, hash).
 pub const ENC_OVERHEAD: u64 = (ENC_PREFIX_LEN + panda_crypto::AEAD_OVERHEAD + HASH_LEN) as u64;
 pub const CODEC_ZSTD: u8 = 1;
+/// Formato 5 (R140): conteúdo preenchido até o tamanho Padmé antes de
+/// cifrar ([`crate::codec::encode_padded`]); só em objetos.
+pub const CODEC_NONE_PADME: u8 = 2;
+pub const CODEC_ZSTD_PADME: u8 = 3;
 const CRYPTO_XCHACHA: u8 = 1;
 pub const PREFIX_LEN: usize = 16;
 pub const HASH_LEN: usize = 32;
@@ -269,7 +274,7 @@ pub fn parse_encrypted(kind: Kind, bytes: &[u8]) -> Result<EncryptedView<'_>, En
             version,
         });
     }
-    if bytes[6] != CODEC_NONE && bytes[6] != CODEC_ZSTD {
+    if bytes[6] > CODEC_ZSTD_PADME {
         return Err(EnvelopeError::UnsupportedCodec {
             kind: name,
             codec: bytes[6],

@@ -1537,3 +1537,41 @@ arquivo "novo" de 5000 bytes era maior que o pedaço mínimo do teste
 (4096), e o corte, que depende da chave sorteada do repositório, às
 vezes dava dois pedaços. Defeito do teste, não do programa; o arquivo
 passou a ter 3000 bytes (0 falhas em 300).
+
+## 32. Formato 5: tabela da chave e Padmé (R140, 2026-12-18)
+
+Testes novos ou estendidos (todos rodam na CI):
+
+- `panda-repository` `chunker.rs`: `golden_keyed_gear` (3 entradas da
+  tabela conferidas com o `hmac` do Python e 15 tamanhos de pedaços fixos
+  para uma chave fixa) e `keyed_gear_table_is_independent_of_the_public_one`.
+- `codec.rs`: `padme_matches_the_paper_and_bounds_the_overhead` (valores
+  conferidos com uma implementação independente em Python) e `padded_codec_round_trips_and_has_a_single_form`
+  (marca ausente, byte não zero depois da marca e tamanho fora do Padmé são
+  recusados).
+- `tests_pack.rs`: **toda** a suíte de pacotes roda nos formatos 4 e 5
+  (`mod v4`/`mod v5` sobre `tests_pack_cases.rs`), mais `formato_5`:
+  objetos só preenchidos no formato 5 e com tamanho Padmé exato; os mesmos
+  arquivos cortados diferente em dois repositórios; codec do outro formato
+  recusado mesmo autêntico; regras do cabeçalho.
+- `panda-engine` `crash.rs`: queda em cada ponto também no formato 5.
+- `panda-cli`: `pacotes.rs` (formato 4 explícito e formato 5 padrão),
+  `quedas.rs` (`quedas_sorteadas_no_formato_5_padme`), `crypto.rs`
+  (repositório novo nasce no 5).
+- `panda-fuzz`: fixture com repositório formato 5.
+- `panda-restore` `restore.rs`: repositório de exemplo **`repo-v5-r140`**
+  (as mesmas duas versões da pasta do `repo-v4-fase14c`), verificação
+  completa, auditoria de nonces e restauração byte a byte.
+- `robustez.yml`: estresse de 100 000 arquivos nos formatos 3, 4 e 5.
+
+Custo do Padmé: só estimado por simulação (200 000 tamanhos sorteados):
+~1,0% em média para pedaços de 256 KiB a 4 MiB (pior caso 3,1%), ~1,1%
+para arquivos de 1 B a 256 KiB. Medição real no repositório de exemplo:
+305 155 bytes de conteúdo em uso, 307 582 bytes guardados nos objetos
+(+0,8%, incluindo zstd e envelopes; 37 objetos).
+
+Defeito de teste achado no caminho: `a_format_4_copy_follows_repacking…`
+(`panda-engine` `destinations.rs`) contava as entradas de `packs\` (as
+pastas de prefixo `xx`), não os pacotes; um pacote novo com prefixo já
+existente não mudava a conta (3 falhas em 60 aqui). A contagem passou a
+ser recursiva (0 falhas em 60).

@@ -74,7 +74,7 @@ pub mod packed {
         std::fs::write(src.join("grande.bin"), vec![round as u8 + 1; 700_000]).unwrap();
     }
 
-    /// Cria o repositório no formato 4 e devolve os dois snapshots.
+    /// Cria o repositório no formato padrão (5) e devolve os dois snapshots.
     pub fn env_with_snapshots(pw: &str) -> (Env, Vec<String>) {
         let env = Env::new();
         let cat = env.catalog();
@@ -84,7 +84,7 @@ pub mod packed {
             APP,
             pw.as_bytes(),
             KdfParams::FLOOR,
-            true,
+            panda_repository::format::REPO_FORMAT_LATEST,
         )
         .unwrap();
         let src = env.base().join("origem");

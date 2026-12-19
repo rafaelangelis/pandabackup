@@ -129,6 +129,7 @@ impl Fixture {
             build(&dir.path().join("formato2"), 2),
             build(&dir.path().join("formato3"), 3),
             build(&dir.path().join("formato4"), 4),
+            build(&dir.path().join("formato5"), 5),
         ];
         Self { _dir: dir, repos }
     }
@@ -150,7 +151,7 @@ fn build(root: &std::path::Path, format: u16) -> RepoFixture {
             PARAMS,
             PW.as_bytes(),
             KdfParams::FLOOR,
-            format == 4,
+            format,
         )
         .expect("repositório cifrado");
         Credentials::password(PW)
@@ -185,7 +186,7 @@ fn build(root: &std::path::Path, format: u16) -> RepoFixture {
             if objects.iter().any(|o: &Object| o.id == id) {
                 continue;
             }
-            let file = if format == 4 {
+            let file = if format >= 4 {
                 repo::packed_envelope(&repo, id).expect("pedaço no pacote")
             } else {
                 read(paths.object(id))

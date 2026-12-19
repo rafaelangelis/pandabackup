@@ -1,5 +1,5 @@
-//! Formato 4 pela linha de comando (Fase 14b): criar com a opção
-//! escondida, backup, restauração igual à origem, índice perdido refeito
+//! Formatos com pacotes pela linha de comando: o 4 (Fase 14b), com a opção
+//! escondida, e o 5 (R140), o padrão sem opção. Criar, backup, restauração igual à origem, índice perdido refeito
 //! com `repo indice --refazer` e cópia para uma pasta (Fase 14c).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -55,6 +55,15 @@ fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn format_4_from_the_command_line() {
+    packed_from_the_command_line(4);
+}
+
+#[test]
+fn format_5_is_the_default_of_the_command_line() {
+    packed_from_the_command_line(5);
+}
+
+fn packed_from_the_command_line(format: u16) {
     let dir = tempfile::tempdir().unwrap();
     let b = dir.path();
     let repo = b.join("repo");
@@ -67,22 +76,27 @@ fn format_4_from_the_command_line() {
     std::fs::write(src.join("grande.bin"), vec![7u8; 3_000_000]).unwrap();
     let (repo_s, src_s) = (repo.to_str().unwrap(), src.to_str().unwrap());
 
-    // Só 2, 3 ou 4 na opção escondida.
+    // Só 2, 3, 4 ou 5 na opção escondida.
     let o = cli(
         b,
-        &["repo", "init", "--kdf-minimo", "--formato", "5", repo_s],
+        &["repo", "init", "--kdf-minimo", "--formato", "6", repo_s],
     );
     assert!(!o.status.success(), "{}", out(&o));
-    let o = cli(
-        b,
-        &["repo", "init", "--kdf-minimo", "--formato", "4", repo_s],
-    );
+    let o = if format == 4 {
+        cli(
+            b,
+            &["repo", "init", "--kdf-minimo", "--formato", "4", repo_s],
+        )
+    } else {
+        cli(b, &["repo", "init", "--kdf-minimo", repo_s])
+    };
     assert!(o.status.success(), "{}", out(&o));
     assert!(
-        out(&o).contains("pacotes de ~16 MiB (formato 4)"),
+        out(&o).contains(&format!("pacotes de ~16 MiB (formato {format})")),
         "{}",
         out(&o)
     );
+    assert_eq!(out(&o).contains("Padmé"), format == 5, "{}", out(&o));
     assert!(repo.join("packs").is_dir() && repo.join("index").is_dir());
 
     let o = cli(b, &["snapshot", "create", repo_s, "--dir", src_s]);

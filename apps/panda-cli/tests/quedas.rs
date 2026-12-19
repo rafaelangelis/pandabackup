@@ -210,6 +210,8 @@ fn setup(format: u16, rng: &mut Rng) -> Lab {
     match format {
         2 => init.extend(["--formato", "2"]),
         4 => init.extend(["--kdf-minimo", "--formato", "4"]),
+        // Formato 5 (R140): o padrão, sem `--formato`.
+        5 => init.push("--kdf-minimo"),
         _ => init.extend(["--kdf-minimo", "--formato", "3"]),
     }
     init.push(lab.repo_s());
@@ -430,4 +432,9 @@ fn quedas_sorteadas_no_formato_3_cifrado() {
 #[test]
 fn quedas_sorteadas_no_formato_4_pacotes() {
     quedas(4);
+}
+
+#[test]
+fn quedas_sorteadas_no_formato_5_padme() {
+    quedas(5);
 }

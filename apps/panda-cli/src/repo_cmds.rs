@@ -33,8 +33,8 @@ pub enum RepoCmd {
         #[arg(long, hide = true)]
         kdf_minimo: bool,
         /// Compatibilidade/testes: `2` cria no formato 2, SEM criptografia;
-        /// `3` no formato 3 (um arquivo por pedaço). Sem a opção: formato 4
-        /// (pedaços em pacotes, padrão desde a Fase 14c).
+        /// `3` no formato 3 (um arquivo por pedaço); `4` no formato 4. Sem a
+        /// opção: formato 5 (pacotes, tabela da chave e preenchimento, R140).
         #[arg(long, hide = true, value_parser = parse_hidden_format)]
         formato: Option<u16>,
     },
@@ -233,7 +233,15 @@ pub(crate) fn bytes_text(n: u64) -> String {
 
 fn print_format(h: &RepoHeader) {
     if h.is_packed() {
-        println!("Pedaços guardados em pacotes de ~16 MiB (formato 4).");
+        println!(
+            "Pedaços guardados em pacotes de ~16 MiB (formato {}).",
+            h.format_version
+        );
+    }
+    if h.is_padded() {
+        println!(
+            "Divisão em pedaços com tabela secreta da chave e tamanhos arredondados (Padmé): quem vê o repositório sem a senha não reconhece arquivos conhecidos pelos tamanhos dos pedaços."
+        );
     }
     if h.is_encrypted() {
         if let Some(c) = &h.algorithms.chunking {
@@ -1555,13 +1563,14 @@ fn print_restore(r: &RestoreReport) {
     }
 }
 
-/// `--formato` escondido: só 2 (sem cifra) ou 4 (pacotes).
+/// `--formato` escondido: 2 (sem cifra), 3, 4 ou 5 (o padrão).
 fn parse_hidden_format(s: &str) -> Result<u16, String> {
     match s {
         "2" => Ok(2),
         "3" => Ok(3),
         "4" => Ok(4),
-        _ => Err("use 2, 3 ou 4".into()),
+        "5" => Ok(5),
+        _ => Err("use 2, 3, 4 ou 5".into()),
     }
 }
 
@@ -1595,7 +1604,7 @@ fn init_repo(
         APP_VERSION,
         password.as_bytes(),
         kdf,
-        formato != Some(3),
+        formato.unwrap_or(panda_repository::format::REPO_FORMAT_LATEST),
     )
     .map_err(eng_err)?;
     let (out, rk) = (&made.outcome, &made.recovery_key);

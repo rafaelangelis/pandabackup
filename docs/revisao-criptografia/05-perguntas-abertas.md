@@ -20,7 +20,8 @@ estrutura do pacote), A4 (auditoria de nonces, ver P4 e P26), A5 (adoção
 sem conferir a pasta, ver P21) e A6 (rebaixamento sem olhar objetos e
 pacotes, ver P10). Continuam **abertos** e são perguntas a vocês: R139
 (DPAPI da conta do serviço sem BitLocker, ver P18–P21), R140 (semente de
-64 bits da divisão, ver P1 e P29) e R141 (leitura sem plano B no formato
+64 bits da divisão, ver P1 e P29; tratado nos repositórios novos pelo
+formato 5, `01-desenho.md` §16, que pedimos para revisarem) e R141 (leitura sem plano B no formato
 4, ver P28). As respostas resumidas da revisão interna estão no fim do
 `06`; queremos a opinião de vocês sem partir delas.
 
@@ -38,8 +39,15 @@ hoje dizem que não impede (`REPOSITORY_FORMAT.md:491-498, 785-788`). A
 revisão interna achou provável recuperar a semente com texto conhecido e
 os tamanhos, que no formato 4 continuam no prefixo em claro de cada
 envelope (achado A8, risco R140 aberto, `docs/RISKS.md:146`).
+**Formato 5 (R140, ADR-044, padrão dos repositórios novos):** a tabela
+GEAR inteira vem da chave (cada entrada = 8 bytes de
+`HMAC-SHA-256(chave de índice, "panda-backup/cdc-gear/v2\0" ‖ i)`,
+`chunker.rs:125`) e cada objeto é preenchido até o tamanho Padmé dentro da
+cifra (`codec.rs:34-63`, `lib.rs:1139, 1187`); o prefixo do envelope
+continua em claro. Os formatos 3 e 4 continuam como descrito acima.
 Perguntas: (a) com tamanhos de objetos observáveis e algum texto conhecido,
-dá para recuperar a semente ou as fronteiras? (b) Que proteção vocês
+dá para recuperar a semente ou as fronteiras (formato 4)? E no formato 5,
+com a tabela da chave e os tamanhos arredondados pelo Padmé? (b) Que proteção vocês
 recomendam com custo razoável (tabela derivada inteira de um PRF,
 preenchimento, packs, tamanhos em buckets)? (c) A mesma chave de índice
 gera os ids (HMAC) e a semente, com separação de domínio — algum problema?
@@ -301,7 +309,10 @@ envelope traz o tamanho do selado em claro. Vale cifrar o prefixo ou
 preencher os pedaços dentro dos pacotes, dado o custo de mudar o envelope?
 A revisão interna sugeriu tabela GEAR inteira derivada de PRF e
 preenchimento dentro do envelope (por exemplo Padmé), com o prefixo
-cifrado só depois; exige formato novo (R140).
+cifrado só depois; exige formato novo (R140). **Feito no formato 5**
+(tabela da chave + Padmé, prefixo ainda em claro): o que sobra (tamanho
+arredondado, quantidade de pedaços por pacote, deduplicação observável) é
+aceitável, ou recomendam cifrar o prefixo também?
 
 ## I. Riscos que pedimos para os revisores reavaliarem
 

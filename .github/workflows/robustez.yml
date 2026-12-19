@@ -56,7 +56,8 @@ jobs:
         run: scripts/robustez/fuzz.ps1 -Segundos $env:SEGUNDOS
 
   # Fase 14b: o mesmo backup de 100 000 arquivos pequenos nos formatos 3
-  # (um arquivo por pedaço) e 4 (pacotes), lado a lado, no disco C: do
+  # (um arquivo por pedaço), 4 (pacotes) e 5 (pacotes com Padmé, R140),
+  # lado a lado, no disco C: do
   # runner (%TEMP%). Roda também com so_pacotes.
   estresse_formatos:
     name: Muitos arquivos no formato ${{ matrix.formato }}
@@ -65,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        formato: [3, 4]
+        formato: [3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

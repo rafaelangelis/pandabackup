@@ -77,6 +77,7 @@ fn crash_at_every_point_is_recovered() {
         .into_iter()
         .flat_map(|f| FaultPoint::ALL.into_iter().map(move |p| (f, p)))
         .chain(FaultPoint::ALL_PACKED.into_iter().map(|p| (4u16, p)))
+        .chain(FaultPoint::ALL_PACKED.into_iter().map(|p| (5u16, p)))
     {
         let env = Env::new();
         let baseline = {
@@ -88,7 +89,7 @@ fn crash_at_every_point_is_recovered() {
                     APP,
                     PW.as_bytes(),
                     KdfParams::FLOOR,
-                    format == 4,
+                    format,
                 )
                 .unwrap();
             } else {

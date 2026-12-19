@@ -1433,3 +1433,71 @@ continua **só acrescentando** (§13; nada é apagado na cópia):
 - Destino S3 imutável: pacotes e índices voltam com a trava como qualquer
   arquivo, e a extensão da trava alcança `packs/` e `index/`.
 
+
+## 16. Formato 5 (R140) — tabela da chave e preenchimento Padmé
+
+Formato 4 com duas mudanças que tiram o que ainda permitia reconhecer
+arquivos conhecidos pelos tamanhos dos pedaços (R43, R140; revisão
+interna de 2026-12-11, achado A8; ADR-044). **Padrão dos repositórios
+novos** a partir desta versão; `repo init --formato 4` (escondido) ainda
+cria o formato 4.
+
+### 16.1 O que muda em relação ao formato 4
+
+- Cabeçalho: `formatVersion: 5`; algoritmos do formato 4 com
+  `chunking.gearSeed: "hmac-sha256-gear-table-of-index-key"` e
+  `codec: "zstd-3-if-smaller-padme-objects"`. Qualquer outra combinação é
+  recusada (formato 5 com algoritmos do 4, ou o contrário).
+- **Tabela GEAR inteira da chave.** No formato 4 a tabela é a pública do
+  `fastcdc` com um XOR de uma semente de 64 bits; com texto conhecido e os
+  tamanhos dos pedaços a semente provavelmente pode ser recuperada. No
+  formato 5 cada uma das 256 entradas é
+  `primeiros 8 bytes (LE) de HMAC-SHA-256(chave de índice, "panda-backup/cdc-gear/v2\0" ‖ i)`
+  (`IndexKey::cdc_gear`); a segunda tabela do FastCDC 2020 é a primeira
+  deslocada de 1 bit, como no `fastcdc`. Não há semente a adivinhar: as
+  fronteiras dependem de 256 valores pseudoaleatórios da chave.
+- **Preenchimento Padmé nos objetos** (pedaços), dentro da cifra: o
+  conteúdo guardado (já comprimido ou não) recebe `0x80` e zeros até o
+  tamanho Padmé de `n + 1` (Nikitin et al., PURBs, 2019): com
+  `E = ⌊log2 L⌋` e `S = ⌊log2 E⌋ + 1`, zeram-se os `E − S` bits de baixo,
+  arredondando para cima. O tamanho guardado revela só O(log log n) bits.
+  Codec no prefixo do envelope: `2` (sem compressão + Padmé) ou `3` (zstd +
+  Padmé); o codec está na AAD. Na leitura, o preenchimento é conferido na
+  forma única (marca `0x80`, só zeros depois, total = Padmé exato).
+- Regra por formato, conferida antes de decifrar: no formato 5 todo objeto
+  tem codec 2 ou 3; manifests, commits, journal, índices e chaves nunca
+  (codec 0 ou 1). Nos formatos 3 e 4, codec 2 ou 3 é recusado.
+- Limite do arquivo de um objeto com `len` bytes: `Padmé(len + 1)` mais o
+  envelope (em vez de `len` mais o envelope).
+- Pacotes, índices, coleta, reempacotamento e cópias: como no formato 4
+  (os envelopes são copiados byte a byte).
+
+### 16.2 Custo
+
+Estimativa por simulação do Padmé (não é medição do produto): ~1% a mais
+em média para pedaços de 256 KiB a 4 MiB (pior caso ~3%); em arquivos
+minúsculos o acréscimo relativo é maior, mas de poucos bytes. A tabela da
+chave custa 256 HMACs ao abrir o repositório. Medição real: estresse de
+100 000 arquivos na CI nos formatos 3, 4 e 5 (TESTING §32).
+
+### 16.3 O que ainda fica visível sem a senha
+
+Como §15.6, com os tamanhos dos pedaços arredondados (Padmé) e as
+fronteiras dependentes de 256 entradas secretas. Continuam visíveis: a
+quantidade de pedaços por pacote, o tamanho arredondado de cada um (que
+ainda reflete, de forma grosseira, quanto cada pedaço comprime) e a
+deduplicação (quem põe um arquivo na origem e vê o repositório descobre
+se o conteúdo já existia). Cifrar o prefixo do envelope não foi feito
+(ADR-044).
+
+### 16.4 Compatibilidade
+
+- Formatos 1 a 4: inalterados, sem conversão automática. Um repositório
+  no formato 4 continua no 4 (lido e gravado normalmente); os novos nascem
+  no 5. Para levar os backups para o formato 5, crie um repositório novo e
+  faça os backups nele (o antigo continua restaurável).
+- A versão 1.0.0 (e anteriores) recusa abrir o formato 5 com "versão de
+  formato 5 não suportada".
+- Catálogo: sem migração (o número do formato fica em
+  `repositories.format_version`; a trava contra rebaixamento compara o
+  número).
