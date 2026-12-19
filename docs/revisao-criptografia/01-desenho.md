@@ -9,8 +9,12 @@ Abreviações: `‖` = concatenação; `LE` = little-endian; `\0` = byte zero.
 ## 1. Visão geral
 
 Repositório **formato 3** (`formatVersion = 3`, `stability =
-"experimental-encrypted"`; `crates/panda-repository/src/format.rs:28, 43, 351-358`).
-Repositórios novos nascem nele (`REPOSITORY_FORMAT.md` §12). Os formatos 1 e
+"experimental-encrypted"`; `crates/panda-repository/src/format.rs:28, 47, 396-403`).
+Desde a Fase 14c os repositórios novos nascem no **formato 4**
+(`formatVersion = 4`, mesma `stability`, `format.rs:32`), que usa a mesma
+cifra do formato 3 com os pedaços guardados em pacotes (§15); o formato 3
+só é criado por opção oculta. Tudo o que este documento diz do formato 3
+vale para o 4, salvo o que está no §15. Os formatos 1 e
 2 (sem criptografia) continuam legíveis; o formato 2 só é criado por uma
 opção oculta de compatibilidade (`apps/panda-cli/src/repo_cmds.rs:35-37`).
 
@@ -40,7 +44,7 @@ bibliotecas — `lib.rs:3-5`):
 | AEAD de tudo que é cifrado | XChaCha20-Poly1305, chave 32 B, nonce 24 B, tag 16 B (`lib.rs:30-35`) | `chacha20poly1305` =0.11.0 |
 | KEK da senha | Argon2id versão 0x13 (19), saída 32 B (`lib.rs:224-232`) | `argon2` =0.6.0 |
 | Subchave do keyset, KEK da recuperação, chaves da adoção | HKDF-SHA-256 (`lib.rs:87-93, 441-444`) | `hkdf` =0.13.0 + `sha2` 0.11.3 |
-| Id dos pedaços, semente do CDC, valor de conferência (formato 2) | HMAC-SHA-256 (`crates/panda-repository/src/chunker.rs:88-96`) | `hmac` =0.13.0 |
+| Id dos pedaços, semente do CDC, valor de conferência (formato 2) | HMAC-SHA-256 (`crates/panda-repository/src/chunker.rs:89-97`) | `hmac` =0.13.0 |
 | Integridade sem chave do envelope, conferência da chave de recuperação, hash do cabeçalho | BLAKE3-256 | `blake3` 1.8.9 |
 | Compressão antes da cifra | Zstandard nível 3, só quando reduz | `zstd` =0.14.5 |
 | Catálogo local | SQLCipher (compatibilidade 4), chave bruta | `rusqlite` 0.43.0 (`bundled-sqlcipher-vendored-openssl`) |
@@ -59,8 +63,10 @@ bibliotecas — `lib.rs:3-5`):
   `DECISIONS.md:524-527`).
 - **Auditoria de nonces**: a verificação completa lê o nonce de **todo**
   arquivo cifrado (objetos, manifests, commits, journal, `keys\keyset`,
-  `keys\password`, `keys\recovery`) e acusa repetição como
-  `crypto.nonce_reused` (`crates/panda-repository/src/verify.rs:508-521, 526-584`).
+  `keys\password`, `keys\recovery`; no formato 4, também cada pedaço, o
+  índice de cada pacote e os arquivos de `index\`: `pack.rs`, `pack_nonces`)
+  e acusa repetição como
+  `crypto.nonce_reused` (`crates/panda-repository/src/verify.rs:517-530, 535-625`).
   A auditoria junta nonces de chaves diferentes num só conjunto (o que só
   pode gerar alarme a mais, nunca a menos).
 
@@ -68,7 +74,7 @@ bibliotecas — `lib.rs:3-5`):
 
 Usado por objetos (`PBOB`), manifests (`PBMF`), commits (`PBCR`) e entradas
 do journal (`PBJN`). Definição em `crates/panda-repository/src/envelope.rs:19-38`,
-construção em `envelope.rs:189-214`, leitura em `envelope.rs:247-296`.
+construção em `envelope.rs:199-224`, leitura em `envelope.rs:257-306`.
 
 ```text
 offset tam  campo
@@ -83,29 +89,30 @@ offset tam  campo
 24+n   32   BLAKE3-256 dos bytes [0, 24+n)
 ```
 
-- **AAD** = bytes `[0, 16)` do envelope ‖ contexto (`envelope.rs:204-206`,
-  `envelope.rs:239-241`). Os bytes 16..24 (tamanho) **não** entram na AAD; o
-  tamanho é conferido contra o arquivo antes (`envelope.rs:277-283`).
-- **Contexto autenticado** (`envelope.rs:174-185`):
+- **AAD** = bytes `[0, 16)` do envelope ‖ contexto (`envelope.rs:214-216`,
+  `envelope.rs:249-251`). Os bytes 16..24 (tamanho) **não** entram na AAD; o
+  tamanho é conferido contra o arquivo antes (`envelope.rs:287-293`).
+- **Contexto autenticado** (`envelope.rs:184-195`):
   `"panda-backup/envelope/v2\0" ‖ rótulo do tipo ‖ 0x00 ‖ id do repositório ‖ 0x00 ‖ nome lógico`.
   Rótulos: `header`, `object`, `manifest`, `commit`, `journal`, `index-key`,
-  `keyset`, `password-slot`, `recovery-slot` (`envelope.rs:104-117`). O id
-  do repositório é um UUID canônico (`format.rs:348-350`). O nome lógico é o
+  `keyset`, `password-slot`, `recovery-slot` e, no formato 4, `pack-index`,
+  `repo-index` (`envelope.rs:112-127`). O id
+  do repositório é um UUID canônico (`format.rs:393-395`). O nome lógico é o
   id do objeto em hex (objetos) ou o id do snapshot (manifest, commit,
-  journal) (`crates/panda-repository/src/lib.rs:1042-1069`; `REPOSITORY_FORMAT.md:740-744`).
+  journal) (`crates/panda-repository/src/lib.rs:1111-1138`; `REPOSITORY_FORMAT.md:749-753`).
   Logo, o contexto autentica: **tipo, id do repositório, nome lógico**; e a
   AAD do prefixo autentica: **magic, versão do envelope, codec, algoritmo e
   id da chave**.
-- **Ordem de verificação na leitura** (`lib.rs:1073-1100`): estrutura e
+- **Ordem de verificação na leitura** (`lib.rs:1142-1169`): estrutura e
   BLAKE3 sem chave (`parse_encrypted`) → regra da chave → AEAD → descompressão
   limitada a `max_plain`.
-- **Regra da chave por tipo** (`lib.rs:1088-1095`): objeto exige id ≥ 1 e
+- **Regra da chave por tipo** (`lib.rs:1157-1164`): objeto exige id ≥ 1 e
   usa a chave de dados com esse id; qualquer outro registro exige id 0 e usa
   a chave de metadados. Outra combinação → `UnknownKey`, antes de decifrar.
 - **BLAKE3 externo**: separa "arquivo corrompido" (sem chave) de "conteúdo
   alterado/chave errada" (tag) (`envelope.rs:34-38`). Não é autenticação.
 - **Gravação**: só objeto novo é comprimido e cifrado; o id vem antes
-  porque entra no contexto (`crates/panda-repository/src/writer.rs:227-257`).
+  porque entra no contexto (`crates/panda-repository/src/writer.rs:228-269`).
   Depois do flush e **antes** de publicar, o objeto é relido do
   temporário (mesmo handle) e decifrado para conferir; só então o rename
   (Fase 13e, ADR-038; `writer.rs`, `put_object`, e `lib.rs`,
@@ -117,16 +124,16 @@ offset tam  campo
 guardado comprimido **só se ficar menor** (`codec.rs:12-21`); a
 descompressão nunca produz mais que o tamanho esperado (`codec.rs:24-39`),
 que vem do manifest (objetos) ou do limite do tipo de registro
-(`format.rs:113-115`: cabeçalho e registros 64 KiB, manifest 256 MiB). Isso
+(`format.rs:120-122`: cabeçalho e registros 64 KiB, manifest 256 MiB). Isso
 torna o tamanho cifrado dependente da compressibilidade (vazamento aceito,
 R43; ver `02-modelo-de-ameacas.md`).
 
 ## 4. Cabeçalho
 
 Arquivo `PANDA-REPOSITORY`, **em claro**, envelope v1 com BLAKE3 (sem
-chave), JSON com campos desconhecidos recusados (`format.rs:323-387`). No
+chave), JSON com campos desconhecidos recusados (`format.rs:361-436`). No
 formato 3, `algorithms` precisa ser exatamente
-`Algorithms::v3(min, avg, max)` (`format.rs:291-300, 362-370`):
+`Algorithms::v3(min, avg, max)` (`format.rs:322-331, 404-419`):
 
 ```json
 "codec": "zstd-3-if-smaller",
@@ -135,17 +142,17 @@ formato 3, `algorithms` precisa ser exatamente
           "keyset": "panda-keyset-v1", "recovery": "required" }
 ```
 
-(`format.rs:44-45, 176-185`). O cabeçalho é **autenticado pelo keyset**: o
+(`format.rs:48-49, 205-214`). O cabeçalho é **autenticado pelo keyset**: o
 BLAKE3 dos bytes do arquivo de cabeçalho entra no contexto do keyset (§6).
 Trocar qualquer campo faz o keyset não abrir (`repo.keys_invalid`)
-(`crates/panda-repository/src/lib.rs:871-884`).
+(`crates/panda-repository/src/lib.rs:917-930`).
 
 ## 5. Chaves no repositório (`keys\`)
 
 Cada arquivo é um **envelope v1** (BLAKE3, sem chave) cujo payload é o
 conteúdo selado; gravação atômica por temporário + rename com
-substituição, seguida de releitura (`lib.rs:459-486`). Limite de leitura
-1 MiB (`lib.rs:88`).
+substituição, seguida de releitura (`lib.rs:474-501`). Limite de leitura
+1 MiB (`lib.rs:89`).
 
 | Arquivo | Magic | Conteúdo |
 |---|---|---|
@@ -153,7 +160,7 @@ substituição, seguida de releitura (`lib.rs:459-486`). Limite de leitura
 | `keys\recovery` | `PBKR` | slot da chave de recuperação (104 bytes) |
 | `keys\keyset` | `PBKY` | keyset cifrado |
 
-(`crates/panda-repository/src/lib.rs:82-85`; magics em `envelope.rs:76-88`.)
+(`crates/panda-repository/src/lib.rs:83-86`; magics em `envelope.rs:80-94`.)
 
 ### 5.1 Slot (arquivo de acesso)
 
@@ -169,7 +176,7 @@ substituição, seguida de releitura (`lib.rs:459-486`). Limite de leitura
 - **AAD do slot** = `"panda-backup/key-slot/v1\0"` ‖ bytes `[0, 32)` do slot
   (versão, tipo, parâmetros **e sal**) ‖ contexto (`lib.rs:352, 386-395, 449-455`).
   O contexto é `envelope::context(tipo do slot, id do repositório, "")`
-  (`crates/panda-repository/src/lib.rs:446-449`). Um slot com parâmetros
+  (`crates/panda-repository/src/lib.rs:461-464`). Um slot com parâmetros
   trocados ou vindo de outro repositório não abre.
 - **Sal**: 16 bytes novos a cada `wrap_master` (`lib.rs:402-403`).
 - **Leitura** (`slot_info`, `lib.rs:457-486`): tamanho exato 104; versão 1;
@@ -177,7 +184,7 @@ substituição, seguida de releitura (`lib.rs:459-486`). Limite de leitura
   três zeros. Tipo diferente do segredo oferecido → erro de formato
   (`lib.rs:496-502`).
 - Senha errada ou slot alterado → `CryptoError::Auth`, traduzido em
-  `repo.wrong_password` / `repo.wrong_recovery_key` (`crates/panda-repository/src/lib.rs:779-806`).
+  `repo.wrong_password` / `repo.wrong_recovery_key` (`crates/panda-repository/src/lib.rs:825-852`).
 
 ### 5.2 Argon2id (KEK da senha)
 
@@ -200,21 +207,21 @@ substituição, seguida de releitura (`lib.rs:459-486`). Limite de leitura
 - **Calibração** (`lib.rs:201-221`): uma passada com 256 MiB, p=1, sal fixo
   `0x5a × 16` e senha fixa `"calibracao"`; `t = ceil(1 s / tempo de uma
   passada)`, limitado a [3, 16]. A CLI chama com alvo de 1 s
-  (`apps/panda-cli/src/repo_cmds.rs:130-135`) no `repo init`, na troca e na
-  redefinição de senha (`repo_cmds.rs:956-967`). Medido na máquina de
+  (`apps/panda-cli/src/repo_cmds.rs:143-148`) no `repo init`, na troca e na
+  redefinição de senha (`repo_cmds.rs:1027-1038`). Medido na máquina de
   desenvolvimento: 256 MiB, 6 passadas, 0,96–0,99 s por abertura
-  (`REPOSITORY_FORMAT.md:855`).
+  (`REPOSITORY_FORMAT.md:866`).
 - A opção oculta `--kdf-minimo` grava 64 MiB / t=3 / p=1 sem calibrar
-  (`repo_cmds.rs:31-34, 130-133`); é usada pelos testes.
+  (`repo_cmds.rs:31-34, 143-146`); é usada pelos testes.
 - **Política de senha**: só um mínimo de 10 caracteres Unicode (escalares,
-  sem normalização) (`crates/panda-repository/src/lib.rs:87, 429-440`).
+  sem normalização) (`crates/panda-repository/src/lib.rs:88, 444-455`).
 
 ### 5.3 Chave de recuperação
 
 `crates/panda-crypto/src/lib.rs:244-345`.
 
 - **Geração**: 32 bytes aleatórios (`lib.rs:258-260`), obrigatória no
-  formato 3 (`init_encrypted`, `crates/panda-repository/src/lib.rs:713`).
+  formato 3 (`init_encrypted`, `crates/panda-repository/src/lib.rs:759`).
 - **Formato de exibição**: 32 bytes da chave ‖ 3 bytes de conferência =
   35 bytes = 280 bits, em base32 RFC 4648 (alfabeto `A–Z2–7`, sem `=`),
   56 caracteres em 14 grupos de 4 separados por `-` (69 caracteres)
@@ -229,12 +236,12 @@ substituição, seguida de releitura (`lib.rs:459-486`). Limite de leitura
   recuperação, info = "panda-backup/recovery-kek/v1")`, 32 bytes
   (`lib.rs:353, 440-445`). Sem Argon2: a chave já tem 256 bits.
 - **Exibição**: uma vez, logo depois de o repositório existir e antes de
-  passos que podem falhar (`REPOSITORY_FORMAT.md:802-806`); no console é
-  pedida de volta até conferir (`apps/panda-cli/src/repo_cmds.rs:174-204`);
+  passos que podem falhar (`REPOSITORY_FORMAT.md:813-817`); no console é
+  pedida de volta até conferir (`apps/panda-cli/src/repo_cmds.rs:187-217`);
   com `--json` vai no campo `recoveryKey`.
 - **Troca** (`repo senha nova-recuperacao`): a nova é gerada, mostrada e
   conferida **antes** de gravar; só `keys\recovery` é substituído e relido
-  (`crates/panda-repository/src/lib.rs:985-1014`). A antiga deixa de abrir
+  (`crates/panda-repository/src/lib.rs:1054-1083`). A antiga deixa de abrir
   **este** repositório, mas continua abrindo cópias antigas (R46).
 
 ### 5.4 Keyset
@@ -253,12 +260,12 @@ substituição, seguida de releitura (`lib.rs:459-486`). Limite de leitura
 - **AAD** = `"panda-backup/keyset/v1\0"` ‖ contexto, com contexto =
   `envelope::context(keyset, id do repositório, hex(BLAKE3(bytes do arquivo de cabeçalho)))`
   (`crates/panda-crypto/src/lib.rs:520, 645-649`;
-  `crates/panda-repository/src/lib.rs:451-457`).
+  `crates/panda-repository/src/lib.rs:466-472`).
 - A chave mestra **só** cifra o keyset. Ela não cifra dados diretamente.
 
 ### 5.5 Criação (`init_encrypted`)
 
-`crates/panda-repository/src/lib.rs:673-768`. Ordem: valida parâmetros e
+`crates/panda-repository/src/lib.rs:688-814`. Ordem: valida parâmetros e
 senha → monta o cabeçalho e calcula o BLAKE3 dele (ainda sem gravar) → gera
 mestra, keyset e chave de recuperação → sela keyset, slot de senha e slot de
 recuperação → grava `keys\keyset`, `keys\recovery`, `keys\password` →
@@ -266,17 +273,17 @@ recuperação → grava `keys\keyset`, `keys\recovery`, `keys\password` →
 reabre o keyset, exigindo a mesma mestra e o mesmo keyset → só então grava o
 cabeçalho (sem substituir). Criação interrompida antes do cabeçalho deixa
 `keys\` sem valor; um novo `init` na mesma pasta substitui esses arquivos
-(`REPOSITORY_FORMAT.md:788-789`).
+(`REPOSITORY_FORMAT.md:799-800`).
 
 ### 5.6 Abertura (`open_with`)
 
-`crates/panda-repository/src/lib.rs:860-941`. Lock exclusivo → lê o
+`crates/panda-repository/src/lib.rs:906-1010`. Lock exclusivo → lê o
 cabeçalho (até 64 KiB) e calcula o BLAKE3 dos bytes → valida o JSON → no
 formato 3: obtém a mestra pela credencial (§5.1/§5.3 ou chave lembrada §9)
 → abre o keyset com o contexto do cabeçalho → monta a chave de índice e o
 divisor de pedaços → confere as pastas → recuperação de operações
 interrompidas. Com a chave lembrada, falha do keyset vira
-`repo.remembered_key_rejected` (`lib.rs:879-884`).
+`repo.remembered_key_rejected` (`lib.rs:925-930`).
 
 ## 6. HKDF e subchaves por finalidade
 
@@ -297,48 +304,48 @@ divergência D5 no `README.md`.
 
 `crates/panda-repository/src/chunker.rs`.
 
-- **Chave**: a chave de índice do keyset (`crates/panda-repository/src/lib.rs:885-891`).
+- **Chave**: a chave de índice do keyset (`crates/panda-repository/src/lib.rs:931-937`).
 - **Id do pedaço** = `HMAC-SHA-256(chave de índice, "panda-backup/chunk-id/v1\0" ‖ pedaço em claro)`,
-  32 bytes, 64 hex, sem truncamento (`chunker.rs:24, 88-101`). É o nome do
+  32 bytes, 64 hex, sem truncamento (`chunker.rs:25, 89-102`). É o nome do
   arquivo do objeto e entra no contexto AEAD do objeto.
 - **Semente do CDC** = 8 primeiros bytes (LE) de
   `HMAC-SHA-256(chave de índice, "panda-backup/cdc-seed/v1\0")`, com 0
-  trocado por 1 (`chunker.rs:26, 109-115`).
+  trocado por 1 (`chunker.rs:27, 110-116`).
 - **Divisão**: FastCDC 2020 do crate `fastcdc` =5.0.0 (`cut_gear`,
   `select_masks`, normalização nível 1), leitura própria com buffer do
-  tamanho máximo do pedaço (`chunker.rs:136-200`). A semente entra pela
+  tamanho máximo do pedaço (`chunker.rs:137-213`). A semente entra pela
   função `get_gear_with_seed`, que faz **XOR de cada entrada da tabela GEAR
   com a semente** (e da tabela deslocada com `semente << 1`) — código da
   dependência, `fastcdc` 5.0.0 `src/v2020/mod.rs:268-285`. Ver D2 e P1.
 - **Tamanhos**: padrão 256 KiB / 1 MiB / 4 MiB; limites aceitos 64 B–1 MiB,
-  256 B–4 MiB, 1 KiB–8 MiB, pares e em ordem (`chunker.rs:40-59`); fixos
+  256 B–4 MiB, 1 KiB–8 MiB, pares e em ordem (`chunker.rs:41-60`); fixos
   por repositório e gravados no cabeçalho (autenticado pelo keyset).
 - **Reaproveitamento (deduplicação)**: se o objeto já existe, ele é lido,
   decifrado e **comparado byte a byte** com o pedaço novo; diferente →
-  `repo.object_corrupt`, nunca sobrescrito (`writer.rs:250-253, 275-292`).
+  `repo.object_corrupt`, nunca sobrescrito (`writer.rs:256-262, 300-317`).
 - **Leitura**: decifra, descomprime, exige o tamanho do manifest e
-  **recalcula o HMAC** e compara com o nome (`lib.rs:1112-1125, 1153-1160`).
+  **recalcula o HMAC** e compara com o nome (`lib.rs:1181-1194, 1222-1229`).
 - Com a mesma chave de índice se calculam id e semente (separados por
   domínio). A chave de índice **nunca muda** (mudaria todos os nomes)
-  (`REPOSITORY_FORMAT.md:817-818`).
+  (`REPOSITORY_FORMAT.md:828-829`).
 
 ## 8. Rotação, troca de senha e o que não é revogado
 
 - **Rotação da chave de dados**: só no formato. `rotate_data_key` acrescenta
   uma chave (id = maior + 1) e a torna atual; as antigas continuam no keyset
   para ler (`crates/panda-crypto/src/lib.rs:579-589`). Não há comando; só um
-  método de teste (`crates/panda-repository/src/lib.rs:1024-1040`). Objetos
+  método de teste (`crates/panda-repository/src/lib.rs:1093-1109`). Objetos
   já existentes são reaproveitados com a chave antiga (não recifrados).
 - **Rotação das chaves de índice, metadados ou mestra**: não existe.
 - **Troca de senha** (`repo senha trocar`): gera um slot novo (sal novo,
   Argon2id recalibrado) para a **mesma chave mestra** e substitui só
-  `keys\password`, com releitura (`lib.rs:948-983`). Nenhum dado é recifrado.
+  `keys\password`, com releitura (`lib.rs:1017-1052`). Nenhum dado é recifrado.
 - **Redefinição** (`repo senha redefinir`): abre com a chave de recuperação e
   grava um slot de senha novo (mesmo caminho).
 - **O que a troca de senha NÃO revoga** (R46, `docs/RISKS.md:52`):
   - qualquer cópia antiga do repositório, ou só do arquivo `keys\password`
     antigo, continua abrindo com a senha antiga (a chave mestra é a mesma);
-  - cópias em destinos até o próximo envio (`SECURITY.md:426-428`);
+  - cópias em destinos até o próximo envio (`SECURITY.md:450-452`);
   - no destino S3 imutável, a fatia antiga fica como versão travada e
     continua sendo estendida (R87, `docs/RISKS.md:94`);
   - a chave mestra lembrada em outro computador;
@@ -352,7 +359,7 @@ divergência D5 no `README.md`.
 - Guarda a **chave mestra** (não a senha) fora do repositório, em
   `<pasta de chaves do usuário>\<id do repositório>.key`
   (`apps/panda-cli/src/secrets.rs:120-123`; a pasta padrão documentada é
-  `%LOCALAPPDATA%\PandaBackup\keys`, `REPOSITORY_FORMAT.md:809-814`).
+  `%LOCALAPPDATA%\PandaBackup\keys`, `REPOSITORY_FORMAT.md:820-825`).
 - Arquivo: `PBMK` ‖ versão 1 ‖ proteção 1 (DPAPI usuário) ‖ reservado 0 ‖
   tamanho u32 LE ‖ blob DPAPI (`crates/panda-keystore/src/lib.rs:119-186`).
 - DPAPI escopo do usuário, `CRYPTPROTECT_UI_FORBIDDEN`, entropia adicional
@@ -361,19 +368,19 @@ divergência D5 no `README.md`.
   com substituição e releitura (`lib.rs:135-156`).
 - Uso: a CLI tenta a chave lembrada antes de pedir a senha
   (`apps/panda-cli/src/secrets.rs:146-172`) e abre com
-  `Credentials::Master` (`crates/panda-repository/src/lib.rs:414-421, 778`).
+  `Credentials::Master` (`crates/panda-repository/src/lib.rs:429-436, 824`).
   Não há outra prova além de o keyset abrir com ela.
 - É opcional e desligada por padrão; é o que permite o monitor e as tarefas
   do serviço rodarem sem senha. Qualquer programa rodando como o usuário
   consegue usá-la (R42). Pelo serviço, operações que reduzem proteção
-  ignoram a chave lembrada e exigem administrador + senha (`SECURITY.md:135-137`).
+  ignoram a chave lembrada e exigem administrador + senha (`SECURITY.md:138-140`).
 - `repo senha esquecer` apaga o arquivo; o repositório não muda.
 
 ## 10. Catálogo SQLCipher e chave protegida por DPAPI
 
 - O catálogo (`catalog.db`) guarda caminhos, nomes, histórico, alertas,
   destinos e auditoria. Cifrado com SQLCipher embutido (`rusqlite` 0.43.0,
-  feature `bundled-sqlcipher-vendored-openssl`, `Cargo.toml:71`).
+  feature `bundled-sqlcipher-vendored-openssl`, `Cargo.toml:72`).
 - **Chave**: 32 bytes aleatórios (`crates/panda-keystore/src/lib.rs:65-75`),
   passados como **chave bruta** `x'<64 hex>'` (sem PBKDF2 do SQLCipher)
   montada sem cópias em `String` (`lib.rs:77-89`) via `sqlite3_key_v2`
@@ -391,7 +398,7 @@ divergência D5 no `README.md`.
   padrões da compatibilidade 4 do SQLCipher; o código não os fixa
   individualmente. `DATABASE.md:129` diz "AES-256 + HMAC por página". Ver N5.
 - **Serviço do Windows**: o catálogo do serviço usa o mesmo código sob a
-  conta virtual do serviço (DPAPI da conta do serviço) (`SECURITY.md:118-121`).
+  conta virtual do serviço (DPAPI da conta do serviço) (`SECURITY.md:121-124`).
 - O catálogo **não** guarda chave de repositório nem senha. A ideia de
   envelopar a chave do catálogo com a chave mestra do repositório
   (`DECISIONS.md:144-145`) não foi feita.
@@ -406,9 +413,9 @@ divergência D5 no `README.md`.
   bytes de UTF-8, releitura depois de gravar
   (`crates/panda-keystore/src/lib.rs:188-261`).
 - Pelo serviço, o mesmo código roda na conta do serviço (DPAPI dela)
-  (`SECURITY.md:185-191`).
+  (`SECURITY.md:188-194`).
 - O segredo S3 nunca trafega: só assina pedidos (SigV4 própria com HMAC-SHA-256,
-  `crates/panda-storage/src/s3/sigv4.rs:89-140`). HTTPS obrigatório, HTTP só
+  `crates/panda-storage/src/s3/sigv4.rs:89-136`). HTTPS obrigatório, HTTP só
   para `127.0.0.1`/`localhost`/`[::1]` (`crates/panda-storage/src/s3/mod.rs:115, 126-162`).
 
 ## 12. Adoção pelo serviço (chave de transporte)
@@ -416,33 +423,37 @@ divergência D5 no `README.md`.
 `apps/panda-cli/src/agente_cmds.rs`. Ao entregar os backups ao serviço:
 
 1. A CLI do usuário gera uma chave de transporte K de 32 bytes
-   (`agente_cmds.rs:733-734`).
+   (`agente_cmds.rs:764-765`).
 2. Deriva por HKDF a chave do catálogo em trânsito e a chave do pacote
    (`agente_cmds.rs:539-548`, ver §6).
 3. Copia o catálogo SQLCipher para uma pasta de transferência, recifrado com
    a chave derivada (`crates/panda-catalog/src/lib.rs:728-797`).
 4. Sela um pacote JSON com as chaves mestras lembradas (hex) e os segredos
    de destinos com `panda_crypto::seal` (XChaCha20-Poly1305), AAD fixa
-   `"PANDA BACKUP / agente / adocao / v1"` (`agente_cmds.rs:489, 742-747`).
+   `"PANDA BACKUP / agente / adocao / v1"` (`agente_cmds.rs:489, 773-778`).
 5. K só passa pelo pipe local para o serviço, que deriva as mesmas chaves,
    abre o pacote, importa o catálogo com uma chave nova DPAPI **dele** e
    regrava cada segredo com DPAPI da conta dele
-   (`agente_cmds.rs:875-930`; `crates/panda-catalog/src/lib.rs:799-815`).
+   (`agente_cmds.rs:906-961`; `crates/panda-catalog/src/lib.rs:799-815`).
+6. Antes de mudar permissões, cada pasta listada no catálogo tem de ser um
+   repositório PANDA com o mesmo id do catálogo, sem junção, e fora das
+   pastas do sistema e das raízes (correção A5 da revisão interna,
+   `06-revisao-interna-2026-12-11.md`).
 
 ## 13. Cópias (destinos) e fatias de chave
 
 - Uma cópia é o mesmo repositório, byte a byte; o envio **não usa a senha**
-  (os arquivos já vão cifrados) (`SECURITY.md:415-416`).
+  (os arquivos já vão cifrados) (`SECURITY.md:439-440`).
 - `keys\keyset`, `keys\password`, `keys\recovery` ("fatias de chave") são os
   únicos arquivos substituídos no lugar; todo o resto é criado sem
-  sobrescrever (`REPOSITORY_FORMAT.md:938-943`;
-  `crates/panda-engine/src/destination.rs:1676-1711`). Assim, depois de uma
+  sobrescrever (`REPOSITORY_FORMAT.md:949-954`;
+  `crates/panda-engine/src/destination.rs:1707-1742`). Assim, depois de uma
   troca de senha, a cópia passa a abrir só com a senha nova **a partir do
   próximo envio**.
 - O download nunca substitui chaves locais diferentes das da cópia
-  (`destination.download_keys_differ`, `destination.rs:2200`).
+  (`destination.download_keys_differ`, `destination.rs:2406`).
 - Troca de fatia é registrada na auditoria (`destination.keys_sent`,
-  `destination.rs:1378`) para a linha do tempo do destino imutável não a
+  `destination.rs:1399`) para a linha do tempo do destino imutável não a
   confundir com ataque.
 
 ## 14. Destino S3 imutável (Object Lock)
@@ -507,7 +518,10 @@ do formato 3 (§3: chave de dados, contexto com o id do pedaço). O que muda
   índice aos bytes anteriores) → cada envelope autenticado e com HMAC =
   id. **Sem chave** (`check_pack_bytes`, usado pelas cópias e pelo
   inventário): nome = BLAKE3, rodapé, estrutura de cada envelope
-  (`parse_encrypted`) e do envelope do índice.
+  (`parse_encrypted`) e do envelope do índice. O tamanho declarado de
+  cada envelope é somado sem estouro e limitado a 64 MiB (`sealed_len_at`;
+  correção A1: um pacote plantado com tamanho perto de 2^64 derrubava o
+  processo).
 - **Gravação**: igual aos objetos (temporário → flush → releitura pelo
   mesmo handle e comparação byte a byte → rename sem substituir).
 - **Reempacotamento** (14c, coleta de lixo): copia **byte a byte** o
@@ -517,8 +531,14 @@ do formato 3 (§3: chave de dados, contexto com o id do pedaço). O que muda
   destinos, que só acrescentam, para sempre. Como o id do pedaço é o HMAC
   do conteúdo, mesmo id + mesma chave + mesmo nonce = mesmo texto: é uma
   cópia do mesmo texto cifrado, não reuso de nonce. A auditoria de nonces
-  (`nonce_audit`) conta esses casos à parte (`same_envelope`) e acusa como
-  reuso qualquer nonce repetido com id diferente ou fora de pacote.
+  (`nonce_audit`) conta esses casos à parte (`same_envelope`) só quando o
+  id do pedaço **e** o BLAKE3 final do envelope são iguais (correção A4);
+  acusa como reuso qualquer outro nonce repetido.
+- **Coleta** (`gc.rs`, `pack_plan`, `repack`): antes de apagar um pacote
+  fora do índice, e antes de deixar de copiar um pedaço no
+  reempacotamento, a outra cópia do pedaço é conferida com a chave
+  (`check_packed_chunk`); só existir o arquivo do outro pacote não basta
+  (correção A2).
 - **Visível sem a senha** (§3.1, R43): a listagem de arquivos mostra só
   pacotes de ~16 MiB, mas o prefixo em claro de cada envelope (bytes
   16..24, tamanho do selado) continua legível por quem tem o conteúdo do
