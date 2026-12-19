@@ -113,6 +113,10 @@ criptografia:
   (leitura sem plano B no formato 4); e, nos riscos que já existiam, R89
   (prova do Object Lock), R46 (volta de versão do keyset, pré-requisito
   da rotação) e R133 (zeragem). Formatos do repositório não mudaram.
+- **Depois da `1.0.0` — formato 5 (R140, ADR-044)**: tabela GEAR inteira
+  derivada da chave e preenchimento Padmé dos objetos, padrão dos
+  repositórios novos (`01-desenho.md` §16; P1 e P29 atualizadas). Se o
+  commit do pedido de orçamento for posterior, ele está no escopo.
 - **R142** (não é criptografia): o runtime do Visual C++ passou a ser
   embutido nos executáveis (`+crt-static` em `.cargo/config.toml`,
   `main` `6ef40d8`); antes a CLI e a bandeja não abriam num Windows sem

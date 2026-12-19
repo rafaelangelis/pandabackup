@@ -543,3 +543,23 @@ do formato 3 (§3: chave de dados, contexto com o id do pedaço). O que muda
   pacotes de ~16 MiB, mas o prefixo em claro de cada envelope (bytes
   16..24, tamanho do selado) continua legível por quem tem o conteúdo do
   pacote: o ganho no R43 é **parcial**.
+
+## 16. Formato 5 (R140): tabela da chave e preenchimento Padmé
+
+Padrão dos repositórios novos depois da `1.0.0` (`REPOSITORY_FORMAT.md`
+§16, `DECISIONS.md` ADR-044). Igual ao formato 4, com:
+
+- **Tabela GEAR inteira da chave** (`IndexKey::cdc_gear`, `chunker.rs:125`;
+  `Chunker::with_gear`, `chunker.rs:172`): entrada `i` = 8 primeiros
+  bytes (LE) de `HMAC-SHA-256(chave de índice,
+  "panda-backup/cdc-gear/v2\0" ‖ i)`; a segunda tabela do FastCDC 2020 é a
+  primeira deslocada de 1 bit (como no `fastcdc`). Não há semente de 64
+  bits. Golden da tabela conferido com o `hmac` do Python.
+- **Padmé nos objetos** (`codec.rs:34-63`): conteúdo guardado (comprimido
+  ou não) + `0x80` + zeros até `Padmé(n + 1)`; codecs `2`/`3` no prefixo
+  (na AAD). Na leitura: forma única exigida (marca, só zeros, tamanho
+  exato). Regra conferida antes de decifrar (`lib.rs:1187`): no formato 5
+  todo objeto tem codec 2/3 e nenhum outro registro tem; nos formatos 3/4
+  codec 2/3 é recusado.
+- **Ainda visível**: tamanho arredondado de cada pedaço (prefixo em
+  claro), quantidade de pedaços por pacote e deduplicação. Ver P1 e P29.
