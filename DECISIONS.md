@@ -2813,3 +2813,51 @@ liberou a versão final.
     independente (R45) continua na janela e na CLI.
 
 **Situação.** **Aceito** em 2026-12-16 (pedido do usuário).
+
+## ADR-044 --- Formato 5: tabela da chave e preenchimento Padmé (R140, proposto)
+
+**Contexto.** A revisão interna de 2026-12-11 (A8, R140) mostrou que a
+divisão por conteúdo usa a tabela pública do `fastcdc` com um XOR de uma
+semente de 64 bits e que os tamanhos dos pedaços ficam visíveis (no
+formato 4, no prefixo de cada envelope dentro dos pacotes). Com texto
+conhecido, a semente provavelmente pode ser recuperada e, com ela, quem
+tem o repositório reconhece arquivos conhecidos. A auditoria externa
+(R45) ainda não começou; o usuário aprovou em 2026-12-18 corrigir antes,
+para os revisores verem o formato final.
+
+**Decisões.**
+
+1.  Formato 5 = formato 4 + tabela GEAR inteira derivada da chave de
+    índice (HMAC-SHA-256 por entrada, domínio `cdc-gear/v2`) + objetos
+    preenchidos até o tamanho Padmé dentro da cifra (codecs 2 e 3 no
+    prefixo, que está na AAD). REPOSITORY_FORMAT §16.
+2.  Padmé (e não blocos fixos ou potências de 2): esconde a maior parte
+    dos bits do tamanho com acréscimo pequeno (estimativa ~1% nos pedaços
+    padrão, no máximo ~3%), em vez de até 100%.
+3.  Preenchimento só nos objetos: são eles que formam a sequência de
+    tamanhos que reconhece arquivos. Manifests, commits e índices ficam
+    como no formato 4 (tamanhos ligados à quantidade de arquivos, não ao
+    conteúdo).
+4.  O prefixo do envelope continua em claro (o tamanho arredondado
+    continua legível). Cifrá-lo mudaria o envelope de todos os tipos e
+    ampliaria a auditoria; fica para depois, se os revisores pedirem.
+5.  Repositórios antigos **não** são convertidos: continuam lidos e
+    gravados no formato deles. Repositórios novos nascem no 5. A
+    conversão por comando prevista no plano ficou fora desta etapa: o
+    caminho seguro (repositório novo e backups nele, o antigo continua
+    restaurável) já existe e não arrisca dados; um comando de conversão
+    será proposto à parte se for pedido.
+6.  Testes: golden da tabela (entradas conferidas com o `hmac` do Python)
+    e das fronteiras; Padmé conferido com implementação independente;
+    forma única do preenchimento; codec do outro formato recusado mesmo
+    autêntico; toda a suíte de pacotes rodando nos formatos 4 e 5; quedas
+    em cada ponto (motor) e sorteadas (CLI) no formato 5; fuzzing com
+    repositório formato 5; estresse de 100 000 arquivos nos formatos 3, 4
+    e 5 na CI.
+
+**Consequências.** R140 resolvido para repositórios novos (os do formato
+4 continuam com o risco até o usuário criar um novo); R43 melhora (sem
+semente a recuperar; tamanhos arredondados). Pacote dos revisores: P1 e
+P29 passam a perguntar sobre o formato 5.
+
+**Situação.** **Proposto** (aguardando aprovação do usuário).

@@ -35,7 +35,8 @@ struct Lab {
     repo: PathBuf,
     src: PathBuf,
     /// Formato do repositório (`PANDA_ESTRESSE_FORMATO`: 2 sem senha,
-    /// padrão; 3 cifrado; 4 cifrado com pacotes, Fase 14b).
+    /// padrão; 3 cifrado; 4 cifrado com pacotes, Fase 14b; 5 o padrão do
+    /// aplicativo, R140).
     format: u64,
 }
 
@@ -63,10 +64,11 @@ impl Lab {
                 "init",
                 &["repo", "init", "--kdf-minimo", "--formato", "3", &repo],
             ),
-            _ => lab.ok(
+            4 => lab.ok(
                 "init",
                 &["repo", "init", "--kdf-minimo", "--formato", "4", &repo],
             ),
+            _ => lab.ok("init", &["repo", "init", "--kdf-minimo", &repo]),
         };
         lab
     }

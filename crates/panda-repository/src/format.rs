@@ -30,8 +30,12 @@ pub const REPO_FORMAT_V3: u16 = 3;
 /// pacotes (`packs\`) e o mapa pedaço → pacote em `index\`
 /// (REPOSITORY_FORMAT.md §15). Cifra de cada pedaço igual à do formato 3.
 pub const REPO_FORMAT_V4: u16 = 4;
+/// Formato 5 (R140, ADR-044): formato 4 com a tabela GEAR inteira derivada
+/// da chave (sem semente de 64 bits) e os objetos preenchidos até o
+/// tamanho Padmé dentro da cifra (REPOSITORY_FORMAT.md §16).
+pub const REPO_FORMAT_V5: u16 = 5;
 /// Formato dos repositórios novos criados pela CLI.
-pub const REPO_FORMAT_LATEST: u16 = REPO_FORMAT_V3;
+pub const REPO_FORMAT_LATEST: u16 = REPO_FORMAT_V5;
 /// Parâmetros padrão do formato 2 (escolhidos pela prova de conceito da
 /// Fase 6; REPOSITORY_FORMAT.md §11).
 pub const DEFAULT_CHUNK_MIN: u32 = 256 * 1024;
@@ -39,6 +43,8 @@ pub const DEFAULT_CHUNK_AVG: u32 = 1024 * 1024;
 pub const DEFAULT_CHUNK_MAX: u32 = 4 * 1024 * 1024;
 const CDC_ALGORITHM: &str = "fastcdc-2020";
 const CDC_SEED: &str = "hmac-sha256-of-index-key";
+/// Formato 5: tabela GEAR inteira de HMAC da chave (`cdc-gear/v2`).
+const CDC_GEAR_V5: &str = "hmac-sha256-gear-table-of-index-key";
 const OBJECT_ID_V2: &str = "hmac-sha256-of-chunk";
 const KEY_PROTECTION_NONE: &str = "none";
 pub const STABILITY_EXPERIMENTAL: &str = "experimental-unencrypted";
@@ -46,6 +52,8 @@ pub const STABILITY_EXPERIMENTAL: &str = "experimental-unencrypted";
 /// (ROADMAP, bloqueio da Fase 7).
 pub const STABILITY_ENCRYPTED: &str = "experimental-encrypted";
 const CODEC_V3: &str = "zstd-3-if-smaller";
+/// Formato 5: objetos preenchidos até o tamanho Padmé antes de cifrar.
+const CODEC_V5: &str = "zstd-3-if-smaller-padme-objects";
 const CRYPTO_V3: &str = "xchacha20poly1305";
 /// Formato 4: formato dos pacotes e tamanho em que um pacote é fechado.
 pub const PACK_FORMAT: &str = "panda-pack-v1";
@@ -337,6 +345,16 @@ impl Algorithms {
         a
     }
 
+    /// Formato 5: como o 4, com a tabela GEAR da chave e o preenchimento.
+    pub fn v5(min: u32, avg: u32, max: u32) -> Self {
+        let mut a = Self::v4(min, avg, max);
+        a.codec = CODEC_V5.into();
+        if let Some(c) = a.chunking.as_mut() {
+            c.gear_seed = CDC_GEAR_V5.into();
+        }
+        a
+    }
+
     /// Regra dos pedaços (algoritmos já validados).
     pub fn segment_rule(&self) -> SegmentRule {
         match &self.chunking {
@@ -382,6 +400,7 @@ impl RepoHeader {
             REPO_FORMAT_V2,
             REPO_FORMAT_V3,
             REPO_FORMAT_V4,
+            REPO_FORMAT_V5,
         ]
         .contains(&self.format_version)
         {
@@ -409,7 +428,9 @@ impl RepoHeader {
                 Some(p) => {
                     p.validate()
                         .map_err(|r| invalid(R, format!("divisão em pedaços: {r}")))?;
-                    if self.is_packed() {
+                    if self.format_version == REPO_FORMAT_V5 {
+                        *a == Algorithms::v5(p.min, p.avg, p.max)
+                    } else if self.is_packed() {
                         *a == Algorithms::v4(p.min, p.avg, p.max)
                     } else {
                         *a == Algorithms::v3(p.min, p.avg, p.max)
@@ -435,14 +456,23 @@ impl RepoHeader {
         Ok(())
     }
 
-    /// Formatos 3 e 4: conteúdo e metadados cifrados.
+    /// Formatos 3, 4 e 5: conteúdo e metadados cifrados.
     pub fn is_encrypted(&self) -> bool {
-        self.format_version == REPO_FORMAT_V3 || self.format_version == REPO_FORMAT_V4
+        matches!(
+            self.format_version,
+            REPO_FORMAT_V3 | REPO_FORMAT_V4 | REPO_FORMAT_V5
+        )
     }
 
-    /// Formato 4: pedaços em pacotes.
+    /// Formatos 4 e 5: pedaços em pacotes.
     pub fn is_packed(&self) -> bool {
-        self.format_version == REPO_FORMAT_V4
+        matches!(self.format_version, REPO_FORMAT_V4 | REPO_FORMAT_V5)
+    }
+
+    /// Formato 5 (R140): tabela GEAR da chave e objetos com preenchimento
+    /// Padmé.
+    pub fn is_padded(&self) -> bool {
+        self.format_version == REPO_FORMAT_V5
     }
 }
 

@@ -170,6 +170,8 @@ pub enum RepoError {
     Random,
     #[error("parâmetros de divisão em pedaços inválidos: {0}")]
     InvalidChunkParams(String),
+    #[error("formato {0} não pode ser criado cifrado (use 3, 4 ou 5)")]
+    UnsupportedNewFormat(u16),
     #[error("este repositório é protegido por senha; informe a senha ou a chave de recuperação")]
     Locked,
     #[error("senha incorreta (ou o arquivo da senha foi alterado)")]
@@ -251,6 +253,7 @@ impl RepoError {
             Self::IndexKeyInvalid => "repo.key_invalid",
             Self::Random => "repo.random_failed",
             Self::InvalidChunkParams(_) => "repo.invalid_chunk_params",
+            Self::UnsupportedNewFormat(_) => "repo.unsupported_format",
             Self::Locked => "repo.locked",
             Self::WrongPassword => "repo.wrong_password",
             Self::WrongRecoveryKey => "repo.wrong_recovery_key",
@@ -701,20 +704,35 @@ impl Repository {
         password: &[u8],
         kdf: KdfParams,
     ) -> Result<(InitOutcome, RecoveryKey), RepoError> {
-        Self::init_encrypted_format(root, app_version, params, password, kdf, false)
+        Self::init_encrypted_format(
+            root,
+            app_version,
+            params,
+            password,
+            kdf,
+            format::REPO_FORMAT_V3,
+        )
     }
 
-    /// Como [`init_encrypted`](Self::init_encrypted); `packed` cria no
-    /// **formato 4** (pedaços em pacotes, Fase 14b).
+    /// Como [`init_encrypted`](Self::init_encrypted), no formato cifrado
+    /// pedido: 3 (um arquivo por pedaço), 4 (pacotes, Fase 14b) ou 5
+    /// (pacotes, tabela da chave e preenchimento, R140).
     pub fn init_encrypted_format(
         root: &Path,
         app_version: &str,
         params: ChunkParams,
         password: &[u8],
         kdf: KdfParams,
-        packed: bool,
+        format_version: u16,
     ) -> Result<(InitOutcome, RecoveryKey), RepoError> {
         params.validate().map_err(RepoError::InvalidChunkParams)?;
+        let algorithms = match format_version {
+            format::REPO_FORMAT_V3 => format::Algorithms::v3(params.min, params.avg, params.max),
+            format::REPO_FORMAT_V4 => format::Algorithms::v4(params.min, params.avg, params.max),
+            format::REPO_FORMAT_V5 => format::Algorithms::v5(params.min, params.avg, params.max),
+            other => return Err(RepoError::UnsupportedNewFormat(other)),
+        };
+        let packed = format_version >= format::REPO_FORMAT_V4;
         check_password(password)?;
         kdf.validate().map_err(crypto_err)?;
         let (paths, _lock, acl_not_applied) = Self::prepare_new(root)?;
@@ -735,19 +753,7 @@ impl Repository {
             }
         }
 
-        let header = if packed {
-            Self::new_header(
-                app_version,
-                format::REPO_FORMAT_V4,
-                format::Algorithms::v4(params.min, params.avg, params.max),
-            )
-        } else {
-            Self::new_header(
-                app_version,
-                format::REPO_FORMAT_V3,
-                format::Algorithms::v3(params.min, params.avg, params.max),
-            )
-        };
+        let header = Self::new_header(app_version, format_version, algorithms);
         header.validate()?;
         let json = to_json(&header, "cabeçalho")?;
         let (header_bytes, _) = envelope::seal(Kind::RepoHeader, &json);
@@ -934,7 +940,11 @@ impl Repository {
                 .algorithms
                 .chunk_params()
                 .ok_or(RepoError::KeysInvalid("divisão em pedaços".into()))?;
-            let chunker = Chunker::new(params, key.cdc_seed());
+            let chunker = if header.is_padded() {
+                Chunker::with_gear(params, key.cdc_gear())
+            } else {
+                Chunker::new(params, key.cdc_seed())
+            };
             master = Some(m);
             keyset = Some(ks);
             (Some(key), Some(chunker))
@@ -1125,7 +1135,13 @@ impl Repository {
         } else {
             (0, &ks.metadata)
         };
-        let (codec, stored) = codec::encode(plain);
+        // Formato 5 (R140): objetos preenchidos até o tamanho Padmé.
+        let (codec, stored) = if kind == Kind::Object && self.header.is_padded() {
+            let (c, s) = codec::encode_padded(plain);
+            (c, std::borrow::Cow::Owned(s))
+        } else {
+            codec::encode(plain)
+        };
         envelope::seal_encrypted(
             kind,
             codec,
@@ -1162,6 +1178,19 @@ impl Repository {
             (false, 0) => Some(&ks.metadata),
         }
         .ok_or(EnvelopeError::UnknownKey(kind.name()))?;
+        // Preenchimento: em objetos do formato 5, sempre; em qualquer outro
+        // caso, nunca (o codec está na AAD; aqui a regra do formato).
+        let padded = matches!(
+            view.codec,
+            envelope::CODEC_NONE_PADME | envelope::CODEC_ZSTD_PADME
+        );
+        if padded != (kind == Kind::Object && self.header.is_padded()) {
+            return Err(EnvelopeError::UnsupportedCodec {
+                kind: kind.name(),
+                codec: view.codec,
+            }
+            .into());
+        }
         let stored = view.decrypt(kind, key, &envelope::context(kind, self.id(), name))?;
         let plain = codec::decode(view.codec, &stored, max_plain)
             .map_err(|r| RepoError::Codec(kind.name(), r))?;
@@ -1170,6 +1199,9 @@ impl Repository {
 
     /// Maior arquivo possível para um objeto com `len` bytes de conteúdo.
     pub(crate) fn object_file_limit(&self, len: u32) -> u64 {
+        if self.header.is_padded() {
+            return codec::padme(u64::from(len) + 1) + envelope::ENC_OVERHEAD;
+        }
         u64::from(len)
             + if self.keyset.is_some() {
                 envelope::ENC_OVERHEAD

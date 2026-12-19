@@ -7,7 +7,10 @@
 //!   tabela GEAR recebe um XOR com uma semente derivada da chave do
 //!   repositório: as fronteiras dependem da chave, mas a sequência de
 //!   tamanhos ainda pode reconhecer conteúdo conhecido (RISKS R43).
-//!   Fronteiras fixadas por teste "golden".
+//!   **Formato 5** (R140): a tabela inteira (256 entradas de 64 bits) sai
+//!   de um HMAC da chave, entrada por entrada; não há tabela pública nem
+//!   semente de 64 bits para recuperar. Fronteiras fixadas por teste
+//!   "golden".
 //! - **Identificador:** `HMAC-SHA-256(chave, DOMAIN || pedaço)`, 32 bytes,
 //!   sem truncamento. Não é o hash público do conteúdo; repositórios
 //!   diferentes têm chaves diferentes.
@@ -25,6 +28,8 @@ use crate::envelope::Id;
 const CHUNK_DOMAIN: &[u8] = b"panda-backup/chunk-id/v1\0";
 /// Separação de domínio da semente da divisão.
 const SEED_DOMAIN: &[u8] = b"panda-backup/cdc-seed/v1\0";
+/// Separação de domínio da tabela GEAR derivada da chave (formato 5).
+const GEAR_DOMAIN: &[u8] = b"panda-backup/cdc-gear/v2\0";
 /// Separação de domínio do valor de conferência da chave (cabeçalho).
 const CHECK_DOMAIN: &[u8] = b"panda-backup/key-check/v1\0";
 
@@ -114,6 +119,19 @@ impl IndexKey {
         b.copy_from_slice(&m[..8]);
         u64::from_le_bytes(b).max(1)
     }
+
+    /// Formato 5: tabela GEAR inteira derivada da chave. Entrada `i` = os
+    /// 8 primeiros bytes (LE) de `HMAC(chave, GEAR_DOMAIN ‖ i)`.
+    pub fn cdc_gear(&self) -> Vec<u64> {
+        (0..=255u8)
+            .map(|i| {
+                let m = self.mac(GEAR_DOMAIN, &[i]);
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&m[..8]);
+                u64::from_le_bytes(b)
+            })
+            .collect()
+    }
 }
 
 /// Divisor de conteúdo de um repositório (parâmetros + tabela com a semente).
@@ -145,6 +163,22 @@ impl Chunker {
             mask_l,
             gear,
             gear_ls,
+        }
+    }
+
+    /// Formato 5: tabela GEAR própria ([`IndexKey::cdc_gear`]). A segunda
+    /// tabela do FastCDC 2020 é a primeira deslocada de 1 bit, como no
+    /// `fastcdc` (`GEAR_LS[i] = GEAR[i] << 1`).
+    pub fn with_gear(params: ChunkParams, gear: Vec<u64>) -> Self {
+        assert_eq!(gear.len(), 256, "tabela GEAR com 256 entradas");
+        let (mask_s, mask_l) = select_masks(params.avg as usize, Normalization::Level1);
+        let gear_ls: Vec<u64> = gear.iter().map(|g| g << 1).collect();
+        Self {
+            params,
+            mask_s,
+            mask_l,
+            gear: Cow::Owned(gear),
+            gear_ls: Cow::Owned(gear_ls),
         }
     }
 
@@ -395,6 +429,56 @@ mod tests {
         // A tabela pública (semente 0) dá outras fronteiras.
         assert_ne!(sizes(&Chunker::new(P, 0), &data), GOLDEN_SIZES);
     }
+
+    /// Formato 5 (R140): a tabela vem toda da chave. Chaves diferentes dão
+    /// tabelas sem nenhuma entrada em comum e fronteiras diferentes; a
+    /// tabela não é a pública nem a pública XOR uma semente.
+    #[test]
+    fn keyed_gear_table_is_independent_of_the_public_one() {
+        let k1 = IndexKey::from_bytes(&[7u8; 32]).unwrap();
+        let k2 = IndexKey::from_bytes(&[8u8; 32]).unwrap();
+        let (g1, g2) = (k1.cdc_gear(), k2.cdc_gear());
+        assert_eq!(g1.len(), 256);
+        assert_eq!(g1, k1.cdc_gear());
+        assert!(g1.iter().zip(&g2).all(|(a, b)| a != b));
+        let (public, _) = fastcdc::v2020::get_gear_with_seed(0);
+        // Na tabela com semente, `entrada XOR pública` é a mesma em todas;
+        // aqui não há um XOR comum.
+        let x0 = g1[0] ^ public[0];
+        assert!(g1.iter().zip(public.iter()).any(|(a, b)| a ^ b != x0));
+        let data = noise(b"golden", 300_000);
+        let s1 = sizes(&Chunker::with_gear(P, g1), &data);
+        let s2 = sizes(&Chunker::with_gear(P, g2), &data);
+        assert_ne!(s1, s2);
+        assert_ne!(s1, GOLDEN_SIZES);
+        assert_eq!(s1.iter().sum::<usize>(), data.len());
+        assert!(
+            s1[..s1.len() - 1]
+                .iter()
+                .all(|&n| (4096..=65536).contains(&n))
+        );
+    }
+
+    /// Golden do formato 5: tabela e fronteiras fixadas (mudar = outro formato).
+    #[test]
+    fn golden_keyed_gear() {
+        let key = IndexKey::from_bytes(&[7u8; 32]).unwrap();
+        let g = key.cdc_gear();
+        assert_eq!([g[0], g[1], g[255]], GOLDEN_GEAR);
+        let data = noise(b"golden", 300_000);
+        assert_eq!(sizes(&Chunker::with_gear(P, g), &data), GOLDEN_GEAR_SIZES);
+    }
+
+    /// Conferidos com o `hmac` do Python (fora do Rust).
+    const GOLDEN_GEAR: [u64; 3] = [
+        5790581441252626125,
+        17492441519971370142,
+        14913909211335909482,
+    ];
+    const GOLDEN_GEAR_SIZES: [usize; 15] = [
+        20478, 27252, 28461, 20461, 32295, 18021, 17940, 44020, 7599, 19672, 5430, 17830, 9391,
+        19755, 11395,
+    ];
 
     const GOLDEN_SIZES: [usize; 16] = [
         24716, 21336, 24536, 10986, 5678, 20797, 9758, 23222, 42702, 8291, 24806, 15731, 17301,
