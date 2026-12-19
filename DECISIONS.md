@@ -2814,7 +2814,7 @@ liberou a versão final.
 
 **Situação.** **Aceito** em 2026-12-16 (pedido do usuário).
 
-## ADR-044 --- Formato 5: tabela da chave e preenchimento Padmé (R140, proposto)
+## ADR-044 --- Formato 5: tabela da chave e preenchimento Padmé (R140, aceito)
 
 **Contexto.** A revisão interna de 2026-12-11 (A8, R140) mostrou que a
 divisão por conteúdo usa a tabela pública do `fastcdc` com um XOR de uma
@@ -2860,4 +2860,4 @@ para os revisores verem o formato final.
 semente a recuperar; tamanhos arredondados). Pacote dos revisores: P1 e
 P29 passam a perguntar sobre o formato 5.
 
-**Situação.** **Proposto** (aguardando aprovação do usuário).
+**Situação.** **Aceito** em 2026-12-18 (aprovação do usuário).
