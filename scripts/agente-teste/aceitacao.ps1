@@ -146,6 +146,7 @@ $conta = (Get-CimInstance Win32_Service -Filter "Name='$Servico'").StartName
 Confere ($conta -eq "NT SERVICE\$Servico") "conta virtual própria ($conta)"
 $r = Invoke-Panda @('agente', 'adotar', '--nome', $Servico)
 Exige ($r.Codigo -eq 0) "adoção $($r.Tudo)"
+Confere ($r.Saida -match 'BitLocker') 'adoção recomenda o BitLocker (R139)'
 $r = Invoke-Panda @('agente', 'status', '--nome', $Servico)
 Exige ($r.Saida -match 'rodando') 'status: rodando'
 $r = Invoke-Panda @('agente', 'desinstalar', '--nome', $Servico)
