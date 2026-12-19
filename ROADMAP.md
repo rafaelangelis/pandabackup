@@ -190,8 +190,7 @@ cadastrado pelo administrador (R98). **Aceite:** teste de aceitação na
 CI estendido (VSS desligado por padrão, ligado lê arquivo em uso,
 desligar e desinstalar tiram do grupo; pasta de rede cadastrada, envio
 e conferência pelo usuário sem elevação, senha fora de logs).
-**CI:** a recusa de jobs pela GitHub (cobrança/limite de gastos da
-conta) foi resolvida; a aceitação estendida roda no job "Agente
+**CI:** a aceitação estendida roda no job "Agente
 (serviço do Windows, aceitação)" da CI, verde.
 
 ## Fase 12 --- Interface premium completa
@@ -209,8 +208,7 @@ Dividida em três partes (plano aprovado em 2026-12-08):
     intensidade de animação; Painel com dados reais; Meus backups
     (criar repositório com chave de recuperação, pastas monitoradas,
     backup agora com progresso); Destinos (cadastrar pasta/SFTP/S3,
-    enviar, conferir, remover); Aparência. Validada localmente (a CI da
-    GitHub recusava jobs por cobrança da conta na época; resolvido depois).
+    enviar, conferir, remover); Aparência. Validada localmente.
 -   **12b (aprovada em 2026-12-09, ADR-029 aceito; CI verde):** tela
     Restaurar com Linha do tempo (mudanças por backup), Explorar um
     backup (pasta por pasta, restaurar item/pasta/tudo, versões de um
